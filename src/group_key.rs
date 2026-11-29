@@ -154,6 +154,20 @@ fn unwrap(t: &[u8], token: &str) -> Result<Vec<u8>, KeyError> {
 
 include!(concat!(env!("OUT_DIR"), "/group_gen.rs"));
 
+pub fn looks_like_key(text: &str) -> Option<String> {
+    let token = text.trim();
+    obfstr::obfstr! { let prefix = "agk1."; }
+    let body = token.strip_prefix(prefix)?;
+    if body.len() < 44
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+    {
+        return None;
+    }
+    Some(token.to_string())
+}
+
 pub fn parse_key(text: &str) -> Result<GroupKey, KeyError> {
     use aes_gcm::aead::Aead;
     use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce as AesNonce};
@@ -303,5 +317,15 @@ mod tests {
             parse_key("agk1.invalid"),
             Err(KeyError::Damaged) | Err(KeyError::NotAKey)
         ));
+    }
+
+    #[test]
+    fn looks_like_key_validates_shape_and_rejects_commands() {
+        assert_eq!(looks_like_key(VEC_TOKEN).as_deref(), Some(VEC_TOKEN));
+        let padded = format!("  {VEC_TOKEN}\r\n");
+        assert_eq!(looks_like_key(&padded).as_deref(), Some(VEC_TOKEN));
+        assert_eq!(looks_like_key("/ag+dy9wcn21"), None);
+        assert_eq!(looks_like_key("agk1.short"), None);
+        assert_eq!(looks_like_key(&format!("{VEC_TOKEN} extra")), None);
     }
 }

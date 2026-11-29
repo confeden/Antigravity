@@ -70,6 +70,7 @@ fn stop_services() -> Result<(), String> {
     // Restore the shortcut and clear legacy IFEO filters before removing helpers.
     crate::launch_guard::restore_shortcut()?;
     crate::launch_guard::uninstall()?;
+    crate::background::clear_run_keys();
     ps(r#"
 foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\Antigravity.exe',
                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\Antigravity.exe')) {

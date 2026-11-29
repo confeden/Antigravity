@@ -63,6 +63,9 @@ pub(super) struct ViewState {
     saving_proxy: Option<Cap>,
     proxy_saved: Option<(Cap, Result<(), String>)>,
     free_cmd_copied: bool,
+    free_manual_activate: bool,
+    free_last_auto_key: Option<String>,
+    free_clipboard_checked_at: Option<Instant>,
     relay_path_copied: Option<Instant>,
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
@@ -104,6 +107,18 @@ impl ViewState {
             return;
         }
         self.saving_proxy = None;
+        if cap == Cap::GroupProxy {
+            match &result {
+                Ok(()) => {
+                    self.free_manual_activate = false;
+                    self.free_cmd_copied = false;
+                    self.free_last_auto_key = None;
+                }
+                Err(_) => {
+                    self.free_manual_activate = true;
+                }
+            }
+        }
         if result.is_ok() && self.is_setting_up(cap) {
             self.open(Page::Overview);
         }
@@ -356,6 +371,50 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
 }
 
+const BOT_CMD_ERROR: &str = "Команду для бота нужно отправить в Телеграм";
+const FREE_CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(800);
+
+fn is_bot_command(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.len() >= 5 && trimmed[..4].eq_ignore_ascii_case("/ag+")
+}
+
+fn reject_bot_command_if_present(app: &mut App) -> bool {
+    if is_bot_command(&app.group_key_input) {
+        app.group_key_input.clear();
+        app.main_view.proxy_saved = Some((Cap::GroupProxy, Err(BOT_CMD_ERROR.to_string())));
+        true
+    } else {
+        false
+    }
+}
+
+fn submit_group_key(app: &mut App, text: String) {
+    app.main_view.saving_proxy = Some(Cap::GroupProxy);
+    app.main_view.proxy_saved = None;
+    app.main_view.free_cmd_copied = false;
+    app.worker.send(Cmd::SetGroupKey { text, enable: true });
+}
+
+fn maybe_auto_activate_free_from_text(app: &mut App, text: &str) -> bool {
+    if app.main_view.free_manual_activate
+        || app.is_busy()
+        || app.main_view.saving_proxy.is_some()
+    {
+        return false;
+    }
+    let Some(key) = crate::group_key::looks_like_key(text) else {
+        return false;
+    };
+    if app.main_view.free_last_auto_key.as_deref() == Some(key.as_str()) {
+        return false;
+    }
+    app.main_view.free_last_auto_key = Some(key.clone());
+    app.group_key_input = key.clone();
+    submit_group_key(app, key);
+    true
+}
+
 fn free_license_block(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -366,6 +425,9 @@ fn free_license_block(
     license_header(ui, "FREE", free_active);
     ui.add_space(3.0);
     if free_active {
+        app.main_view.free_cmd_copied = false;
+        app.main_view.free_manual_activate = false;
+        app.main_view.free_last_auto_key = None;
         ui.colored_label(colors.ok, "Лицензия FREE: активна");
         return;
     }
@@ -376,30 +438,59 @@ fn free_license_block(
     }
 
     let enabled = !app.is_busy() && app.main_view.saving_proxy.is_none();
+    #[cfg(not(test))]
+    if !app.main_view.free_manual_activate && enabled {
+        if app
+            .main_view
+            .free_clipboard_checked_at
+            .is_none_or(|at| at.elapsed() >= FREE_CLIPBOARD_POLL_INTERVAL)
+        {
+            app.main_view.free_clipboard_checked_at = Some(Instant::now());
+            if let Some(clip) = crate::utils::clipboard_text() {
+                maybe_auto_activate_free_from_text(app, &clip);
+            }
+        }
+        if app.main_view.free_cmd_copied {
+            ui.ctx().request_repaint_after(FREE_CLIPBOARD_POLL_INTERVAL);
+        }
+    }
+
     let mut enter = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if ui
-            .add_enabled(enabled, egui::Button::new("Получить FREE"))
-            .on_hover_text(
-                "Получить лицензию FREE: скопировать команду для бота и открыть Telegram-группу",
-            )
+        if !app.main_view.free_cmd_copied {
+            if ui
+                .add_enabled(enabled, egui::Button::new("Получить FREE"))
+                .on_hover_text("Скопировать команду для бота в буфер обмена")
+                .clicked()
+            {
+                let command = format!("/ag+{}", crate::hwid::pc_code());
+                if crate::utils::set_clipboard_text(&command) {
+                    app.main_view.free_cmd_copied = true;
+                    app.main_view.free_clipboard_checked_at = Some(Instant::now());
+                    if app
+                        .main_view
+                        .proxy_saved
+                        .as_ref()
+                        .is_some_and(|(cap, _)| *cap == Cap::GroupProxy)
+                    {
+                        app.main_view.proxy_saved = None;
+                    }
+                } else {
+                    ui.ctx().copy_text(command);
+                    app.main_view.free_manual_activate = true;
+                    app.main_view.proxy_saved = Some((
+                        Cap::GroupProxy,
+                        Err("Не удалось скопировать команду в буфер обмена".into()),
+                    ));
+                }
+            }
+        } else if ui
+            .add_enabled(enabled, egui::Button::new("Отправить команду в ТГ"))
+            .on_hover_text("Открыть Telegram-группу и отправить скопированную команду боту")
             .clicked()
         {
-            let command = format!("/ag+{}", crate::hwid::pc_code());
-            if !crate::utils::set_clipboard_text(&command) {
-                ui.ctx().copy_text(command);
-            }
             crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
-            app.main_view.free_cmd_copied = true;
-            if app
-                .main_view
-                .proxy_saved
-                .as_ref()
-                .is_some_and(|(cap, _)| *cap == Cap::GroupProxy)
-            {
-                app.main_view.proxy_saved = None;
-            }
         }
         let field = egui::TextEdit::singleline(&mut app.group_key_input)
             .hint_text("вставьте код из ТГ")
@@ -414,19 +505,28 @@ fn free_license_block(
                 app.group_key_input = text.trim().to_string();
             }
         }
+        if !reject_bot_command_if_present(app)
+            && !app.main_view.free_manual_activate
+            && enabled
+        {
+            let current = app.group_key_input.clone();
+            maybe_auto_activate_free_from_text(app, &current);
+        }
         enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     });
-    ui.add_space(3.0);
-    let can_activate = enabled && !app.group_key_input.trim().is_empty();
-    let clicked = ui
-        .add_enabled(can_activate, egui::Button::new("Активировать лицензию"))
-        .clicked();
-    if clicked || (can_activate && enter) {
+    if app.main_view.free_manual_activate {
+        ui.add_space(3.0);
+        let can_activate = enabled && !app.group_key_input.trim().is_empty();
+        let clicked = ui
+            .add_enabled(can_activate, egui::Button::new("Активировать лицензию"))
+            .clicked();
+        if clicked || (can_activate && enter) {
+            let text = app.group_key_input.trim().to_string();
+            submit_group_key(app, text);
+        }
+    } else if enter && enabled && !app.group_key_input.trim().is_empty() {
         let text = app.group_key_input.trim().to_string();
-        app.main_view.saving_proxy = Some(Cap::GroupProxy);
-        app.main_view.proxy_saved = None;
-        app.main_view.free_cmd_copied = false;
-        app.worker.send(Cmd::SetGroupKey { text, enable: true });
+        submit_group_key(app, text);
     }
 }
 
@@ -1622,10 +1722,10 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
         Setup::GroupCode
     };
     let color = theme::palette(ui);
-    let (name, hint, value) = if own {
-        ("Адрес прокси", "user:password@address:port", &mut app.own_proxy_input)
+    let (name, hint) = if own {
+        ("Адрес прокси", "user:password@address:port")
     } else {
-        ("Код из группы", "Код из Telegram", &mut app.group_key_input)
+        ("Код из группы", "Код из Telegram")
     };
     let label = ui.label(egui::RichText::new(name).size(12.5).color(color.muted));
     let mut submitted = false;
@@ -1633,6 +1733,11 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
         let button_width = if enabling { 186.0 } else { 128.0 };
         let available = (ui.available_width() - button_width).max(80.0);
         let selected = app.main_view.setup == Some(step);
+        let value = if own {
+            &mut app.own_proxy_input
+        } else {
+            &mut app.group_key_input
+        };
         let field = egui::TextEdit::singleline(value)
             .hint_text(hint)
             .desired_width(available)
@@ -1649,10 +1754,18 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
         app.main_view.focus(step, &response);
         if !own && response.secondary_clicked() && enabled {
             if let Some(text) = crate::utils::clipboard_text() {
-                *value = text.trim().to_string();
+                app.group_key_input = text.trim().to_string();
             }
         }
-        let can_save = enabled && ((!enabling && own) || !value.trim().is_empty());
+        let bot_cmd_rejected = !own && reject_bot_command_if_present(app);
+        let value = if own {
+            &mut app.own_proxy_input
+        } else {
+            &mut app.group_key_input
+        };
+        let can_save = enabled
+            && !bot_cmd_rejected
+            && ((!enabling && own) || !value.trim().is_empty());
         let save_text = if enabling {
             "Сохранить и включить"
         } else {
@@ -1663,7 +1776,11 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
             || (can_save && enter);
     });
     if submitted {
-        let text = value.trim().to_string();
+        let text = if own {
+            app.own_proxy_input.trim().to_string()
+        } else {
+            app.group_key_input.trim().to_string()
+        };
         app.main_view.saving_proxy = Some(cap);
         app.main_view.proxy_saved = None;
         app.worker.send(if own {
@@ -2906,8 +3023,7 @@ mod panel_tests {
             paid_apps: Vec::new(),
             relay_egress: None,
         };
-        let mut main_view = ViewState::default();
-        main_view.free_cmd_copied = true;
+        let main_view = ViewState::default();
         let mut app = App {
             screen: super::super::Screen::Main,
             paid_activation: super::super::paid_activation::PaidActivation::default(),
@@ -2940,31 +3056,42 @@ mod panel_tests {
             frames: 4,
             theme: crate::settings::ThemeMode::System,
         };
-        let mut content_bottom = 0.0f32;
-        let mut panel_bottom = 0.0f32;
-        let out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                ..Default::default()
-            },
-            |root| {
-                let colors = theme::palette(root);
-                footer_panel(colors).show(root, |ui| footer(&mut app, ui));
-                egui::Panel::left("main-nav-free-paid-test")
-                    .exact_size(172.0)
-                    .show(root, |ui| navigation(&mut app, ui));
-                egui::CentralPanel::default().show(root, |ui| {
-                    panel_bottom = ui.available_rect_before_wrap().bottom();
-                    content_bottom = egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(24, 14))
-                        .show(ui, |ui| page_content(&mut app, ui))
-                        .response
-                        .rect
-                        .bottom();
-                });
-            },
-        );
-        let text_bounds = |needle: &str| {
+        let run_overview = |app: &mut App| {
+            let mut content_bottom = 0.0f32;
+            let mut panel_bottom = 0.0f32;
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |root| {
+                    let colors = theme::palette(root);
+                    footer_panel(colors).show(root, |ui| footer(app, ui));
+                    egui::Panel::left("main-nav-free-paid-test")
+                        .exact_size(172.0)
+                        .show(root, |ui| navigation(app, ui));
+                    egui::CentralPanel::default().show(root, |ui| {
+                        panel_bottom = ui.available_rect_before_wrap().bottom();
+                        content_bottom = egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(24, 14))
+                            .show(ui, |ui| page_content(app, ui))
+                            .response
+                            .rect
+                            .bottom();
+                    });
+                },
+            );
+            let texts: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            (out, texts, content_bottom, panel_bottom)
+        };
+        let bounds_in = |out: &egui::FullOutput, needle: &str| {
             out.shapes.iter().find_map(|s| match &s.shape {
                 egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
                     let r = s.shape.visual_bounding_rect();
@@ -2973,40 +3100,58 @@ mod panel_tests {
                 _ => None,
             })
         };
-        let free_hdr_inactive = text_bounds("FREE").expect("FREE header");
-        let paid_hdr_inactive = text_bounds("PAID").expect("PAID header");
-        let free_btn = text_bounds("Получить FREE").expect("FREE button");
-        let activate_btn = text_bounds("Активировать лицензию").expect("Activate button");
-        let storefront_btn = text_bounds("Открыть Витрину").expect("Storefront button");
-        let texts: Vec<String> = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
-                _ => None,
-            })
-            .collect();
+
+        // Initial state: "Получить FREE", no manual "Активировать лицензию" button.
+        let (out_init, init_texts, _, _) = run_overview(&mut app);
+        let init_joined = init_texts.join("\n");
+        assert!(bounds_in(&out_init, "Получить FREE").is_some(), "{init_joined}");
+        assert!(bounds_in(&out_init, "Отправить команду в ТГ").is_none(), "{init_joined}");
+        assert!(!init_joined.contains("Активировать лицензию"), "{init_joined}");
+        out_init.drop_without_applying_deltas();
+
+        // After command copy: "Отправить команду в ТГ" and feedback, still no manual button.
+        app.main_view.free_cmd_copied = true;
+        let (out_copied, copied_texts, copied_bottom, copied_panel_bottom) = run_overview(&mut app);
+        let copied_joined = copied_texts.join("\n");
+        let tg_btn = bounds_in(&out_copied, "Отправить команду в ТГ").expect("TG button");
+        assert!(bounds_in(&out_copied, "Получить FREE").is_none(), "{copied_joined}");
+        assert!(!copied_joined.contains("Активировать лицензию"), "{copied_joined}");
+        assert!(
+            copied_joined.contains(
+                "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу."
+            ),
+            "{copied_joined}"
+        );
+        assert!(
+            copied_bottom <= copied_panel_bottom,
+            "Overview with copied feedback ({copied_bottom}) must fit within panel ({copied_panel_bottom})"
+        );
+        out_copied.drop_without_applying_deltas();
+
+        // Manual fallback state after failed auto-activation: shows "Активировать лицензию".
+        app.main_view.free_manual_activate = true;
+        app.main_view.proxy_saved = Some((Cap::GroupProxy, Err("Ключ повреждён".into())));
+        let (out, texts, content_bottom, panel_bottom) = run_overview(&mut app);
+        let free_hdr_inactive = bounds_in(&out, "FREE").expect("FREE header");
+        let paid_hdr_inactive = bounds_in(&out, "PAID").expect("PAID header");
+        let activate_btn = bounds_in(&out, "Активировать лицензию").expect("Activate button");
+        let storefront_btn = bounds_in(&out, "Открыть Витрину").expect("Storefront button");
         out.drop_without_applying_deltas();
         let joined = texts.join("\n");
         assert!(!joined.contains("Лицензия AI Unlocker:"), "{joined}");
         assert!(joined.contains("вставьте код из ТГ"), "{joined}");
+        assert!(joined.contains("Ключ повреждён"), "{joined}");
         assert!(
-            joined.contains(
-                "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу."
-            ),
-            "{joined}"
+            activate_btn.1 > tg_btn.3 - 2.0,
+            "Activate button {activate_btn:?} must be on row below TG button {tg_btn:?}"
         );
         assert!(
-            activate_btn.1 > free_btn.3 - 2.0,
-            "Activate button {activate_btn:?} must be on row below Получить FREE {free_btn:?}"
-        );
-        assert!(
-            storefront_btn.0 > free_btn.2 && storefront_btn.0 > activate_btn.2,
-            "PAID button {storefront_btn:?} must be to the right of FREE {free_btn:?} / {activate_btn:?}"
+            storefront_btn.0 > tg_btn.2 && storefront_btn.0 > activate_btn.2,
+            "PAID button {storefront_btn:?} must be to the right of FREE {tg_btn:?} / {activate_btn:?}"
         );
         assert!(
             content_bottom <= panel_bottom,
-            "Overview with copied feedback ({content_bottom}) must fit within panel ({panel_bottom})"
+            "Overview with error ({content_bottom}) must fit within panel ({panel_bottom})"
         );
         let span_inactive = paid_hdr_inactive.0 - free_hdr_inactive.0;
 
@@ -3208,5 +3353,84 @@ mod panel_tests {
             overview_joined.contains("Скопировать путь"),
             "{overview_joined}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_bot_command_and_auto_activation_flow_behave_as_expected() {
+        let (worker, worker_rx) = crate::ops::test_worker();
+        let mut app = App {
+            screen: super::super::Screen::Main,
+            paid_activation: super::super::paid_activation::PaidActivation::default(),
+            #[cfg(debug_assertions)]
+            store_test: None,
+            update: None,
+            update_rx: std::sync::mpsc::channel().1,
+            app_update: super::super::update_controls::Update::default(),
+            startup: super::super::windows_controls::Startup::default(),
+            worker,
+            events: std::sync::mpsc::channel().1,
+            status: None,
+            gate: crate::gate::View::default(),
+            gate_at: Instant::now(),
+            gate_rx: std::sync::mpsc::channel().1,
+            log: Vec::new(),
+            log_all_selected: false,
+            busy: None,
+            main_view: ViewState::default(),
+            own_proxy_input: String::new(),
+            custom_dns_input: String::new(),
+            group_key_input: " /ag+dy9wcn21 ".into(),
+            providers_local: Vec::new(),
+            providers_reordering: false,
+            vpn_path_copied: None,
+            path_dialog: None,
+            path_dialog_error: None,
+            report_saved: None,
+            report_clipboard_at: None,
+            frames: 4,
+            theme: crate::settings::ThemeMode::System,
+        };
+
+        assert!(reject_bot_command_if_present(&mut app));
+        assert!(app.group_key_input.is_empty());
+        assert_eq!(
+            app.main_view.proxy_saved,
+            Some((Cap::GroupProxy, Err(BOT_CMD_ERROR.to_string())))
+        );
+
+        app.group_key_input = "/AG+abcd1234".into();
+        assert!(reject_bot_command_if_present(&mut app));
+        assert!(app.group_key_input.is_empty());
+
+        // Non-key clipboard text is ignored.
+        assert!(!maybe_auto_activate_free_from_text(&mut app, "hello world"));
+        assert!(worker_rx.try_recv().is_err());
+
+        // Valid-looking key auto-fills and sends Cmd::SetGroupKey once.
+        let sample_key = format!("agk1.{}", "A".repeat(60));
+        assert!(maybe_auto_activate_free_from_text(&mut app, &format!("  {sample_key}  ")));
+        assert_eq!(app.group_key_input, sample_key);
+        assert_eq!(app.main_view.saving_proxy, Some(Cap::GroupProxy));
+        match worker_rx.try_recv() {
+            Ok(Cmd::SetGroupKey { text, enable }) => {
+                assert_eq!(text, sample_key);
+                assert!(enable);
+            }
+            _ => panic!("expected SetGroupKey"),
+        }
+
+        // Failed activation reveals the manual button; duplicate clipboard key does not re-fire.
+        app.main_view
+            .proxy_saved(Cap::GroupProxy, Err("Ключ повреждён".into()));
+        assert!(app.main_view.free_manual_activate);
+        assert!(!maybe_auto_activate_free_from_text(&mut app, &sample_key));
+        assert!(worker_rx.try_recv().is_err());
+
+        // Successful activation resets manual mode.
+        app.main_view.saving_proxy = Some(Cap::GroupProxy);
+        app.main_view.proxy_saved(Cap::GroupProxy, Ok(()));
+        assert!(!app.main_view.free_manual_activate);
+        assert!(!app.main_view.free_cmd_copied);
     }
 }

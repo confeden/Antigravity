@@ -89,7 +89,7 @@ fn collect_programs(root: &Path, programs: &mut Vec<PathBuf>) -> io::Result<()> 
 
 const BOOTSTRAP: &str = include_str!("paid_ide_bootstrap.js");
 const BOOTSTRAP_START: &str = "/* AI Unlocker paid IDE proxy */";
-const BOOTSTRAP_END: &str = "/* End AI Unlocker paid IDE proxy */\n";
+const BOOTSTRAP_END_MARKER: &str = "/* End AI Unlocker paid IDE proxy */";
 const IDE_CONFIGURED: &str = "ide-bootstrap-v1\n";
 
 #[derive(Debug)]
@@ -135,10 +135,13 @@ fn original_source(source: &str) -> Result<&str, String> {
     if !source.starts_with(BOOTSTRAP_START) {
         return Ok(source);
     }
-    source
-        .split_once(BOOTSTRAP_END)
-        .map(|(_, original)| original)
-        .ok_or_else(|| "Не удалось прочитать настройки запуска Antigravity IDE".into())
+    let (_, after) = source
+        .split_once(BOOTSTRAP_END_MARKER)
+        .ok_or_else(|| "Не удалось прочитать настройки запуска Antigravity IDE".to_string())?;
+    after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'))
+        .ok_or_else(|| "Не удалось прочитать настройки запуска Antigravity IDE".to_string())
 }
 
 pub(crate) fn remove_bootstrap(path: &Path, source: &str) -> Result<bool, String> {
@@ -1770,5 +1773,49 @@ public static class Program {{
             "PowerShell parse error: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn original_source_handles_lf_crlf_and_missing_end_marker() {
+        let body = "/*! original */\nconsole.log('ok');\r\n";
+        assert_eq!(original_source(body).unwrap(), body);
+
+        let lf = format!("{BOOTSTRAP}{body}");
+        assert_eq!(original_source(&lf).unwrap(), body);
+
+        let crlf_bootstrap = BOOTSTRAP.replace('\n', "\r\n");
+        let crlf = format!("{crlf_bootstrap}{body}");
+        assert_eq!(original_source(&crlf).unwrap(), body);
+
+        let broken = format!("{BOOTSTRAP_START}\r\nconsole.log('corrupt');\r\n");
+        assert!(original_source(&broken).is_err());
+
+        let missing_newline = format!("{BOOTSTRAP_START}\n{BOOTSTRAP_END_MARKER}console.log(1);");
+        assert!(original_source(&missing_newline).is_err());
+    }
+
+    #[test]
+    fn install_and_remove_bootstrap_handle_crlf_headers() {
+        let dir = std::env::temp_dir().join(format!("ag_paid_bootstrap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.js");
+        let body = "/*!--------------------------------------------------------*/\r\nconsole.log('ide');\r\n";
+        let crlf_bootstrap = BOOTSTRAP.replace('\n', "\r\n");
+        fs::write(&entry, format!("{crlf_bootstrap}{body}")).unwrap();
+
+        install_bootstrap(&entry).unwrap();
+        let updated = fs::read_to_string(&entry).unwrap();
+        assert_eq!(updated, format!("{BOOTSTRAP}{body}"));
+
+        assert!(remove_bootstrap(&entry, &updated).unwrap());
+        assert_eq!(fs::read_to_string(&entry).unwrap(), body);
+
+        fs::write(&entry, format!("{crlf_bootstrap}{body}")).unwrap();
+        let crlf_content = fs::read_to_string(&entry).unwrap();
+        assert!(remove_bootstrap(&entry, &crlf_content).unwrap());
+        assert_eq!(fs::read_to_string(&entry).unwrap(), body);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

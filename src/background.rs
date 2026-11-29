@@ -25,11 +25,12 @@ pub use unix_impl::*;
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::env;
-    use std::ffi::OsString;
+    use std::ffi::{c_void, OsString};
     use std::fs;
     use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::thread;
     use std::time::Duration;
 
@@ -115,17 +116,18 @@ mod windows_impl {
         bounded_output(no_window(&mut cmd), HELPER_LIMIT).is_some_and(|o| o.status.success())
     }
 
-    /// True when the logon task exists. Says nothing about whether the relay is
-    /// running right now - `is_running` answers that.
+    /// True when the logon task or HKCU Run fallback exists. Says nothing about
+    /// whether the relay is running right now - `is_running` answers that.
     pub fn is_enabled() -> bool {
-        task_exists(TASK_NAME)
+        task_exists(TASK_NAME) || run_key_exists(TASK_NAME)
     }
 
-    /// True when the watchdog's own logon task exists.
+    /// True when the watchdog's own logon task or HKCU Run fallback exists.
     #[allow(dead_code)]
     pub fn is_watchdog_enabled() -> bool {
         task_exists(WATCHDOG_TASK_NAME)
-            || (crate::settings::auto_patch_wanted() && task_exists(TASK_NAME))
+            || run_key_exists(WATCHDOG_TASK_NAME)
+            || (crate::settings::auto_patch_wanted() && is_enabled())
     }
 
     struct SnapshotHandle(HANDLE);
@@ -529,6 +531,211 @@ mod windows_impl {
         schtasks_run(task_name)
     }
 
+    const RUN_KEY_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const HKEY_CURRENT_USER: *mut c_void = (-2147483647i32 as isize) as *mut c_void;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            subkey: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut *mut c_void,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            hkey: *mut c_void,
+            subkey: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam_desired: u32,
+            security_attributes: *const c_void,
+            result: *mut *mut c_void,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: *const u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: *mut c_void, value_name: *const u16) -> i32;
+        #[cfg(test)]
+        fn RegDeleteKeyW(hkey: *mut c_void, subkey: *const u16) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    struct RegKeyHandle(*mut c_void);
+
+    impl Drop for RegKeyHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide_nul(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn run_key_exists_in(subkey: &str, value_name: &str) -> bool {
+        let subkey_w = wide_nul(subkey);
+        let name_w = wide_nul(value_name);
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc != 0 || hkey.is_null() {
+            return false;
+        }
+        let _guard = RegKeyHandle(hkey);
+        let mut reg_type = 0u32;
+        let mut byte_len = 0u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        rc == 0 && reg_type == REG_SZ && byte_len > 2
+    }
+
+    fn set_run_key_in(subkey: &str, value_name: &str, command: &str) -> Result<(), String> {
+        let subkey_w = wide_nul(subkey);
+        let name_w = wide_nul(value_name);
+        let data_w = wide_nul(command);
+        let byte_len = u32::try_from(data_w.len() * std::mem::size_of::<u16>())
+            .map_err(|_| "команда автозагрузки слишком длинная".to_string())?;
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 || hkey.is_null() {
+            return Err(format!("не открыть HKCU\\{subkey} (код {rc})"));
+        }
+        let _guard = RegKeyHandle(hkey);
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                data_w.as_ptr().cast::<u8>(),
+                byte_len,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("не записать параметр '{value_name}' в HKCU\\{subkey} (код {rc})"));
+        }
+        Ok(())
+    }
+
+    fn remove_run_key_in(subkey: &str, value_name: &str) -> Result<(), String> {
+        let subkey_w = wide_nul(subkey);
+        let name_w = wide_nul(value_name);
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != 0 || hkey.is_null() {
+            return Err(format!("не открыть HKCU\\{subkey} для удаления (код {rc})"));
+        }
+        let _guard = RegKeyHandle(hkey);
+        let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+        if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
+            return Err(format!("не удалить параметр '{value_name}' из HKCU\\{subkey} (код {rc})"));
+        }
+        Ok(())
+    }
+
+    fn run_key_exists(value_name: &str) -> bool {
+        run_key_exists_in(RUN_KEY_SUBKEY, value_name)
+    }
+
+    fn set_run_key(value_name: &str, dst: &Path, flag: &str) -> Result<(), String> {
+        let cmd = format!("\"{}\" {}", dst.display(), flag);
+        set_run_key_in(RUN_KEY_SUBKEY, value_name, &cmd)
+    }
+
+    fn remove_run_key(value_name: &str) -> Result<(), String> {
+        remove_run_key_in(RUN_KEY_SUBKEY, value_name)
+    }
+
+    pub(crate) fn clear_run_keys() {
+        let _ = remove_run_key(TASK_NAME);
+        let _ = remove_run_key(WATCHDOG_TASK_NAME);
+    }
+
+    fn spawn_detached(dst: &Path, flag: &str) -> Result<(), String> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let mut cmd = Command::new(dst);
+        cmd.arg(flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("не запустить процесс напрямую: {e}"))
+    }
+
+    fn register_via_run_key(value_name: &str, dst: &Path, flag: &str) -> Result<(), String> {
+        set_run_key(value_name, dst, flag)?;
+        if let Err(err) = spawn_detached(dst, flag) {
+            let _ = remove_run_key(value_name);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn task_result_hint(code: &str) -> &'static str {
         match code.trim().trim_start_matches("0x").trim_start_matches("0X").to_ascii_uppercase().as_str() {
             "80070002" | "800700E1" => "; файл службы заблокирован или удалён антивирусом",
@@ -567,12 +774,15 @@ mod windows_impl {
 
         // S4U keeps logon silent, but some Windows editions/accounts reject S4U
         // with codes other than 0x41303 or retain stale LastTaskResult unless
-        // unregistered first; fall back to explicit Interactive via PS and then
-        // `schtasks /Create /XML` when WMI/ScheduledTasks cmdlets fail.
+        // unregistered first; fall back to explicit Interactive via PS, then
+        // `schtasks /Create /XML`, `schtasks /Create /SC ONLOGON`, and finally
+        // `HKCU\...\Run` + direct detached launch when Task Scheduler itself rejects
+        // task registration (e.g. 0x80070057).
         let s4u_reg = register_task_ps(&dst, false);
         if s4u_reg.is_ok() {
             dns_forwarder::record_version();
-            if wait_for_relay(6) {
+            if wait_for_relay(6, true) {
+                let _ = remove_run_key(TASK_NAME);
                 on_relay_started();
                 return Ok(());
             }
@@ -588,7 +798,8 @@ mod windows_impl {
         let interactive_reg = register_task_ps(&dst, true);
         if interactive_reg.is_ok() {
             dns_forwarder::record_version();
-            if wait_for_relay(8) {
+            if wait_for_relay(8, true) {
+                let _ = remove_run_key(TASK_NAME);
                 on_relay_started();
                 return Ok(());
             }
@@ -601,6 +812,10 @@ mod windows_impl {
             ));
         }
 
+        if task_exists(TASK_NAME) {
+            let _ = schtasks_delete(TASK_NAME);
+        }
+
         let xml_res = register_via_schtasks_xml(
             TASK_NAME,
             &dst,
@@ -609,7 +824,8 @@ mod windows_impl {
         );
         if xml_res.is_ok() {
             dns_forwarder::record_version();
-            if wait_for_relay(6) {
+            if wait_for_relay(6, true) {
+                let _ = remove_run_key(TASK_NAME);
                 on_relay_started();
                 return Ok(());
             }
@@ -625,10 +841,28 @@ mod windows_impl {
         let cli_res = register_via_schtasks_cli(TASK_NAME, &dst, FORWARDER_FLAG);
         if cli_res.is_ok() {
             dns_forwarder::record_version();
-            if wait_for_relay(6) {
+            if wait_for_relay(6, true) {
+                let _ = remove_run_key(TASK_NAME);
                 on_relay_started();
                 return Ok(());
             }
+        }
+
+        if !dst.exists() {
+            return Err(format!(
+                "антивирус удалил файл службы ({}) — добавьте его в исключения",
+                dst.display()
+            ));
+        }
+
+        let run_key_res = register_via_run_key(TASK_NAME, &dst, FORWARDER_FLAG);
+        if run_key_res.is_ok() {
+            dns_forwarder::record_version();
+            if wait_for_relay(6, false) {
+                on_relay_started();
+                return Ok(());
+            }
+            let _ = remove_run_key(TASK_NAME);
         }
 
         if !dst.exists() {
@@ -644,6 +878,7 @@ mod windows_impl {
             ("Interactive (PowerShell)", interactive_reg),
             ("schtasks /XML", xml_res),
             ("schtasks /Create", cli_res),
+            ("Автозагрузка (HKCU\\Run)", run_key_res),
         ] {
             let reason = match &result {
                 Ok(()) => "релей не подтвердил запуск, подробности в forwarder.log",
@@ -660,13 +895,13 @@ mod windows_impl {
     /// Waits for the relay process to appear AND publish a fresh `gate.json`.
     /// Checking the process name alone can mistake `--watchdog` for the relay
     /// or return before a stalled/early-exiting relay has started.
-    fn wait_for_relay(tries: usize) -> bool {
+    fn wait_for_relay(tries: usize, retry_task: bool) -> bool {
         for attempt in 0..tries {
             thread::sleep(RELAY_START_SETTLE);
             if is_running() && crate::gate::read().is_some_and(|r| !r.is_stale()) {
                 return true;
             }
-            if attempt + 1 < tries && attempt % 4 == 3 {
+            if retry_task && attempt + 1 < tries && attempt % 4 == 3 {
                 let _ = schtasks_run(TASK_NAME);
             }
         }
@@ -832,6 +1067,7 @@ mod windows_impl {
         );
         let out = powershell(&cmd);
         if out.as_ref().is_some_and(|o| o.status.success()) {
+            let _ = remove_run_key(WATCHDOG_TASK_NAME);
             arm_desktop_shortcut();
             return Ok(());
         }
@@ -842,11 +1078,18 @@ mod windows_impl {
             "AI Unlocker: сторож патча",
         );
         if xml_res.is_ok() {
+            let _ = remove_run_key(WATCHDOG_TASK_NAME);
             arm_desktop_shortcut();
             return Ok(());
         }
         let cli_res = register_via_schtasks_cli(WATCHDOG_TASK_NAME, &exe, WATCHDOG_FLAG);
         if cli_res.is_ok() {
+            let _ = remove_run_key(WATCHDOG_TASK_NAME);
+            arm_desktop_shortcut();
+            return Ok(());
+        }
+        let run_key_res = register_via_run_key(WATCHDOG_TASK_NAME, &exe, WATCHDOG_FLAG);
+        if run_key_res.is_ok() {
             arm_desktop_shortcut();
             return Ok(());
         }
@@ -855,9 +1098,10 @@ mod windows_impl {
             |o| output_error_text(o, "не удалось зарегистрировать задачу сторожа"),
         );
         Err(format!(
-            "{ps_err}; schtasks /XML — {}; schtasks /Create — {}",
+            "{ps_err}; schtasks /XML — {}; schtasks /Create — {}; HKCU\\Run — {}",
             xml_res.err().unwrap_or_default(),
             cli_res.err().unwrap_or_default(),
+            run_key_res.err().unwrap_or_default(),
         ))
     }
 
@@ -871,6 +1115,7 @@ mod windows_impl {
     /// task's own process instance, so it does not disturb the relay (which shares
     /// the exe image name). Called by both undo paths alongside the relay teardown.
     fn remove_watchdog_task() -> Result<(), String> {
+        let _ = remove_run_key(WATCHDOG_TASK_NAME);
         if !task_exists(WATCHDOG_TASK_NAME) {
             return Ok(());
         }
@@ -897,6 +1142,8 @@ mod windows_impl {
     }
 
     pub fn disable_watchdog() {
+        let had_run_key = run_key_exists(WATCHDOG_TASK_NAME);
+        let _ = remove_run_key(WATCHDOG_TASK_NAME);
         if let Err(e) = crate::launch_guard::restore_shortcut() {
             crate::watchdog::log(&format!("Could not restore Desktop launch shortcut: {e}"));
         }
@@ -912,6 +1159,9 @@ mod windows_impl {
         if task_exists(WATCHDOG_TASK_NAME) {
             let _ = schtasks_delete(WATCHDOG_TASK_NAME);
         }
+        if had_run_key && !is_enabled() {
+            stop_process();
+        }
     }
 
     pub fn disable() -> Result<(), String> {
@@ -919,6 +1169,7 @@ mod windows_impl {
         // to it. A failed registry operation must leave the helper available.
         crate::launch_guard::restore_shortcut()?;
         crate::launch_guard::uninstall()?;
+        clear_run_keys();
         let cmd = format!(
             "Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue; \
              Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false -ErrorAction SilentlyContinue",
@@ -1112,6 +1363,28 @@ mod windows_impl {
             assert!(task_result_hint("80070569").contains("запретила"));
             assert!(task_result_hint("41303").contains("запретила"));
             assert_eq!(task_result_hint("1"), "");
+        }
+
+        #[test]
+        fn run_key_round_trip_and_cleanup_in_isolated_subkey() {
+            let subkey = format!(r"Software\AI Unlocker TestRunKey_{}", std::process::id());
+            let name = "AG Unlocker Test";
+            assert!(!run_key_exists_in(&subkey, name));
+
+            set_run_key_in(&subkey, name, r#""C:\ProgramData\AGUnlocker\ag_dns.exe" --dns-forwarder"#)
+                .unwrap();
+            assert!(run_key_exists_in(&subkey, name));
+
+            remove_run_key_in(&subkey, name).unwrap();
+            assert!(!run_key_exists_in(&subkey, name));
+
+            // Removing an already absent value or missing subkey must succeed cleanly.
+            remove_run_key_in(&subkey, name).unwrap();
+            let subkey_w = wide_nul(&subkey);
+            unsafe {
+                RegDeleteKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr());
+            }
+            remove_run_key_in(&subkey, name).unwrap();
         }
     }
 }
