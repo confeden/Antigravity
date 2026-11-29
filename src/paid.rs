@@ -50,15 +50,21 @@ pub enum LicenseReason {
 impl LicenseReason {
     pub fn user_message(self) -> Option<&'static str> {
         match self {
-            Self::DeviceLimit => Some(
+            Self::DeviceLimit => Some(tr_raw!(
+                "Device limit exceeded for your license. You can upgrade your license to use PAID on an additional device.",
                 "Превышено число устройств по вашей лицензии. Вы можете расширить лицензию, чтобы использовать PAID на дополнительном устройстве",
-            ),
-            Self::Expired => Some(
+                "تعداد دستگاه‌های مجاز برای مجوز شما تکمیل شده است. می‌توانید مجوز خود را برای دستگاه اضافی ارتقا دهید."
+            )),
+            Self::Expired => Some(tr_raw!(
+                "Your PAID license has expired. You can renew it for any number of devices.",
                 "Срок действия вашей лицензии PAID закончился. Вы можете продлить её действие на любое число устройств.",
-            ),
-            Self::Revoked => Some(
+                "اعتبار مجوز PAID شما به پایان رسیده است. می‌توانید آن را برای هر تعداد دستگاه تمدید کنید."
+            )),
+            Self::Revoked => Some(tr_raw!(
+                "PAID license revoked. Check your order status in your Storefront account.",
                 "Лицензия PAID отозвана. Проверьте статус заказа в личном кабинете Витрины.",
-            ),
+                "مجوز PAID لغو شده است. وضعیت سفارش را در حساب فروشگاه بررسی کنید."
+            )),
             Self::Unknown => None,
         }
     }
@@ -144,7 +150,8 @@ pub fn format_moscow_expiry(unix_secs: u64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if month <= 2 { 1 } else { 0 };
-    format!("{day:02}.{month:02}.{year:04} {hour:02}:{minute:02} МСК")
+    let tz = tr_raw!("MSK", "МСК", "MSK");
+    format!("{day:02}.{month:02}.{year:04} {hour:02}:{minute:02} {tz}")
 }
 
 impl Device {
@@ -373,7 +380,11 @@ impl PaidApp {
 
     pub fn unavailable_reason(self) -> Option<&'static str> {
         match self {
-            Self::ChatGptDesktop => Some("Режим PAID пока недоступен"),
+            Self::ChatGptDesktop => Some(tr_raw!(
+                "PAID mode is not available yet",
+                "Режим PAID пока недоступен",
+                "حالت PAID هنوز در دسترس نیست"
+            )),
             _ => None,
         }
     }
@@ -1025,6 +1036,7 @@ mod tests {
 
     #[test]
     fn paid_app_capabilities_match_free_and_implementation_status() {
+        crate::i18n::set(crate::i18n::Language::Ru);
         assert!(PaidApp::AntigravityDesktop.is_antigravity());
         assert!(PaidApp::AntigravityIde.supports_free());
         assert!(!PaidApp::ClaudeCode.is_antigravity());
@@ -1087,6 +1099,7 @@ mod tests {
 
     #[test]
     fn gateway_refusal_maps_device_limit_and_expired_messages() {
+        crate::i18n::set(crate::i18n::Language::Ru);
         let lim = serde_json::json!({"reason": "device_limit", "conn_id": "lim1"});
         let (line_lim, fail_lim) = classify_gateway_refusal(
             "cli1",
@@ -1114,6 +1127,7 @@ mod tests {
 
     #[test]
     fn gateway_refusal_distinguishes_store_503_license_403_and_dial_502_without_secrets() {
+        crate::i18n::set(crate::i18n::Language::Ru);
         let body_503 = serde_json::json!({
             "error": "Store unavailable",
             "stage": "pre_connect_status",

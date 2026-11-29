@@ -31,12 +31,29 @@ pub enum KeyError {
 impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            KeyError::NotAKey => write!(f, "Это не ключ доступа — скопируйте ответ бота целиком"),
-            KeyError::Damaged => write!(f, "Ключ повреждён"),
+            KeyError::NotAKey => write!(
+                f,
+                "{}",
+                tr_raw!(
+                    "This is not an access key — copy the entire bot reply",
+                    "Это не ключ доступа — скопируйте ответ бота целиком",
+                    "این یک کلید دسترسی نیست — کل پاسخ ربات را کپی کنید"
+                )
+            ),
+            KeyError::Damaged => write!(
+                f,
+                "{}",
+                tr_raw!("Key is damaged", "Ключ повреждён", "کلید خراب است")
+            ),
             KeyError::OtherPc => write!(
                 f,
-                "Этот ключ выдан для другого ПК (код {})",
-                crate::hwid::pc_code()
+                "{}",
+                trf_raw!(
+                    "This key was issued for another PC (code {})",
+                    "Этот ключ выдан для другого ПК (код {})",
+                    "این کلید برای رایانه دیگری صادر شده است (کد {})",
+                    crate::hwid::pc_code()
+                )
             ),
         }
     }

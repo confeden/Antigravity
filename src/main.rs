@@ -17,6 +17,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[macro_use]
+mod i18n;
 mod asar;
 #[cfg(test)]
 mod auth;
@@ -410,12 +412,24 @@ pub fn restore_pristine_asar(resources: &Path) -> Result<(), String> {
     }
 
     if app_dir.exists() {
-        fs::remove_dir_all(&app_dir)
-            .map_err(|e| format!("не удалось удалить resources\\app: {}", e))?;
+        fs::remove_dir_all(&app_dir).map_err(|e| {
+            trf_raw!(
+                "failed to remove resources\\app: {}",
+                "не удалось удалить resources\\app: {}",
+                "حذف resources\\app ناموفق بود: {}",
+                e
+            )
+        })?;
     }
     if asar_bak.exists() && !app_asar.exists() {
-        fs::rename(&asar_bak, &app_asar)
-            .map_err(|e| format!("не удалось восстановить app.asar: {}", e))?;
+        fs::rename(&asar_bak, &app_asar).map_err(|e| {
+            trf_raw!(
+                "failed to restore app.asar: {}",
+                "не удалось восстановить app.asar: {}",
+                "بازیابی app.asar ناموفق بود: {}",
+                e
+            )
+        })?;
     }
     Ok(())
 }
@@ -475,7 +489,12 @@ pub fn process_install(install: &Path) -> Result<InstallOutcome, String> {
             let _ = fs::remove_dir_all(&app_dir);
         }
         if !extract_asar(&app_asar, &app_dir) {
-            return Err("Ошибка получения доступа к приложению".to_string());
+            return Err(tr_raw!(
+                "Failed to access application files",
+                "Ошибка получения доступа к приложению",
+                "خطا در دسترسی به فایل‌های برنامه"
+            )
+            .to_string());
         }
     }
 
@@ -504,7 +523,12 @@ pub fn process_install(install: &Path) -> Result<InstallOutcome, String> {
         // patched by <= 2.10.x still carries the override, and leaving it would
         // silently keep that machine on the old host. Menu 1 takes it back out.
         if let Err(e) = endpoint::remove_ide(install) {
-            warnings.push(format!("Прежний оверрайд эндпоинта не снят: {}", e));
+            warnings.push(trf_raw!(
+                "Previous endpoint override not removed: {}",
+                "Прежний оверрайд эндпоинта не снят: {}",
+                "تنظیم قبلی نقطه پایان حذف نشد: {}",
+                e
+            ));
         }
         return Ok(InstallOutcome {
             label: "Antigravity IDE",
@@ -531,7 +555,13 @@ pub fn process_install(install: &Path) -> Result<InstallOutcome, String> {
         // settings key, and it outlives a reinstall, so taking it back out
         // matters more, not less.
         if let Err(e) = endpoint::remove_cli() {
-            warnings.push(format!("Прежний {} не снят: {}", endpoint::CLI_ENV_VAR, e));
+            warnings.push(trf_raw!(
+                "Previous {} not removed: {}",
+                "Прежний {} не снят: {}",
+                "مقدار قبلی {} حذف نشد: {}",
+                endpoint::CLI_ENV_VAR,
+                e
+            ));
         }
         return Ok(InstallOutcome {
             label: install_label(install),
@@ -540,17 +570,31 @@ pub fn process_install(install: &Path) -> Result<InstallOutcome, String> {
         });
     }
 
-    Err("Компоненты приложения не найдены".to_string())
+    Err(tr_raw!(
+        "Application components not found",
+        "Компоненты приложения не найдены",
+        "اجزای برنامه یافت نشدند"
+    )
+    .to_string())
 }
 
 fn binary_failure_message(summary: &patch_binary::BinarySummary) -> String {
     if summary.total() == 0 {
-        "Бинарник Language Server / CLI не найден в этой установке".to_string()
+        tr_raw!(
+            "Language Server / CLI binary not found in this installation",
+            "Бинарник Language Server / CLI не найден в этой установке",
+            "فایل باینری Language Server / CLI در این نصب یافت نشد"
+        )
+        .to_string()
     } else if let Some(err) = &summary.last_error {
         err.clone()
     } else {
-        "Сигнатура в Language Server не найдена — вероятно, вышла новая версия Antigravity"
-            .to_string()
+        tr_raw!(
+            "Signature in Language Server not found — a new version of Antigravity may have been released",
+            "Сигнатура в Language Server не найдена — вероятно, вышла новая версия Antigravity",
+            "الگو در Language Server یافت نشد — احتمالاً نسخه جدیدتری از Antigravity منتشر شده است"
+        )
+        .to_string()
     }
 }
 
@@ -635,6 +679,16 @@ pub fn install_label(install: &Path) -> &'static str {
 }
 
 fn main() {
+    {
+        let mut lang = settings::Settings::load().language;
+        let args: Vec<String> = env::args().collect();
+        if let Some(i) = args.iter().position(|a| a == "--lang") {
+            if let Some(code) = args.get(i + 1).and_then(|s| i18n::Language::from_code(s)) {
+                lang = code;
+            }
+        }
+        i18n::set(lang);
+    }
     #[cfg(not(windows))]
     unix_update::finish_if_requested();
     #[cfg(windows)]
@@ -752,7 +806,11 @@ fn main() {
         // window does, so it is offered instead of a dead end: on Windows in a
         // console of its own, on Linux only when started from a terminal (a
         // double-clicked launcher has none, and gets the message instead).
-        let note = format!("Окно не открылось ({e}) — работаю в терминале.");
+        let note = trf_raw!(
+            "Window failed to open ({e}) — running in terminal.",
+            "Окно не открылось ({e}) — работаю в терминале.",
+            "باز کردن پنجره ناموفق بود ({e}) — اجرا در حالت ترمینال."
+        );
         #[cfg(target_os = "windows")]
         run_tui(Some(note));
         #[cfg(not(target_os = "windows"))]

@@ -22,10 +22,18 @@ pub(super) enum Update {
 }
 
 impl Update {
-    pub(super) fn progress(&self) -> Option<&'static str> {
+    pub(super) fn progress(&self) -> Option<std::borrow::Cow<'static, str>> {
         match self {
-            Self::Preparing(_) => Some("Скачиваем и проверяем обновление…"),
-            Self::Restarting => Some("Перезапускаем AI Unlocker…"),
+            Self::Preparing(_) => Some(tr!(
+                "Downloading and verifying update…",
+                "Скачиваем и проверяем обновление…",
+                "در حال دانلود و بررسی به‌روزرسانی…"
+            )),
+            Self::Restarting => Some(tr!(
+                "Restarting AI Unlocker…",
+                "Перезапускаем AI Unlocker…",
+                "در حال راه‌اندازی مجدد AI Unlocker…"
+            )),
             _ => None,
         }
     }
@@ -51,7 +59,12 @@ pub(super) fn ready<T>(rx: &Task<T>) -> Option<Result<T, String>> {
     match rx.try_recv() {
         Ok(result) => Some(result),
         Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => Some(Err("Фоновая операция прервана".into())),
+        Err(TryRecvError::Disconnected) => Some(Err(tr_raw!(
+            "Background operation interrupted",
+            "Фоновая операция прервана",
+            "عملیات پس‌زمینه متوقف شد"
+        )
+        .into())),
     }
 }
 
@@ -70,9 +83,13 @@ pub(super) fn update_button(app: &mut App, ui: &mut egui::Ui) {
             ui.add_enabled(
                 !app.is_busy() && matches!(app.app_update, Update::Idle),
                 egui::Button::new(
-                    egui::RichText::new("Обновить AI Unlocker")
-                        .color(color)
-                        .strong(),
+                    egui::RichText::new(tr!(
+                        "Update AI Unlocker",
+                        "Обновить AI Unlocker",
+                        "به‌روزرسانی AI Unlocker"
+                    ))
+                    .color(color)
+                    .strong(),
                 )
                 .fill(color.gamma_multiply(0.10))
                 .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.76)))
@@ -80,8 +97,10 @@ pub(super) fn update_button(app: &mut App, ui: &mut egui::Ui) {
             )
         })
         .inner
-        .on_hover_text(format!(
+        .on_hover_text(trf!(
+            "Version {} · download and restart",
             "Версия {} · скачивание и перезапуск",
+            "نسخه {} · دانلود و راه‌اندازی مجدد",
             release.display_version()
         ));
     if response.clicked() {
@@ -102,7 +121,12 @@ pub(super) fn update_dialog(app: &mut App, ctx: &egui::Context) {
         if let Some(result) = ready(rx) {
             if app.is_busy() && result.is_ok() {
                 app.app_update = Update::Error(
-                    "Дождитесь применения текущих настроек и повторите обновление.".into(),
+                    tr_raw!(
+                        "Wait for current settings to finish applying and try updating again.",
+                        "Дождитесь применения текущих настроек и повторите обновление.",
+                        "لطفاً منتظر اعمال تنظیمات فعلی بمانید و دوباره به‌روزرسانی کنید."
+                    )
+                    .into(),
                 );
                 return;
             }
@@ -119,9 +143,26 @@ pub(super) fn update_dialog(app: &mut App, ctx: &egui::Context) {
         Update::Idle => {}
         Update::Manual => {
             let modal = egui::Modal::new(egui::Id::new("manual-update")).show(ctx, |ui| {
-                ui.heading("Обновление AI Unlocker");
-                ui.label("Скачайте установщик для своей системы со страницы релизов.");
-                ui.button("Открыть релизы").clicked()
+                ui.heading(
+                    tr!(
+                        "Update AI Unlocker",
+                        "Обновление AI Unlocker",
+                        "به‌روزرسانی AI Unlocker"
+                    )
+                    .as_ref(),
+                );
+                ui.label(
+                    tr!(
+                        "Download the installer for your system from the releases page.",
+                        "Скачайте установщик для своей системы со страницы релизов.",
+                        "نصب‌کننده مناسب سیستم خود را از صفحه انتشارها دانلود کنید."
+                    )
+                    .as_ref(),
+                );
+                ui.button(
+                    tr!("Open releases", "Открыть релизы", "باز کردن انتشارها").as_ref(),
+                )
+                .clicked()
             });
             if modal.inner {
                 crate::utils::open_url(crate::update::RELEASES_LATEST_URL);
@@ -134,16 +175,31 @@ pub(super) fn update_dialog(app: &mut App, ctx: &egui::Context) {
             egui::Modal::new(egui::Id::new("preparing-update")).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Подготовка обновления AI Unlocker…");
+                    ui.label(
+                        tr!(
+                            "Preparing AI Unlocker update…",
+                            "Подготовка обновления AI Unlocker…",
+                            "در حال آماده‌سازی به‌روزرسانی AI Unlocker…"
+                        )
+                        .as_ref(),
+                    );
                 });
             });
         }
         Update::Error(error) => {
             let modal = egui::Modal::new(egui::Id::new("update-error")).show(ctx, |ui| {
                 ui.set_max_width(440.0);
-                ui.heading("Обновление остановлено");
-                ui.label(error);
-                ui.button("Закрыть").clicked()
+                ui.heading(
+                    tr!(
+                        "Update stopped",
+                        "Обновление остановлено",
+                        "به‌روزرسانی متوقف شد"
+                    )
+                    .as_ref(),
+                );
+                ui.label(crate::i18n::display(error).as_ref());
+                ui.button(tr!("Close", "Закрыть", "بستن").as_ref())
+                    .clicked()
             });
             if modal.inner || modal.should_close() {
                 app.app_update = Update::Idle;

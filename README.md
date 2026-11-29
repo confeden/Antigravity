@@ -1,81 +1,86 @@
+**[English](README.md)** | [Русский](README.ru.md) | [فارسی](README.fa.md)
+
 # AI Unlocker
 
-Утилита локальной сетевой маршрутизации, настройки DNS/прокси и совместимости среды для Windows, Linux и macOS, поддерживающая Antigravity 2.0, Antigravity IDE, Antigravity CLI и расширение Antigravity для VS Code. Настройка выполняется локально один раз для компьютера, а после обновлений клиента локальная конфигурация автоматически восстанавливается.
+A local network routing, DNS/proxy configuration, and environment compatibility utility for Windows, Linux, and macOS supporting Antigravity 2.0, Antigravity IDE, Antigravity CLI, and the Antigravity extension for VS Code. Configuration is applied locally once per machine, and after client updates the local setup is automatically restored.
 
-Видеоинструкция: https://youtu.be/aybWT_7wtqA
+Video guide: https://youtu.be/aybWT_7wtqA
 
-## Установка
+## Installation
 
-1. Скачайте установщик `AI_Unlocker_setup-<версия>.exe` в [Releases](https://github.com/confeden/Antigravity/releases), запустите его и откройте **AI Unlocker** из меню «Пуск». Установите Antigravity с [официального сайта](https://antigravity.google/download).
-2. Запустите программу **от имени администратора** (правой кнопкой по файлу). Права администратора требуются для установки локальной сетевой службы и правил DNS; без них применяется только локальная конфигурация клиента.
-3. Нажмите **«Включить всё»** (Antigravity закроется на пару секунд).
-4. Запустите Antigravity, войдите в аккаунт и напишите что-нибудь в чат. Карточка вверху окна станет зелёной: **«Работает. Модель ответила …»**.
+1. Download the `AI_Unlocker_setup-<version>.exe` installer from [Releases](https://github.com/confeden/Antigravity/releases), run it, and open **AI Unlocker** from the Start menu. Install Antigravity from the [official website](https://antigravity.google/download).
+2. Run the program **as administrator** (right-click the file). Administrator privileges are required to install the local network service and DNS rules; without them, only the local client configuration is applied.
+3. Click **“Enable all”** (Antigravity will close for a couple of seconds).
+4. Launch Antigravity, sign in to your account, and send a message in chat. The card at the top of the window will turn green: **“Working. Model replied …”**.
 
-Любой переключатель можно выключить: выключение и есть откат этой части.
+Any switch can be turned off: turning it off reverts that part.
 
-AI Unlocker проверяет GitHub Releases при каждом открытии окна и затем раз в 8 часов. Кнопка **«Обновить AI Unlocker»** скачивает установщик для вашей системы, проверяет его и перезапускает AI Unlocker с теми же правами. Настройки сохраняются, IDE можно оставить открытыми. В Windows опция **«Автозапуск оболочки AI Unlocker»** запускает окно при входе в систему.
+AI Unlocker checks GitHub Releases every time the window opens and every 8 hours thereafter. The **“Update AI Unlocker”** button downloads the installer for your system, verifies it, and restarts AI Unlocker with the same privileges. Settings are preserved and IDEs can stay open. On Windows, **“Autostart AI Unlocker shell”** launches the window at sign-in.
 
-Свой DNS: в «Настройках для опытных» можно вписать свой DNS-сервер (IPv4). Он участвует в пуле наравне с остальными, и каждый его ответ сверяется с эталонным, поэтому сервер без подмены ничего не ломает.
+Custom DNS: in Settings you can enter your own DNS server(s) (IPv4, DoH, or DoT). They join the pool alongside the built-in providers, and every response is verified against a reference resolver.
 
-## С VPN и без
+## Languages
 
-Ничего настраивать не нужно, ни с VPN, ни с чужим DNS. Трафик настроенных хостов проходит через локальную службу на вашем компьютере без перехвата системным VPN. Маршрут выбирается автоматически по тому, **на каком реально получен ответ сервера**, а не по задержке; маршрут с ошибкой временно откладывается.
+AI Unlocker supports **English**, **Русский** (Russian), and **فارسی** (Persian). It automatically detects your system language on first launch, and you can switch languages anytime from the sidebar (`EN` / `RU` / `FA`), the Settings tab, in the terminal UI (`l`), or via `--lang en|ru|fa`.
 
-## Терминальная версия (TUI)
+## With and without VPN
 
-Для сервера по SSH или если окно не открывается. Команда сама берёт последнюю версию.
+Nothing extra needs to be configured, whether you use a VPN or custom DNS. Traffic for configured hosts goes through the local service on your PC without being intercepted by a system VPN. The route is chosen automatically based on **which route actually received a server response**, not latency; failing routes are temporarily deferred.
+
+## Terminal version (TUI)
+
+For a server over SSH or when the GUI window does not open. The command automatically fetches the latest release:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/confeden/Antigravity/main/tui.sh | sh
 ```
 
-В PowerShell от администратора:
+In PowerShell as administrator:
 
 ```powershell
 irm https://raw.githubusercontent.com/confeden/Antigravity/main/tui.ps1 | iex
 ```
 
-Стрелки: выбор, Пробел: включить или выключить, `q`: выход.
+Arrow keys: navigate, Space/Enter: toggle, `l`: switch language, `q`: quit.
 
 ## Linux
 
-Распакуйте `AG_<версия>_linux.tar.gz` (x86-64) и выполните `bash install.sh`. Открывайте **AI Unlocker** из меню приложений. Если Antigravity стоит в папке root (`/opt`), пароль через pkexec понадобится только для записи патча.
+Extract `AG_<version>_linux.tar.gz` (x86-64) and run `bash install.sh`. Open **AI Unlocker** from your applications menu. If Antigravity is installed in root's directory (`/opt`), a `pkexec` password is only requested when writing the patch. See [linux/README.md](linux/README.md).
 
 ## macOS
 
-Нужен Mac с Apple Silicon и macOS 13 или новее. Распакуйте `AG_<версия>_macos.tar.gz` и откройте `Установить.command`. Установщик добавит **AI Unlocker** в папку `~/Applications`. Если macOS заблокирует первый запуск установщика, подтвердите его в «Системные настройки → Конфиденциальность и безопасность».
+Requires a Mac with Apple Silicon and macOS 13 or newer. Extract `AG_<version>_macos.tar.gz` and open `Установить.command`. The installer adds **AI Unlocker** to `~/Applications`. If macOS blocks the first launch, allow it in **System Settings → Privacy & Security**.
 
-## Если не работает
+## Troubleshooting
 
-Смотрите карточку вверху окна: она пишет, что мешает (антивирус, файрвол, другая программа) и что делать. Не помогло — напишите об этом в группу.
+Check the card at the top of the window: it explains what is blocking it (antivirus, firewall, another program) and what to do. If that didn't help, ask in the Telegram group.
 
-## Что меняется в системе
+## What changes on the system
 
-Всё точечно и откатывается переключателями в окне.
+Everything is targeted and reversible via the switches in the window.
 
-1. **Локальная конфигурация клиента** (`language_server.exe`, `agy.exe`): применяются точечные обратимые изменения (включая изоляцию локального прокси через отдельную переменную `AG_LS_PROXY`, не затрагивающую системный `HTTPS_PROXY`). Размер файлов не меняется, при отключении изменения полностью откатываются.
-2. **Локальный прокси и служба** (`%ProgramData%\AGUnlocker`, порт `127.0.0.1:53129`): на него указывает только `AG_LS_PROXY`. Системный `HTTPS_PROXY` не трогается, `git` и браузеры работают как раньше. TLS не расшифровывается, сертификаты не ставятся.
-3. **DNS-правила (NRPT)** только для `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com` и `aicode.googleapis.com` (голосовые запросы). Остальной DNS, включая вход в аккаунт, идёт обычным путём.
-4. **Приоритет IPv4** над IPv6, только если у вас нет глобального IPv6; снимается при откате.
+1. **Local client configuration** (`language_server.exe`, `agy.exe`): targeted reversible changes are applied (including isolating the local proxy via a separate `AG_LS_PROXY` variable without touching the system `HTTPS_PROXY`). File sizes do not change, and turning off the switch fully reverts the changes.
+2. **Local proxy and service** (`%ProgramData%\AGUnlocker`, port `127.0.0.1:53129`): only `AG_LS_PROXY` points to it. System `HTTPS_PROXY` is untouched, so `git` and browsers continue working as before. TLS is not decrypted and no certificates are installed.
+3. **DNS rules (NRPT)** only for `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, and `aicode.googleapis.com` (voice requests). All other DNS, including account sign-in, takes the normal path.
+4. **IPv4 priority** over IPv6, only if you do not have global IPv6; removed on rollback.
 
-Gemini CLI не поддерживается из-за ограничений аутентификации на стороне сервиса.
+Gemini CLI is not supported due to server-side authentication restrictions.
 
-В открытом коде нет списка встроенных выходов и серверной части маршрута «Прокси из группы» (чтобы чужие серверы не перегружались); без них программа собирается и работает на остальных маршрутах.
+The open-source repository does not include the list of built-in exits or the server side of the “Group proxy” route (to prevent overloading third-party servers); without them, the application still compiles and works on the remaining routes.
 
 ## VirusTotal
 
-Антивирусы могут реагировать на программы без цифровой подписи и со сложным содержимым. Исходный код открыт; если не доверяете - запускайте на виртуальной машине.
+Antiviruses may flag unsigned binaries with complex networking logic. The source code is open; if you do not trust the binary, run it in a virtual machine or build from source.
 
-## Лицензия и отказ от ответственности
+## License and disclaimer
 
-AI Unlocker — независимая сторонняя утилита; она не аффилирована с Google LLC или другими правообладателями и не одобрена ими, все товарные знаки принадлежат их владельцам. Проект не содержит и не распространяет чужой проприетарный код, файлы или ключи. Все изменения выполняются исключительно локально на устройстве пользователя, по его инициативе и полностью обратимы. Пользователь самостоятельно несёт ответственность за соблюдение применимого законодательства и условий использования (ToS/EULA) сторонних сервисов. Полный текст условий — в файле [LICENSE](LICENSE).
+AI Unlocker is an independent third-party utility; it is not affiliated with or endorsed by Google LLC or other rights holders, and all trademarks belong to their respective owners. The project does not contain or distribute third-party proprietary code, files, or keys. All changes are performed strictly locally on the user's device, at their own initiative, and are completely reversible. The user is solely responsible for complying with applicable laws and third-party Terms of Service (ToS/EULA). Full terms are in [LICENSE](LICENSE).
 
 ---
 
-# Создано с ❤️
+# Made with ❤️
 
-🙋 **Группа в Телеграм:** [@nova_txt](https://t.me/nova_txt) — вопросы, новости,
-поддержка.
+🙋 **Telegram group:** [@nova_txt](https://t.me/nova_txt) — questions, news, support.
 
-❤ **[Благодарности](https://nova.gratis/donate/)** — если AI Unlocker оказался полезным.
-Это необязательный способ сказать "спасибо".
+❤ **[Donate](https://nova.gratis/donate/)** — if you found AI Unlocker useful.
+An optional way to say “thank you”.

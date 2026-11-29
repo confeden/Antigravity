@@ -20,9 +20,17 @@ fn storefront_url_with_code(code: &str) -> String {
 
 fn registration_note(open_store: bool) -> &'static str {
     if open_store {
-        "Витрина открыта в браузере."
+        tr_raw!(
+            "Storefront opened in browser.",
+            "Витрина открыта в браузере.",
+            "فروشگاه در مرورگر باز شد."
+        )
     } else {
-        "Устройство зарегистрировано."
+        tr_raw!(
+            "Device registered.",
+            "Устройство зарегистрировано.",
+            "دستگاه ثبت شد."
+        )
     }
 }
 
@@ -158,20 +166,40 @@ impl PaidActivation {
         }
     }
 
-    pub(super) fn progress_message(&self) -> Option<&str> {
+    pub(super) fn progress_message(&self) -> Option<std::borrow::Cow<'static, str>> {
         if let Some((action, _)) = &self.pending {
             match action {
-                Action::Register => return Some("Открываем Витрину…"),
-                Action::Inspect => return Some("Проверяем открытые IDE…"),
+                Action::Register => {
+                    return Some(tr!(
+                        "Opening Storefront…",
+                        "Открываем Витрину…",
+                        "در حال باز کردن فروشگاه…"
+                    ))
+                }
+                Action::Inspect => {
+                    return Some(tr!(
+                        "Checking open IDEs…",
+                        "Проверяем открытые IDE…",
+                        "در حال بررسی IDEهای باز…"
+                    ))
+                }
                 Action::Apply => {
                     let enabling = self
                         .pending_transition
                         .as_ref()
                         .is_none_or(|t| t.enable_mode);
                     return Some(if enabling {
-                        "Применяем маршрутизацию PAID…"
+                        tr!(
+                            "Applying PAID routing…",
+                            "Применяем маршрутизацию PAID…",
+                            "در حال اعمال مسیریابی PAID…"
+                        )
                     } else {
-                        "Отключаем маршрутизацию PAID…"
+                        tr!(
+                            "Disabling PAID routing…",
+                            "Отключаем маршрутизацию PAID…",
+                            "در حال غیرفعال کردن مسیریابی PAID…"
+                        )
                     });
                 }
                 Action::Check => {}
@@ -240,10 +268,24 @@ impl PaidActivation {
                     Action::Apply => crate::paid_windows::transition_apps(&apply_apps)
                         .map(|()| ResultValue::Applied),
                     Action::Register => device
-                        .ok_or("Сначала получите код устройства".to_string())
+                        .ok_or_else(|| {
+                            tr_raw!(
+                                "Get the device code first",
+                                "Сначала получите код устройства",
+                                "ابتدا کد دستگاه را دریافت کنید"
+                            )
+                            .to_string()
+                        })
                         .and_then(|device| device.register().map(|()| ResultValue::Registered)),
                     Action::Check => device
-                        .ok_or("Сначала получите код устройства".to_string())
+                        .ok_or_else(|| {
+                            tr_raw!(
+                                "Get the device code first",
+                                "Сначала получите код устройства",
+                                "ابتدا کد دستگاه را دریافت کنید"
+                            )
+                            .to_string()
+                        })
                         .and_then(|device| device.check().map(ResultValue::License)),
                 };
                 let _ = tx.send(result);
@@ -263,7 +305,12 @@ impl PaidActivation {
             let action = *action;
             let result = match rx.try_recv() {
                 Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Err("Операция прервалась".into()),
+                Err(TryRecvError::Disconnected) => Err(tr_raw!(
+                    "Operation interrupted",
+                    "Операция прервалась",
+                    "عملیات متوقف شد"
+                )
+                .into()),
                 Ok(result) => result,
             };
             self.pending = None;
@@ -325,11 +372,18 @@ impl PaidActivation {
                 Err(error) if matches!(action, Action::Check) => {
                     self.last_check = Some(now);
                     self.next_check = Some(now + STATUS_CHECK_EVERY);
-                    crate::dns_forwarder::log_proxy(&format!(
-                        "Проверка срока лицензии PAID не удалась: {error}"
+                    crate::dns_forwarder::log_proxy(&trf_raw!(
+                        "PAID license expiry check failed: {}",
+                        "Проверка срока лицензии PAID не удалась: {}",
+                        "بررسی اعتبار مجوز PAID ناموفق بود: {}",
+                        error
                     ));
-                    self.pending_logs
-                        .push(format!("Проверка срока лицензии PAID: {error}"));
+                    self.pending_logs.push(trf_raw!(
+                        "PAID license check: {}",
+                        "Проверка срока лицензии PAID: {}",
+                        "بررسی مجوز PAID: {}",
+                        error
+                    ));
                 }
                 Err(error) => {
                     if matches!(action, Action::Register) {
@@ -379,31 +433,60 @@ impl PaidActivation {
         ui.horizontal_wrapped(|ui| {
             if selected {
                 if ui
-                    .add_enabled(idle, egui::Button::new("Отключить PAID"))
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(
+                            tr!("Disable PAID", "Отключить PAID", "غیرفعال کردن PAID").as_ref(),
+                        ),
+                    )
                     .clicked()
                 {
                     self.request_apps(Vec::new(), ui.ctx());
                 }
             } else if self.license.eligible
                 && ui
-                    .add_enabled(idle, egui::Button::new("Включить PAID"))
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(
+                            tr!("Enable PAID", "Включить PAID", "فعال کردن PAID").as_ref(),
+                        ),
+                    )
                     .clicked()
             {
                 if found_paid_apps.is_empty() {
-                    self.note = Some("Поддерживаемые IDE для PAID не найдены.".into());
+                    self.note = Some(
+                        tr_raw!(
+                            "No supported IDEs found for PAID.",
+                            "Поддерживаемые IDE для PAID не найдены.",
+                            "هیچ IDE پشتیبانی‌شده‌ای برای PAID یافت نشد."
+                        )
+                        .into(),
+                    );
                 } else {
                     self.request_apps(found_paid_apps.to_vec(), ui.ctx());
                 }
             }
             if ui
-                .add_enabled(idle, egui::Button::new("Открыть Витрину"))
+                .add_enabled(
+                    idle,
+                    egui::Button::new(
+                        tr!("Open Storefront", "Открыть Витрину", "باز کردن فروشگاه").as_ref(),
+                    ),
+                )
                 .clicked()
             {
                 self.open_storefront(ui.ctx());
             }
         });
         if let Some(msg) = self.status_message() {
-            ui.add(egui::Label::new(egui::RichText::new(msg).size(12.0).color(colors.muted)).wrap());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(crate::i18n::display(msg).as_ref())
+                        .size(12.0)
+                        .color(colors.muted),
+                )
+                .wrap(),
+            );
         }
     }
 
@@ -415,37 +498,72 @@ impl PaidActivation {
         let enable_mode = *enable_mode;
         let dialog = egui::Modal::new(egui::Id::new("paid-routing-confirmation")).show(ctx, |ui| {
             ui.set_max_width(430.0);
-            ui.heading(if enable_mode {
-                "Активировать лицензию PAID"
+            let heading = if enable_mode {
+                tr!(
+                    "Activate PAID license",
+                    "Активировать лицензию PAID",
+                    "فعال‌سازی مجوز PAID"
+                )
             } else {
-                "Отключить маршрутизацию PAID"
-            });
-            ui.label(if enable_mode {
-                "Рекомендуется вручную закрыть следующие программы перед активацией:"
+                tr!(
+                    "Disable PAID routing",
+                    "Отключить маршрутизацию PAID",
+                    "غیرفعال کردن مسیریابی PAID"
+                )
+            };
+            ui.heading(heading.as_ref());
+            let body = if enable_mode {
+                tr!(
+                    "It is recommended to manually close the following programs before activation:",
+                    "Рекомендуется вручную закрыть следующие программы перед активацией:",
+                    "توصیه می‌شود پیش از فعال‌سازی، برنامه‌های زیر را به‌صورت دستی ببندید:"
+                )
             } else if names.contains(&PaidApp::ClaudeDesktop.label()) {
-                "Перед отключением PAID выйдите из Claude Desktop через значок в трее."
+                tr!(
+                    "Before disabling PAID, quit Claude Desktop from the system tray icon.",
+                    "Перед отключением PAID выйдите из Claude Desktop через значок в трее.",
+                    "پیش از غیرفعال کردن PAID، از Claude Desktop از طریق آیکون نوار سیستم خارج شوید."
+                )
             } else {
-                "Следующие IDE перестанут использовать серверы PAID. Закрывать их не нужно."
-            });
+                tr!(
+                    "The following IDEs will stop using PAID servers. No need to close them.",
+                    "Следующие IDE перестанут использовать серверы PAID. Закрывать их не нужно.",
+                    "IDEهای زیر دیگر از سرورهای PAID استفاده نخواهند کرد. نیازی به بستن آن‌ها نیست."
+                )
+            };
+            ui.label(body.as_ref());
             for name in names {
                 ui.label(*name);
             }
             if enable_mode {
-                ui.label(if names.contains(&PaidApp::ClaudeDesktop.label()) {
-                    "Выйдите из Claude через трей и снова откройте его из меню «Пуск»."
+                let extra = if names.contains(&PaidApp::ClaudeDesktop.label()) {
+                    tr!(
+                        "Quit Claude via the tray and reopen it from the Start menu.",
+                        "Выйдите из Claude через трей и снова откройте его из меню «Пуск».",
+                        "از طریق نوار سیستم از Claude خارج شوید و دوباره از منوی Start باز کنید."
+                    )
                 } else {
-                    "Если IDE останется открытой, запустите её заново, чтобы применить настройки."
-                });
+                    tr!(
+                        "If an IDE stays open, restart it to apply settings.",
+                        "Если IDE останется открытой, запустите её заново, чтобы применить настройки.",
+                        "اگر IDE باز ماند، برای اعمال تنظیمات آن را مجدداً راه‌اندازی کنید."
+                    )
+                };
+                ui.label(extra.as_ref());
             }
+            let confirm_btn = if enable_mode {
+                tr!(
+                    "Continue activation",
+                    "Продолжить активацию",
+                    "ادامه فعال‌سازی"
+                )
+            } else {
+                tr!("Disable PAID", "Отключить PAID", "غیرفعال کردن PAID")
+            };
             ui.horizontal(|ui| {
                 (
-                    ui.button(if enable_mode {
-                        "Продолжить активацию"
-                    } else {
-                        "Отключить PAID"
-                    })
-                    .clicked(),
-                    ui.button("Отмена").clicked(),
+                    ui.button(confirm_btn.as_ref()).clicked(),
+                    ui.button(tr!("Cancel", "Отмена", "لغو").as_ref()).clicked(),
                 )
             })
             .inner
@@ -486,8 +604,7 @@ mod tests {
         activation.tick(&ctx);
         let note = activation.status_message().unwrap_or_default();
         assert!(!note.contains(code), "note must not show device code: {note}");
-        assert_eq!(note, "Устройство зарегистрировано.");
-        assert_eq!(registration_note(true), "Витрина открыта в браузере.");
+        assert_eq!(note, registration_note(false));
         assert!(!registration_note(true).contains(code));
     }
 }

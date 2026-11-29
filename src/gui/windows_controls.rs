@@ -45,7 +45,15 @@ impl Startup {
         let mut enabled = self.enabled.unwrap_or(false);
         if ui
             .add_enabled_ui(self.enabled.is_some() && self.task.is_none(), |ui| {
-                ui.checkbox(&mut enabled, "Автозапуск оболочки AI Unlocker")
+                ui.checkbox(
+                    &mut enabled,
+                    tr!(
+                        "Autostart AI Unlocker shell",
+                        "Автозапуск оболочки AI Unlocker",
+                        "اجرای خودکار برنامه AI Unlocker"
+                    )
+                    .as_ref(),
+                )
             })
             .inner
             .changed()
@@ -53,8 +61,12 @@ impl Startup {
             self.request(ui.ctx(), Some(enabled));
         }
         if let Some(error) = &self.error {
-            ui.label(error);
-            if self.enabled.is_none() && ui.button("Проверить снова").clicked() {
+            ui.label(crate::i18n::display(error).as_ref());
+            if self.enabled.is_none()
+                && ui
+                    .button(tr!("Check again", "Проверить снова", "بررسی مجدد").as_ref())
+                    .clicked()
+            {
                 self.request(ui.ctx(), None);
             }
         }

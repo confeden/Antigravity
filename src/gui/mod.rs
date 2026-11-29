@@ -103,10 +103,12 @@ pub struct App {
     /// (`renderer::confirm`).
     frames: u8,
     theme: crate::settings::ThemeMode,
+    language: crate::i18n::Language,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::i18n::set_gui_shaping(true);
         theme::apply(&cc.egui_ctx);
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             renderer::watch_device(&rs.device);
@@ -135,6 +137,7 @@ impl App {
         // from here on — two writers each saving the whole thing meant whichever
         // saved last silently reverted the other.
         let settings = Settings::load();
+        crate::i18n::set(settings.language);
         theme::set_preference(&cc.egui_ctx, settings.theme);
         Self {
             screen: Screen::Main,
@@ -171,6 +174,7 @@ impl App {
             report_clipboard_at: None,
             frames: 0,
             theme: settings.theme,
+            language: settings.language,
         }
     }
 
@@ -310,9 +314,26 @@ impl eframe::App for App {
             }
             Screen::Deactivated => {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    ui.heading("Анлокер полностью деактивирован");
-                    ui.label("Патчи, обход ошибки 400 и фоновые службы удалены.");
-                    if ui.button("Закрыть").clicked() {
+                    ui.heading(
+                        tr!(
+                            "Unlocker is completely deactivated",
+                            "Анлокер полностью деактивирован",
+                            "آنلاکر به\u{200C}طور کامل غیرفعال شد"
+                        )
+                        .as_ref(),
+                    );
+                    ui.label(
+                        tr!(
+                            "Patches, 400 error bypass, and background services have been removed.",
+                            "Патчи, обход ошибки 400 и фоновые службы удалены.",
+                            "پچ\u{200C}ها، دور زدن خطای 400 و سرویس\u{200C}های پس\u{200C}زمینه حذف شدند."
+                        )
+                        .as_ref(),
+                    );
+                    if ui
+                        .button(tr!("Close", "Закрыть", "بستن").as_ref())
+                        .clicked()
+                    {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -373,8 +394,10 @@ pub fn run() -> Result<(), String> {
             // recreated", which is all the second attempt used to report).
             Err(e @ eframe::Error::WinitEventLoop(_)) => {
                 renderer::forget();
-                return Err(format!(
+                return Err(trf_raw!(
+                    "no access to graphical display: {}",
                     "нет доступа к графическому дисплею: {}",
+                    "دسترسی به نمایشگر گرافیکی وجود ندارد: {}",
                     without_source_location(&e.to_string())
                 ));
             }
@@ -386,7 +409,12 @@ pub fn run() -> Result<(), String> {
     // says more about this start (a session with no desktop) than about the
     // machine, so the next start gets the whole chain again.
     renderer::forget();
-    Err(format!("не удалось открыть окно ({})", failures.join("; ")))
+    Err(trf_raw!(
+        "failed to open window ({})",
+        "не удалось открыть окно ({})",
+        "باز کردن پنجره ناموفق بود ({})",
+        failures.join("; ")
+    ))
 }
 
 /// winit's `os error at <file>.rs:<line>: <what>` is for its own developers;

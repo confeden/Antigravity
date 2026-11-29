@@ -78,26 +78,64 @@ pub const RADIUS_SMALL: u8 = 6;
 /// renders and a machine without the file (any Linux box, a stripped Windows
 /// image) simply keeps the default face instead of showing nothing.
 fn install_font(ctx: &egui::Context) {
-    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    // Semibold first, as asked; plain Segoe UI is the near-miss worth taking
-    // before falling all the way back to Ubuntu-Light.
-    let candidates = ["seguisb.ttf", "segoeui.ttf"];
-    let segoe = candidates.iter().find_map(|f| {
-        let path = std::path::Path::new(&dir).join("Fonts").join(f);
-        std::fs::read(&path).ok().map(|b| (*f, b))
-    });
-
     let mut fonts = egui::FontDefinitions::default();
-    if let Some((name, bytes)) = segoe {
+
+    #[cfg(windows)]
+    let extra_font = {
+        let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        // Semibold first, as asked; plain Segoe UI is the near-miss worth taking
+        // before falling all the way back to Ubuntu-Light.
+        let candidates = ["seguisb.ttf", "segoeui.ttf"];
+        candidates.iter().find_map(|f| {
+            let path = std::path::Path::new(&dir).join("Fonts").join(f);
+            std::fs::read(&path).ok().map(|b| (*f, b))
+        })
+    };
+
+    #[cfg(target_os = "macos")]
+    let extra_font = {
+        let candidates = [
+            "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ];
+        candidates
+            .iter()
+            .find_map(|p| std::fs::read(p).ok().map(|b| (*p, b)))
+    };
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let extra_font = {
+        let candidates = [
+            "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ];
+        candidates
+            .iter()
+            .find_map(|p| std::fs::read(p).ok().map(|b| (*p, b)))
+    };
+
+    if let Some((name, bytes)) = extra_font {
         fonts.font_data.insert(
             name.to_string(),
             std::sync::Arc::new(egui::FontData::from_owned(bytes)),
         );
+        #[cfg(windows)]
         fonts
             .families
             .entry(egui::FontFamily::Proportional)
             .or_default()
             .insert(0, name.to_string());
+        // On Linux/macOS, append as fallback so Latin/Cyrillic keep Ubuntu-Light
+        // while Arabic/Persian glyphs resolve from the system font.
+        #[cfg(not(windows))]
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push(name.to_string());
     }
     fonts.font_data.insert(
         "Lucide".into(),

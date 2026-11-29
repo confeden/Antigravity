@@ -22,8 +22,16 @@ use std::time::Duration;
 use crate::gate::View;
 use crate::ops::{Cap, Status};
 
-pub const VPN_TRAFFIC_NOTICE: &str = "Трафик анлокера идёт через VPN.\n\
-    Если возникают ошибки, добавьте анлокер в исключения приложения VPN.";
+pub fn vpn_traffic_notice() -> std::borrow::Cow<'static, str> {
+    tr!(
+        "Unlocker traffic goes through VPN.\n\
+         If errors occur, add AI Unlocker to your VPN app exclusions.",
+        "Трафик анлокера идёт через VPN.\n\
+         Если возникают ошибки, добавьте анлокер в исключения приложения VPN.",
+        "ترافیک آنلاکر از VPN عبور می‌کند.\n\
+         در صورت بروز خطا، آنلاکر را به استثناهای برنامه VPN اضافه کنید."
+    )
+}
 
 /// How the card is coloured, and how loud it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +62,20 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Action::EnableAll => "Включить всё",
-            Action::Elevate => "Перезапустить от имени администратора",
-            Action::Repair => "Починить",
-            Action::Verify => "Пройти верификацию в браузере",
+            Action::EnableAll => tr!("Enable all", "Включить всё", "فعال‌سازی همه"),
+            Action::Elevate => tr!(
+                "Restart as administrator",
+                "Перезапустить от имени администратора",
+                "راه‌اندازی مجدد با دسترسی مدیر"
+            ),
+            Action::Repair => tr!("Repair", "Починить", "تعمیر"),
+            Action::Verify => tr!(
+                "Verify in browser",
+                "Пройти верификацию в браузере",
+                "تأیید هویت در مرورگر"
+            ),
         }
     }
 }
@@ -280,50 +296,96 @@ pub fn provider_name(name: &str) -> String {
 }
 
 /// The master switch of the bypass: what it is called and what it does.
-pub const BYPASS_TEXT: (&str, &str) = (
-    "Снять ошибку 400 в чате с ИИ",
-    "Сам находит рабочий путь до серверов Google и переключается, если путь \
-     перестал работать — с VPN и без.",
-);
+pub fn bypass_text() -> (&'static str, &'static str) {
+    (
+        tr_raw!(
+            "Bypass error 400 in AI chat",
+            "Снять ошибку 400 в чате с ИИ",
+            "رفع خطای 400 در گفت‌وگو با هوش مصنوعی"
+        ),
+        tr_raw!(
+            "Automatically finds a working path to Google servers and switches if a path stops working — with or without VPN.",
+            "Сам находит рабочий путь до серверов Google и переключается, если путь \
+             перестал работать — с VPN и без.",
+            "به‌طور خودکار مسیر سالم به سرورهای گوگل را پیدا می‌کند و در صورت اختلال تغییر مسیر می‌دهد — با VPN یا بدون آن."
+        ),
+    )
+}
 
 /// What a switch is called and what it does, in both front ends.
 pub fn switch_text(cap: Cap) -> (&'static str, &'static str) {
     match cap {
         Cap::ClientPatch => (
-            "Вход в аккаунт из-под санкций",
-            "Снимает блокировку входа в Google-аккаунт из санкционного региона.",
+            tr_raw!(
+                "Account sign-in under sanctions",
+                "Вход в аккаунт из-под санкций",
+                "ورود به حساب کاربری در شرایط تحریم"
+            ),
+            tr_raw!(
+                "Removes the regional Google account sign-in block.",
+                "Снимает блокировку входа в Google-аккаунт из санкционного региона.",
+                "محدودیت منطقه‌ای ورود به حساب گوگل را برطرف می‌کند."
+            ),
         ),
         Cap::Watchdog => (
-            "Автопатч",
-            "Сам накладывает патч на найденный Antigravity — сразу после установки и после каждого обновления, которое его стирает.",
+            tr_raw!("Auto-patch", "Автопатч", "پچ خودکار"),
+            tr_raw!(
+                "Automatically patches detected Antigravity installations — right after install and after any update that overwrites it.",
+                "Сам накладывает патч на найденный Antigravity — сразу после установки и после каждого обновления, которое его стирает.",
+                "به‌طور خودکار پچ را روی Antigravity یافت‌شده اعمال می‌کند — بلافاصله پس از نصب و پس از هر به‌روزرسانی."
+            ),
         ),
         Cap::Dns => (
-            "Обход через DNS",
-            "Служба на этом компьютере отвечает на имена двух серверов Google и держит их \
-             разрешающимися через сервисы разблокировки. Без неё обход не работает.",
+            tr_raw!("DNS bypass", "Обход через DNS", "دور زدن از طریق DNS"),
+            tr_raw!(
+                "A local service answers requests for the two Google server hostnames and resolves them through unblocking providers. Without it, the bypass does not work.",
+                "Служба на этом компьютере отвечает на имена двух серверов Google и держит их \
+                 разрешающимися через сервисы разблокировки. Без неё обход не работает.",
+                "سرویس محلی روی این رایانه نام دو سرور گوگل را از طریق سرویس‌های رفع محدودیت پاسخ می‌دهد. بدون آن دور زدن کار نمی‌کند."
+            ),
         ),
         Cap::LocalProxy => (
-            "Локальный прокси",
-            "Соединения Antigravity с этими двумя серверами идут через посредника внутри \
-             вашего компьютера: он выбирает путь, который реально работает, и переключается \
-             сам. Содержимое не расшифровывается — посредник только передаёт байты.",
+            tr_raw!("Local proxy", "Локальный прокси", "پروکسی محلی"),
+            tr_raw!(
+                "Antigravity connections to these two servers go through a local relay on your PC: it picks a working route and switches automatically. Traffic is not decrypted — it only forwards bytes.",
+                "Соединения Antigravity с этими двумя серверами идут через посредника внутри \
+                 вашего компьютера: он выбирает путь, который реально работает, и переключается \
+                 сам. Содержимое не расшифровывается — посредник только передаёт байты.",
+                "اتصال‌های Antigravity به این دو سرور از طریق واسط محلی روی رایانه شما عبور می‌کند: مسیر سالم را انتخاب و خودکار تعویض می‌کند. محتوا رمزگشایی نمی‌شود."
+            ),
         ),
         Cap::GroupProxy => (
-            "Лицензия FREE",
-            "Выделенный сервер группы: через него идут только запросы к моделям.",
+            tr_raw!("FREE License", "Лицензия FREE", "مجوز FREE"),
+            tr_raw!(
+                "Dedicated group server: only model requests go through it.",
+                "Выделенный сервер группы: через него идут только запросы к моделям.",
+                "سرور اختصاصی گروه: فقط درخواست‌های مدل از طریق آن ارسال می‌شوند."
+            ),
         ),
         Cap::OwnProxy => (
-            "Свой HTTP-прокси",
-            "Ваш собственный прокси в разрешённой стране — он всегда пробуется первым. \
-             Формат: логин:пароль@адрес:порт — или просто адрес:порт, если пароля нет, \
-             например ivan:secret@203.0.113.9:3128. Только HTTP-прокси, SOCKS не \
-             подойдёт. Google может не принять прокси из дата-центра даже там.",
+            tr_raw!("Custom HTTP proxy", "Свой HTTP-прокси", "پروکسی HTTP شخصی"),
+            tr_raw!(
+                "Your own proxy in an allowed country — it is always tried first. Format: user:pass@host:port or host:port (e.g. user:secret@203.0.113.9:3128). HTTP proxy only; SOCKS is not supported. Google may reject datacenter proxies.",
+                "Ваш собственный прокси в разрешённой стране — он всегда пробуется первым. \
+                 Формат: логин:пароль@адрес:порт — или просто адрес:порт, если пароля нет, \
+                 например ivan:secret@203.0.113.9:3128. Только HTTP-прокси, SOCKS не \
+                 подойдёт. Google может не принять прокси из дата-центра даже там.",
+                "پروکسی شخصی شما در کشور مجاز — همیشه در اولویت اول است. قالب: user:pass@host:port یا host:port (مثلاً user:secret@203.0.113.9:3128). فقط پروکسی HTTP؛ SOCKS پشتیبانی نمی‌شود."
+            ),
         ),
         Cap::DnsRotation => (
-            "Ротация между серверами",
-            "Включено: запрос идёт ко всем включённым серверам, ответ сверяется \
-             с эталонным резолвером. Выключено: используется только первый \
-             включённый в списке, запасных не будет.",
+            tr_raw!(
+                "Provider rotation",
+                "Ротация между серверами",
+                "چرخش بین سرورهای DNS"
+            ),
+            tr_raw!(
+                "On: queries are sent to all enabled providers and verified against a reference resolver. Off: only the first enabled provider is used, with no fallback.",
+                "Включено: запрос идёт ко всем включённым серверам, ответ сверяется \
+                 с эталонным резолвером. Выключено: используется только первый \
+                 включённый в списке, запасных не будет.",
+                "روشن: درخواست به همه سرورهای فعال ارسال و با مرجع بررسی می‌شود. خاموش: فقط اولین سرور فعال بدون پشتیبان استفاده می‌شود."
+            ),
         ),
     }
 }
@@ -335,9 +397,21 @@ pub fn switch_text(cap: Cap) -> (&'static str, &'static str) {
 fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
     let port = b.addr.rsplit(':').next().unwrap_or(&b.addr);
     let effect = match b.what.as_str() {
-        "door" => "Antigravity обращается к Google мимо обхода и получает ошибку 400",
-        "dns" => "подмена адресов не работает и запросы к Google идут медленнее",
-        _ => "обход ошибки 400 работает не полностью",
+        "door" => tr_raw!(
+            "Antigravity reaches Google bypassing the unlocker and gets error 400",
+            "Antigravity обращается к Google мимо обхода и получает ошибку 400",
+            "برنامه Antigravity بدون عبور از آنلاکر به گوگل متصل می‌شود و خطای 400 می‌گیرد"
+        ),
+        "dns" => tr_raw!(
+            "address substitution does not work and Google requests are slower",
+            "подмена адресов не работает и запросы к Google идут медленнее",
+            "جایگزینی آدرس کار نمی‌کند و درخواست‌ها به گوگل کندتر هستند"
+        ),
+        _ => tr_raw!(
+            "the 400 error bypass is only partially working",
+            "обход ошибки 400 работает не полностью",
+            "دور زدن خطای 400 به‌صورت کامل کار نمی‌کند"
+        ),
     };
     // Port 53 held by a service is the one case where the image name is worse
     // than useless: it is `svchost.exe`, which the user cannot act on. What
@@ -348,13 +422,23 @@ fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
     if b.what == "dns" && b.cause == "held" && system_holder {
         return Headline {
             tone: Tone::Action,
-            title: format!("Порт {port} занят системной службой"),
-            detail: format!(
+            title: trf_raw!(
+                "Port {port} is used by a system service",
+                "Порт {port} занят системной службой",
+                "پورت {port} توسط یک سرویس سیستمی اشغال شده است"
+            ),
+            detail: trf_raw!(
+                "Port {port} is held by a Windows system service, so {effect}. Usually this is \
+                 \"Internet Connection Sharing (ICS)\" — enabled by Hyper-V, mobile hotspot, \
+                 or virtual machines. Open \"Services\", stop \"Internet Connection Sharing (ICS)\", \
+                 and set its startup type to \"Disabled\". The bypass will claim the port within a minute.",
                 "Порт {port} держит системная служба Windows, поэтому {effect}. Обычно это \
                  «Общий доступ к подключению к Интернету (ICS)» — его включают Hyper-V, \
                  мобильный хот-спот и виртуальные машины. Откройте «Службы», остановите \
                  «Общий доступ к подключению к Интернету (ICS)» и поставьте тип запуска \
-                 «Отключена». Обход займёт порт сам в течение минуты."
+                 «Отключена». Обход займёт порт сам в течение минуты.",
+                "پورت {port} در اختیار یک سرویس ویندوز است، بنابراین {effect}. معمولاً سرویس \
+                 «Internet Connection Sharing (ICS)» است. بخش Services را باز کنید، این سرویس را متوقف و روی Disabled بگذارید."
             ),
             action: Some(Action::Repair),
         };
@@ -362,41 +446,80 @@ fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
     let (title, detail) = match b.cause.as_str() {
         "held" => {
             let who = if b.by.is_empty() {
-                "другая программа".to_string()
+                tr_raw!(
+                    "another program",
+                    "другая программа",
+                    "برنامه‌ای دیگر"
+                )
+                .to_string()
             } else {
-                format!("программа «{}»", b.by)
+                trf_raw!(
+                    "program \"{}\"",
+                    "программа «{}»",
+                    "برنامه «{}»",
+                    b.by
+                )
             };
             (
-                format!("Порт {port} занят другой программой"),
-                format!(
+                trf_raw!(
+                    "Port {port} is used by another program",
+                    "Порт {port} занят другой программой",
+                    "پورت {port} توسط برنامه دیگری اشغال شده است"
+                ),
+                trf_raw!(
+                    "Port {port} on this PC is held by {who}, so {effect}. Close it or disable \
+                     its web server — the bypass will claim the port within a minute. Or click \"Repair\".",
                     "Порт {port} на этом компьютере занимает {who}, поэтому {effect}. Закройте её \
                      или отключите в ней веб-сервер — обход сам займёт порт в течение минуты. \
-                     Или нажмите «Починить»."
+                     Или нажмите «Починить».",
+                    "پورت {port} توسط {who} اشغال شده است، بنابراین {effect}. آن را ببندید یا دکمه «تعمیر» را بزنید."
                 ),
             )
         }
         "reserved" => (
-            format!("Windows закрыла порт {port}"),
-            format!(
+            trf_raw!(
+                "Windows reserved port {port}",
+                "Windows закрыла порт {port}",
+                "ویندوز پورت {port} را رزرو کرده است"
+            ),
+            trf_raw!(
+                "Port {port} is reserved by the system (Hyper-V, WSL, or Docker), so {effect}. \
+                 Open an administrator command prompt, run \"net stop winnat\" then \"net start winnat\", \
+                 and click \"Repair\".",
                 "Порт {port} зарезервирован системой — так делают Hyper-V, WSL и Docker, — \
                  поэтому {effect}. Откройте командную строку от имени администратора, выполните \
-                 «net stop winnat», затем «net start winnat» и нажмите «Починить»."
+                 «net stop winnat», затем «net start winnat» и нажмите «Починить».",
+                "پورت {port} توسط سیستم (Hyper-V، WSL یا Docker) رزرو شده است، بنابراین {effect}. در CMD مدیر «net stop winnat» و سپس «net start winnat» را اجرا کرده و «تعمیر» را بزنید."
             ),
         ),
         "denied" => (
-            "Антивирус блокирует обход".to_string(),
-            format!(
+            tr_raw!(
+                "Antivirus is blocking the bypass",
+                "Антивирус блокирует обход",
+                "آنتی‌ویروس مانع دور زدن می‌شود"
+            )
+            .to_string(),
+            trf_raw!(
+                "Antivirus or firewall prevents the bypass service from opening port {port}, so {effect}. \
+                 Add {} to your antivirus exclusions — it will start working within a minute. Or click \"Repair\".",
                 "Антивирус или файрвол не даёт службе обхода открыть порт {port}, поэтому \
                  {effect}. Добавьте в исключения антивируса файл {} — обход заработает сам в \
                  течение минуты. Или нажмите «Починить».",
+                "آنتی‌ویروس یا فایروال اجازه باز کردن پورت {port} را نمی‌دهد، بنابراین {effect}. فایل {} را به استثناهای آنتی‌ویروس اضافه کنید یا «تعمیر» را بزنید.",
                 exe_or_default(exe)
             ),
         ),
         _ => (
-            format!("Порт {port} недоступен"),
-            format!(
+            trf_raw!(
+                "Port {port} is unavailable",
+                "Порт {port} недоступен",
+                "پورت {port} در دسترس نیست"
+            ),
+            trf_raw!(
+                "The bypass service cannot open port {port} ({}), so {effect}. Click \"Repair\"; if that didn't help — {}",
                 "Служба обхода не может открыть порт {port} ({}), поэтому {effect}. Нажмите \
                  «Починить»; не помогло — {}",
+                "سرویس نمی‌تواند پورت {port} را باز کند ({})، بنابراین {effect}. روی «تعمیر» کلیک کنید؛ اگر حل نشد — {}",
                 b.error,
                 super::report::when_stuck()
             ),
@@ -429,16 +552,45 @@ pub fn exclusion_path(f: &Facts, h: &Headline) -> Option<String> {
 /// One blocker as a line of the report: what, where, why.
 pub fn blocker_line(b: &crate::gate::Blocker) -> String {
     let what = match b.what.as_str() {
-        "door" => "локальные адреса гейт-хостов",
-        "dns" => "DNS-релей",
-        _ => "локальный прокси",
+        "door" => tr_raw!(
+            "local gate-host addresses",
+            "локальные адреса гейт-хостов",
+            "آدرس‌های محلی میزبان‌های درگاه"
+        ),
+        "dns" => tr_raw!("DNS relay", "DNS-релей", "رله DNS"),
+        _ => tr_raw!("local proxy", "локальный прокси", "پروکسی محلی"),
     };
     let why = match b.cause.as_str() {
-        "held" if !b.by.is_empty() => format!("порт занят программой «{}»", b.by),
-        "held" => "порт занят другой программой".to_string(),
-        "reserved" => "порт зарезервирован Windows (Hyper-V/WSL/Docker)".to_string(),
-        "denied" => "доступ запрещён — антивирус или файрвол".to_string(),
-        _ => "причина не определена".to_string(),
+        "held" if !b.by.is_empty() => trf_raw!(
+            "port used by \"{}\"",
+            "порт занят программой «{}»",
+            "پورت توسط «{}» اشغال شده",
+            b.by
+        ),
+        "held" => tr_raw!(
+            "port used by another program",
+            "порт занят другой программой",
+            "پورت توسط برنامه دیگری اشغال شده"
+        )
+        .to_string(),
+        "reserved" => tr_raw!(
+            "port reserved by Windows (Hyper-V/WSL/Docker)",
+            "порт зарезервирован Windows (Hyper-V/WSL/Docker)",
+            "پورت توسط ویندوز رزرو شده (Hyper-V/WSL/Docker)"
+        )
+        .to_string(),
+        "denied" => tr_raw!(
+            "access denied — antivirus or firewall",
+            "доступ запрещён — антивирус или файрвол",
+            "دسترسی رد شد — آنتی‌ویروس یا فایروال"
+        )
+        .to_string(),
+        _ => tr_raw!(
+            "unknown reason",
+            "причина не определена",
+            "دلیل نامشخص"
+        )
+        .to_string(),
     };
     format!("{what} ({}): {why} — {}", b.addr, b.error)
 }
@@ -449,9 +601,18 @@ pub fn headline(f: &Facts) -> Headline {
     if !f.installs_found && !f.patch_on && !f.bypass_on {
         return Headline {
             tone: Tone::Off,
-            title: "Antigravity не найден".into(),
-            detail: "Установите Antigravity или укажите папку с ним ниже — карандаш рядом с нужной строкой."
-                .into(),
+            title: tr_raw!(
+                "Antigravity not found",
+                "Antigravity не найден",
+                "برنامه Antigravity یافت نشد"
+            )
+            .into(),
+            detail: tr_raw!(
+                "Install Antigravity or specify its folder below — using the pencil icon next to the row.",
+                "Установите Antigravity или укажите папку с ним ниже — карандаш рядом с нужной строкой.",
+                "برنامه Antigravity را نصب کنید یا پوشه آن را در پایین با آیکون مداد مشخص کنید."
+            )
+            .into(),
             action: None,
         };
     }
@@ -468,12 +629,21 @@ pub fn headline(f: &Facts) -> Headline {
     if let Some((ago, _)) = verify_due {
         return Headline {
             tone: Tone::Action,
-            title: "Нужна верификация аккаунта Google".into(),
-            detail: format!(
+            title: tr_raw!(
+                "Google account verification required",
+                "Нужна верификация аккаунта Google",
+                "تأیید هویت حساب گوگل لازم است"
+            )
+            .into(),
+            detail: trf_raw!(
+                "Google asked to verify your account — {}. Antigravity does not always show a button for this. \
+                 Click the button below: Google's page will open in your default browser — make sure you are signed \
+                 into the same account. After verifying, send a message in Antigravity again.",
                 "Google попросил подтвердить аккаунт — {}. Antigravity не всегда показывает \
                  для этого кнопку. Нажмите кнопку ниже: страница Google откроется в браузере \
                  по умолчанию — в нём должен быть выполнен вход в этот же аккаунт. После \
                  подтверждения отправьте сообщение в Antigravity ещё раз.",
+                "گوگل درخواست تأیید حساب داده است — {}. دکمه زیر را بزنید تا صفحه در مرورگر باز شود (با همان حساب وارد شوید). پس از تأیید، دوباره در Antigravity پیام بفرستید.",
                 ago_text(*ago)
             ),
             action: Some(Action::Verify),
@@ -489,11 +659,19 @@ pub fn headline(f: &Facts) -> Headline {
     if let Some((ago, _)) = unauthorized {
         return Headline {
             tone: Tone::Action,
-            title: "Antigravity нужно перезайти в аккаунт".into(),
-            detail: format!(
+            title: tr_raw!(
+                "Antigravity needs to sign in again",
+                "Antigravity нужно перезайти в аккаунт",
+                "نیاز به ورود مجدد در Antigravity"
+            )
+            .into(),
+            detail: trf_raw!(
+                "Google returned error 401 — {}: Antigravity credentials no longer match. \
+                 Sign out of your account in Antigravity and sign in again. The bypass cannot fix this error.",
                 "Google отвечает ошибкой 401 — {}: учётные данные Antigravity перестали \
                  совпадать. Выйдите из аккаунта в Antigravity и войдите заново. Обход эту \
                  ошибку не исправит.",
+                "گوگل خطای 401 برگرداند — {}: اطلاعات ورود Antigravity همخوانی ندارد. از حساب خارج شده و دوباره وارد شوید.",
                 ago_text(ago)
             ),
             action: None,
@@ -510,27 +688,48 @@ pub fn headline(f: &Facts) -> Headline {
         let which = if model.is_empty() {
             String::new()
         } else {
-            format!(" для модели «{model}»")
+            trf_raw!(
+                " for model \"{}\"",
+                " для модели «{}»",
+                " برای مدل «{}»",
+                model
+            )
         };
         return match kind {
             crate::ls_log::OverloadKind::Capacity => Headline {
                 tone: Tone::Action,
-                title: "Серверы Google перегружены".into(),
-                detail: format!(
+                title: tr_raw!(
+                    "Google servers are overloaded",
+                    "Серверы Google перегружены",
+                    "سرورهای گوگل شلوغ هستند"
+                )
+                .into(),
+                detail: trf_raw!(
+                    "Google returned error 503 — {}: no capacity available{which}. The bypass is not at fault — \
+                     the request reached Google. Choose another model in Antigravity or try again later.",
                     "Google отвечает ошибкой 503 — {}: нет свободных мощностей{which}. Обход тут ни \
                      при чём — запрос до Google дошёл. Рекомендуется выбрать в Antigravity другую \
                      модель или повторить позже.",
+                    "گوگل خطای 503 برگرداند — {}: ظرفیت خالی وجود ندارد{which}. درخواست به گوگل رسیده است؛ مدل دیگری انتخاب کنید یا بعداً تلاش کنید.",
                     ago_text(*ago)
                 ),
                 action: None,
             },
             crate::ls_log::OverloadKind::Quota => Headline {
                 tone: Tone::Action,
-                title: "Закончился лимит токенов".into(),
-                detail: format!(
+                title: tr_raw!(
+                    "Token limit reached",
+                    "Закончился лимит токенов",
+                    "سهمیه توکن به پایان رسید"
+                )
+                .into(),
+                detail: trf_raw!(
+                    "Google returned error 429 — {}: token or credit quota exhausted{which}. The bypass is not at fault — \
+                     the request reached Google. Choose another model, switch accounts, or wait for the quota reset.",
                     "Google отвечает ошибкой 429 — {}: исчерпан лимит токенов или кредитов \
                      аккаунта{which}. Обход тут ни при чём — запрос до Google дошёл. Выберите в \
                      Antigravity другую модель, смените аккаунт или дождитесь обновления лимита.",
+                    "گوگل خطای 429 برگرداند — {}: سقف توکن یا اعتبار حساب پر شده{which}. مدل دیگری انتخاب کنید، حساب را عوض کنید یا منتظر تمدید سهمیه بمانید.",
                     ago_text(*ago)
                 ),
                 action: None,
@@ -544,28 +743,58 @@ pub fn headline(f: &Facts) -> Headline {
     if !f.admin && (!f.bypass_on || service_broken) {
         return Headline {
             tone: Tone::Action,
-            title: "Нужны права администратора".into(),
-            detail: "Без них обход ошибки 400 не установить и не починить. Разблокировка входа \
-                     работает и так."
-                .into(),
+            title: tr_raw!(
+                "Administrator rights required",
+                "Нужны права администратора",
+                "دسترسی مدیر لازم است"
+            )
+            .into(),
+            detail: tr_raw!(
+                "Without them, the 400 error bypass cannot be installed or repaired. Sign-in unlock works without them.",
+                "Без них обход ошибки 400 не установить и не починить. Разблокировка входа \
+                 работает и так.",
+                "بدون دسترسی مدیر، نصب یا تعمیر دور زدن خطای 400 ممکن نیست. رفع محدودیت ورود بدون آن هم کار می‌کند."
+            )
+            .into(),
             action: Some(Action::Elevate),
         };
     }
 
     if !f.patch_on || !f.bypass_on {
         let what = match (f.patch_on, f.bypass_on) {
-            (false, false) => "Разблокировка входа и обход ошибки 400 выключены.",
-            (false, true) => "Разблокировка входа выключена.",
-            _ => "Обход ошибки 400 выключен.",
+            (false, false) => tr_raw!(
+                "Sign-in unlock and 400 error bypass are off.",
+                "Разблокировка входа и обход ошибки 400 выключены.",
+                "رفع محدودیت ورود و دور زدن خطای 400 خاموش هستند."
+            ),
+            (false, true) => tr_raw!(
+                "Sign-in unlock is off.",
+                "Разблокировка входа выключена.",
+                "رفع محدودیت ورود خاموش است."
+            ),
+            _ => tr_raw!(
+                "400 error bypass is off.",
+                "Обход ошибки 400 выключен.",
+                "دور زدن خطای 400 خاموش است."
+            ),
         };
         let closes = if f.patch_on {
             ""
         } else {
-            " Antigravity закроется на пару секунд."
+            tr_raw!(
+                " Antigravity will close for a couple of seconds.",
+                " Antigravity закроется на пару секунд.",
+                " برنامه Antigravity برای چند ثانیه بسته می‌شود."
+            )
         };
         return Headline {
             tone: Tone::Off,
-            title: "Включено не всё".into(),
+            title: tr_raw!(
+                "Not everything is enabled",
+                "Включено не всё",
+                "همه موارد فعال نیستند"
+            )
+            .into(),
             detail: format!("{what}{closes}"),
             action: Some(Action::EnableAll),
         };
@@ -575,13 +804,33 @@ pub fn headline(f: &Facts) -> Headline {
         return Headline {
             tone: Tone::Action,
             title: if !f.relay_running {
-                "Служба обхода не работает".into()
+                tr_raw!(
+                    "Bypass service is not running",
+                    "Служба обхода не работает",
+                    "سرویس دور زدن فعال نیست"
+                )
+                .into()
             } else if f.relay_outdated {
-                "Служба обхода устарела".into()
+                tr_raw!(
+                    "Bypass service is outdated",
+                    "Служба обхода устарела",
+                    "سرویس دور زدن قدیمی است"
+                )
+                .into()
             } else {
-                "Служба обхода работает не полностью".into()
+                tr_raw!(
+                    "Bypass service is partially running",
+                    "Служба обхода работает не полностью",
+                    "سرویس دور زدن به‌صورت ناقص کار می‌کند"
+                )
+                .into()
             },
-            detail: "Без неё ошибка 400 не обходится. Кнопка переустановит и запустит её.".into(),
+            detail: tr_raw!(
+                "Error 400 cannot be bypassed without it. The button will reinstall and start it.",
+                "Без неё ошибка 400 не обходится. Кнопка переустановит и запустит её.",
+                "بدون آن خطای 400 دور زده نمی‌شود. این دکمه آن را مجدداً نصب و اجرا می‌کند."
+            )
+            .into(),
             action: Some(Action::Repair),
         };
     }
@@ -603,12 +852,21 @@ pub fn headline(f: &Facts) -> Headline {
             Some(true) => {
                 return Headline {
                     tone: Tone::Action,
-                    title: "Антивирус или файрвол не пропускает обход".into(),
-                    detail: format!(
+                    title: tr_raw!(
+                        "Antivirus or firewall is blocking the bypass",
+                        "Антивирус или файрвол не пропускает обход",
+                        "آنتی‌ویروس یا فایروال مانع اتصال است"
+                    )
+                    .into(),
+                    detail: trf_raw!(
+                        "The bypass service has not been able to reach any server for several minutes, \
+                         even though other programs have internet access. Add {} to your antivirus, \
+                         firewall, or VPN exclusions and click \"Repair\".",
                         "Служба обхода уже несколько минут не может соединиться ни с одним \
                          сервером, хотя у других программ интернет есть. Так бывает, когда её \
                          блокирует антивирус или файрвол. Добавьте в исключения антивируса, \
                          файрвола или VPN файл {} и нажмите «Починить».",
+                        "سرویس چند دقیقه است به هیچ سروری متصل نمی‌شود در حالی که سایر برنامه‌ها اینترنت دارند. فایل {} را به استثناهای آنتی‌ویروس، فایروال یا VPN اضافه کرده و «تعمیر» را بزنید.",
                         exe_or_default(&f.relay_exe)
                     ),
                     action: Some(Action::Repair),
@@ -617,12 +875,23 @@ pub fn headline(f: &Facts) -> Headline {
             Some(false) => {
                 return Headline {
                     tone: Tone::Off,
-                    title: "Нет подключения к интернету".into(),
-                    detail: "Ни служба обхода, ни анлокер не могут соединиться с серверами в \
-                             интернете. Проверьте подключение. Если интернет есть — антивирус \
-                             или файрвол мог заблокировать обе программы: добавьте их в \
-                             исключения."
-                        .into(),
+                    title: tr_raw!(
+                        "No internet connection",
+                        "Нет подключения к интернету",
+                        "اتصال اینترنت برقرار نیست"
+                    )
+                    .into(),
+                    detail: tr_raw!(
+                        "Neither the bypass service nor AI Unlocker can reach servers on the internet. \
+                         Check your connection. If internet works, an antivirus or firewall may be blocking \
+                         both programs: add them to exclusions.",
+                        "Ни служба обхода, ни анлокер не могут соединиться с серверами в \
+                         интернете. Проверьте подключение. Если интернет есть — антивирус \
+                         или файрвол мог заблокировать обе программы: добавьте их в \
+                         исключения.",
+                        "نه سرویس و نه آنلاکر به اینترنت دسترسی ندارند. اتصال خود را بررسی کنید؛ در صورت وجود اینترنت، آنتی‌ویروس یا فایروال را بررسی کنید."
+                    )
+                    .into(),
                     action: None,
                 }
             }
@@ -639,17 +908,26 @@ pub fn headline(f: &Facts) -> Headline {
             .as_ref()
             .filter(|(err_ago, _)| unanswered(*err_ago))
             .map(|(_, err)| {
-                format!(
+                trf_raw!(
+                    " {} ({}, ID {}). Details are in the \"Log\" tab.",
                     " {} ({}, ID {}). Подробности — во вкладке «Журнал».",
+                    " {} ({}، شناسه {}). جزئیات در تب «گزارش».",
                     err.summary, err.host, err.conn_id
                 )
             })
             .unwrap_or_default();
         return Headline {
             tone: Tone::Action,
-            title: "Запрос к модели оборвался".into(),
-            detail: format!(
+            title: tr_raw!(
+                "Model request dropped",
+                "Запрос к модели оборвался",
+                "درخواست به مدل قطع شد"
+            )
+            .into(),
+            detail: trf_raw!(
+                "Antigravity lost connection {}.{extra} Send a message again to test the connection.",
                 "Antigravity потерял соединение {}.{extra} Отправьте сообщение ещё раз, чтобы проверить подключение.",
+                "اتصال Antigravity قطع شد ({}).{extra} برای بررسی اتصال، دوباره پیام بفرستید.",
                 ago_text(ago)
             ),
             action: None,
@@ -663,9 +941,16 @@ pub fn headline(f: &Facts) -> Headline {
     {
         return Headline {
             tone: Tone::Action,
-            title: "Сбой сервера PAID".into(),
-            detail: format!(
+            title: tr_raw!(
+                "PAID server error",
+                "Сбой сервера PAID",
+                "خطای سرور PAID"
+            )
+            .into(),
+            detail: trf_raw!(
+                "{} ({}, ID {}) — {}. Details are in the \"Log\" tab.",
                 "{} ({}, ID {}) — {}. Подробности — во вкладке «Журнал».",
+                "{} ({}، شناسه {}) — {}. جزئیات در تب «گزارش».",
                 err.summary,
                 err.host,
                 err.conn_id,
@@ -691,11 +976,19 @@ pub fn headline(f: &Facts) -> Headline {
         if ago > FIXING_FOR {
             return Headline {
                 tone: Tone::Wait,
-                title: "Нужна проверка".into(),
-                detail: format!(
+                title: tr_raw!(
+                    "Check needed",
+                    "Нужна проверка",
+                    "نیاز به بررسی"
+                )
+                .into(),
+                detail: trf_raw!(
+                    "Last error 400 was {} with no model reply since. Write something in Antigravity: \
+                     if the error repeats, the bypass will catch it and switch routes automatically.",
                     "Последний раз была ошибка 400 — {}, и после неё модель не отвечала. \
                      Напишите что-нибудь в Antigravity: если ошибка повторится, обход её поймает \
                      и сам сменит путь.",
+                    "آخرین خطای 400 مربوط به {} بود و بعد از آن پاسخی دریافت نشد. پیامی در Antigravity بفرستید؛ در صورت تکرار، مسیر به‌طور خودکار تغییر می‌کند.",
                     ago_text(ago)
                 ),
                 action: None,
@@ -704,11 +997,20 @@ pub fn headline(f: &Facts) -> Headline {
         if lines >= STUCK_LINES {
             return Headline {
                 tone: Tone::Action,
-                title: "Ошибка 400 повторяется".into(),
-                detail: format!(
+                title: tr_raw!(
+                    "Error 400 keeps repeating",
+                    "Ошибка 400 повторяется",
+                    "خطای 400 تکرار می‌شود"
+                )
+                .into(),
+                detail: trf_raw!(
+                    "Last one — {}. The bypass is trying routes automatically, but none worked yet. \
+                     If you use a VPN or proxy, try turning it off or switching servers, then send a message again. \
+                     If that didn't help — {}",
                     "Последняя — {}. Обход перебирает пути сам, но ни один пока не сработал. \
                      Если у вас включён VPN или прокси, попробуйте выключить его или сменить сервер, \
                      и отправьте сообщение ещё раз. Не помогло — {}",
+                    "آخرین مورد — {}. مسیرها در حال آزمایش هستند اما هنوز نتیجه‌ای نداده. اگر VPN یا پروکسی دارید، آن را خاموش یا سرور را عوض کنید. اگر حل نشد — {}",
                     ago_text(ago),
                     super::report::when_stuck()
                 ),
@@ -716,25 +1018,32 @@ pub fn headline(f: &Facts) -> Headline {
             };
         }
         let detail = match &f.answered {
-            Some(a) if a.bypassed => format!(
+            Some(a) if a.bypassed => trf_raw!(
+                "Error 400 — {}. Antigravity reached Google bypassing the unlocker; within a minute its \
+                 requests will go through the bypass. Send a message again — if that fails, restart Antigravity.",
                 "Ошибка 400 — {}. Antigravity обратился к Google мимо обхода; через минуту его \
                  запросы пойдут через обход. Отправьте сообщение ещё раз — не помогло, \
                  перезапустите Antigravity.",
+                "خطای 400 — {}. Antigravity بدون عبور از آنلاکر به گوگل متصل شد؛ تا یک دقیقه دیگر درخواست‌ها از آنلاکر عبور می‌کنند. دوباره پیام بفرستید یا Antigravity را ری‌استارت کنید.",
                 ago_text(ago)
             ),
-            Some(a) if !a.acted.is_empty() => format!(
+            Some(a) if !a.acted.is_empty() => trf_raw!(
+                "Error 400 — {}. {}. Send a message again.",
                 "Ошибка 400 — {}. {}. Отправьте сообщение ещё раз.",
+                "خطای 400 — {}. {}. دوباره پیام بفرستید.",
                 ago_text(ago),
                 capitalise(&a.acted)
             ),
-            _ => format!(
+            _ => trf_raw!(
+                "Error 400 — {}. The bypass sees it and is reconfiguring. Send a message again.",
                 "Ошибка 400 — {}. Обход её видит и перестраивается. Отправьте сообщение ещё раз.",
+                "خطای 400 — {}. آنلاکر آن را تشخیص داده و در حال تغییر مسیر است. دوباره پیام بفرستید.",
                 ago_text(ago)
             ),
         };
         return Headline {
             tone: Tone::Fixing,
-            title: "Чиним".into(),
+            title: tr_raw!("Fixing", "Чиним", "در حال رفع مشکل").into(),
             detail,
             action: None,
         };
@@ -745,12 +1054,24 @@ pub fn headline(f: &Facts) -> Headline {
             .route
             .as_deref()
             .filter(|r| !r.is_empty())
-            .map(|r| format!(" · путь: {r}"))
+            .map(|r| {
+                trf_raw!(
+                    " · route: {}",
+                    " · путь: {}",
+                    " · مسیر: {}",
+                    r
+                )
+            })
             .unwrap_or_default();
         return Headline {
             tone: Tone::Ok,
-            title: "Работает".into(),
-            detail: format!("Модель ответила {}{route}.", ago_text(ago)),
+            title: tr_raw!("Working", "Работает", "کار می‌کند").into(),
+            detail: trf_raw!(
+                "Model replied {}{route}.",
+                "Модель ответила {}{route}.",
+                "مدل پاسخ داد: {}{route}.",
+                ago_text(ago)
+            ),
             action: None,
         };
     }
@@ -758,18 +1079,37 @@ pub fn headline(f: &Facts) -> Headline {
     if !f.relay_reporting {
         return Headline {
             tone: Tone::Wait,
-            title: "Служба запускается".into(),
-            detail: "Это занимает до минуты. Потом напишите что-нибудь в Antigravity.".into(),
+            title: tr_raw!(
+                "Service is starting",
+                "Служба запускается",
+                "سرویس در حال راه‌اندازی است"
+            )
+            .into(),
+            detail: tr_raw!(
+                "This takes up to a minute. Then write something in Antigravity.",
+                "Это занимает до минуты. Потом напишите что-нибудь в Antigravity.",
+                "این کار تا یک دقیقه طول می‌کشد. سپس پیامی در Antigravity بنویسید."
+            )
+            .into(),
             action: None,
         };
     }
 
     Headline {
         tone: Tone::Wait,
-        title: "Всё включено".into(),
-        detail: "Напишите что-нибудь в чат Antigravity — здесь появится подтверждение, что модель \
-                 ответила."
-            .into(),
+        title: tr_raw!(
+            "Everything is enabled",
+            "Всё включено",
+            "همه چیز فعال است"
+        )
+        .into(),
+        detail: tr_raw!(
+            "Write something in Antigravity chat — confirmation that the model replied will appear here.",
+            "Напишите что-нибудь в чат Antigravity — здесь появится подтверждение, что модель \
+             ответила.",
+            "پیامی در گفت‌وگوی Antigravity بنویسید — تأییدیه پاسخ مدل اینجا نمایش داده می‌شود."
+        )
+        .into(),
         action: None,
     }
 }
@@ -786,25 +1126,41 @@ fn capitalise(s: &str) -> String {
 pub fn ago_text(d: Duration) -> String {
     let secs = d.as_secs();
     if secs < 15 {
-        return "только что".to_string();
+        return tr_raw!("just now", "только что", "هم‌اکنون").to_string();
     }
     if secs < 60 {
-        return format!(
-            "{} {} назад",
-            secs,
-            plural(secs, "секунду", "секунды", "секунд")
-        );
+        return match crate::i18n::current() {
+            crate::i18n::Language::En => format!("{secs}s ago"),
+            crate::i18n::Language::Ru => format!(
+                "{} {} назад",
+                secs,
+                plural(secs, "секунду", "секунды", "секунд")
+            ),
+            crate::i18n::Language::Fa => format!("{secs} ثانیه پیش"),
+        };
     }
     let mins = secs / 60;
     if mins < 60 {
-        return format!(
-            "{} {} назад",
-            mins,
-            plural(mins, "минуту", "минуты", "минут")
-        );
+        return match crate::i18n::current() {
+            crate::i18n::Language::En => format!("{mins}m ago"),
+            crate::i18n::Language::Ru => format!(
+                "{} {} назад",
+                mins,
+                plural(mins, "минуту", "минуты", "минут")
+            ),
+            crate::i18n::Language::Fa => format!("{mins} دقیقه پیش"),
+        };
     }
     let hours = mins / 60;
-    format!("{} {} назад", hours, plural(hours, "час", "часа", "часов"))
+    match crate::i18n::current() {
+        crate::i18n::Language::En => format!("{hours}h ago"),
+        crate::i18n::Language::Ru => format!(
+            "{} {} назад",
+            hours,
+            plural(hours, "час", "часа", "часов")
+        ),
+        crate::i18n::Language::Fa => format!("{hours} ساعت پیش"),
+    }
 }
 
 /// Russian counts in three forms.
@@ -824,6 +1180,7 @@ mod tests {
     use super::*;
 
     fn working() -> Facts {
+        crate::i18n::set(crate::i18n::Language::Ru);
         Facts {
             admin: true,
             installs_found: true,
@@ -1041,6 +1398,7 @@ mod tests {
 
     #[test]
     fn an_age_reads_as_a_person_would_say_it() {
+        crate::i18n::set(crate::i18n::Language::Ru);
         assert_eq!(ago_text(secs(3)), "только что");
         assert_eq!(ago_text(secs(22)), "22 секунды назад");
         assert_eq!(ago_text(secs(61)), "1 минуту назад");

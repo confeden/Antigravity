@@ -19,12 +19,12 @@ enum Page {
 impl Page {
     const ALL: [Self; 4] = [Self::Overview, Self::Integration, Self::Settings, Self::Log];
 
-    fn label(self) -> &'static str {
+    fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Overview => "Обзор",
-            Self::Integration => "Интеграция",
-            Self::Settings => "Настройки",
-            Self::Log => "Журнал",
+            Self::Overview => tr!("Overview", "Обзор", "نمای کلی"),
+            Self::Integration => tr!("Integration", "Интеграция", "یکپارچه‌سازی"),
+            Self::Settings => tr!("Settings", "Настройки", "تنظیمات"),
+            Self::Log => tr!("Log", "Журнал", "گزارش"),
         }
     }
 
@@ -182,9 +182,10 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
         } else {
             colors.text
         };
+        let label = page.label();
         let button = egui::Button::selectable(
             selected,
-            widgets::icon_text(page.icon(), page.label(), color),
+            widgets::icon_text(page.icon(), label.as_ref(), color),
         )
         .fill(if selected { colors.soft } else { colors.card })
         .stroke(egui::Stroke::NONE)
@@ -197,7 +198,7 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
         if ui
             .link(widgets::text_icon(
-                "Поддержать",
+                tr!("Donate", "Поддержать", "حمایت مالی").as_ref(),
                 widgets::HEART,
                 colors.accent_text,
             ))
@@ -207,7 +208,7 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
         }
         if ui
             .link(widgets::text_icon(
-                "Группа в ТГ",
+                tr!("Telegram Group", "Группа в ТГ", "گروه تلگرام").as_ref(),
                 widgets::SEND,
                 colors.accent_text,
             ))
@@ -215,13 +216,48 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
         {
             crate::utils::open_url_as_user(TELEGRAM_GROUP_URL);
         }
+        ui.add_space(4.0);
+        language_selector_compact(app, ui);
+    });
+}
+
+fn language_selector_compact(app: &mut App, ui: &mut egui::Ui) {
+    let colors = theme::palette(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for lang in crate::i18n::Language::ALL {
+            let selected = app.language == lang;
+            let short = match lang {
+                crate::i18n::Language::En => "EN",
+                crate::i18n::Language::Ru => "RU",
+                crate::i18n::Language::Fa => "FA",
+            };
+            let btn = egui::Button::selectable(
+                selected,
+                egui::RichText::new(short)
+                    .size(11.5)
+                    .color(if selected { colors.accent_text } else { colors.muted }),
+            )
+            .fill(if selected { colors.soft } else { colors.chrome })
+            .min_size(egui::vec2(32.0, 22.0));
+            if ui
+                .add(btn)
+                .on_hover_text(lang.gui_name().as_ref())
+                .clicked()
+                && !selected
+            {
+                app.language = lang;
+                crate::i18n::set(lang);
+                app.worker.send(Cmd::SetLanguage(lang));
+            }
+        }
     });
 }
 
 fn page_content(app: &mut App, ui: &mut egui::Ui) {
     match app.main_view.page {
         Page::Overview => {
-            title(app, ui, Page::Overview.label());
+            title(app, ui, Page::Overview.label().as_ref());
             license(app, ui);
             #[cfg(debug_assertions)]
             if let Some(activation) = &mut app.store_test {
@@ -230,11 +266,11 @@ fn page_content(app: &mut App, ui: &mut egui::Ui) {
             overview(app, ui);
         }
         Page::Integration => {
-            title(app, ui, Page::Integration.label());
+            title(app, ui, Page::Integration.label().as_ref());
             integration(app, ui);
         }
         Page::Settings => {
-            title(app, ui, Page::Settings.label());
+            title(app, ui, Page::Settings.label().as_ref());
             settings(app, ui);
         }
         Page::Log => journal(app, ui),
@@ -340,16 +376,25 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
 
             if !free_active {
                 let free_msg = match &app.main_view.proxy_saved {
-                    Some((Cap::GroupProxy, Err(error))) => Some((colors.bad, error.as_str())),
+                    Some((Cap::GroupProxy, Err(error))) => {
+                        Some((colors.bad, crate::i18n::display(error)))
+                    }
                     _ if app.main_view.free_cmd_copied => Some((
                         colors.ok,
-                        "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу.",
+                        tr!(
+                            "License activation command copied. Send it to the Telegram group.",
+                            "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу.",
+                            "دستور فعال‌سازی مجوز کپی شد. آن را به گروه تلگرام بفرستید."
+                        ),
                     )),
                     _ => None,
                 };
                 if let Some((color, text)) = free_msg {
                     ui.add_space(3.0);
-                    ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap());
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text.as_ref()).size(12.0).color(color))
+                            .wrap(),
+                    );
                 }
             }
         });
@@ -366,12 +411,23 @@ fn free_license_block(
     license_header(ui, "FREE", free_active);
     ui.add_space(3.0);
     if free_active {
-        ui.colored_label(colors.ok, "Лицензия FREE: активна");
+        ui.colored_label(
+            colors.ok,
+            tr!(
+                "FREE license: active",
+                "Лицензия FREE: активна",
+                "مجوز FREE: فعال"
+            )
+            .as_ref(),
+        );
         return;
     }
 
     if free_rejected {
-        ui.colored_label(colors.bad, "Код FREE отклонён");
+        ui.colored_label(
+            colors.bad,
+            tr!("FREE code rejected", "Код FREE отклонён", "کد FREE رد شد").as_ref(),
+        );
         ui.add_space(2.0);
     }
 
@@ -380,9 +436,17 @@ fn free_license_block(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if ui
-            .add_enabled(enabled, egui::Button::new("Получить FREE"))
+            .add_enabled(
+                enabled,
+                egui::Button::new(tr!("Get FREE", "Получить FREE", "دریافت FREE").as_ref()),
+            )
             .on_hover_text(
-                "Получить лицензию FREE: скопировать команду для бота и открыть Telegram-группу",
+                tr!(
+                    "Get FREE license: copy bot command and open Telegram group",
+                    "Получить лицензию FREE: скопировать команду для бота и открыть Telegram-группу",
+                    "دریافت مجوز FREE: کپی دستور ربات و باز کردن گروه تلگرام"
+                )
+                .as_ref(),
             )
             .clicked()
         {
@@ -402,13 +466,25 @@ fn free_license_block(
             }
         }
         let field = egui::TextEdit::singleline(&mut app.group_key_input)
-            .hint_text("вставьте код из ТГ")
+            .hint_text(
+                tr!(
+                    "paste code from TG",
+                    "вставьте код из ТГ",
+                    "کد تلگرام را وارد کنید"
+                )
+                .as_ref(),
+            )
             .desired_width(ui.available_width().max(100.0))
             .margin(egui::Margin::symmetric(7, 3))
             .background_color(colors.sunken);
-        let response = ui
-            .add_enabled(enabled, field)
-            .on_hover_text("Вставьте код из Telegram. Правый клик — вставить из буфера");
+        let response = ui.add_enabled(enabled, field).on_hover_text(
+            tr!(
+                "Paste the code from Telegram. Right-click to paste from clipboard",
+                "Вставьте код из Telegram. Правый клик — вставить из буфера",
+                "کد تلگرام را وارد کنید. راست‌کلیک برای چسباندن از کلیپ‌بورد"
+            )
+            .as_ref(),
+        );
         if response.secondary_clicked() && enabled {
             if let Some(text) = crate::utils::clipboard_text() {
                 app.group_key_input = text.trim().to_string();
@@ -419,7 +495,17 @@ fn free_license_block(
     ui.add_space(3.0);
     let can_activate = enabled && !app.group_key_input.trim().is_empty();
     let clicked = ui
-        .add_enabled(can_activate, egui::Button::new("Активировать лицензию"))
+        .add_enabled(
+            can_activate,
+            egui::Button::new(
+                tr!(
+                    "Activate license",
+                    "Активировать лицензию",
+                    "فعال‌سازی مجوز"
+                )
+                .as_ref(),
+            ),
+        )
         .clicked();
     if clicked || (can_activate && enter) {
         let text = app.group_key_input.trim().to_string();
@@ -462,30 +548,56 @@ fn paid_status_line(
                 app.paid_activation
                     .reason()
                     .and_then(crate::paid::LicenseReason::user_message)
-                    .unwrap_or("Лицензия PAID неактивна или отозвана — отключите PAID")
+                    .unwrap_or_else(|| {
+                        tr_raw!(
+                            "PAID license is inactive or revoked — disable PAID",
+                            "Лицензия PAID неактивна или отозвана — отключите PAID",
+                            "مجوز PAID غیرفعال یا لغو شده است — PAID را غیرفعال کنید"
+                        )
+                    })
                     .to_string(),
             ))
         } else if let Some(until) = app.paid_activation.expires_at() {
             Some((
                 colors.ok,
-                format!(
+                trf_raw!(
+                    "License valid until {}",
                     "Лицензия действует до {}",
+                    "مجوز تا {} معتبر است",
                     crate::paid::format_moscow_expiry(until)
                 ),
             ))
         } else if app.paid_activation.license_started() {
-            Some((colors.ok, "Лицензия действует".to_string()))
+            Some((
+                colors.ok,
+                tr_raw!("License is active", "Лицензия действует", "مجوز فعال است").to_string(),
+            ))
         } else {
-            Some((colors.ok, "Маршрутизация PAID включена".to_string()))
+            Some((
+                colors.ok,
+                tr_raw!(
+                    "PAID routing enabled",
+                    "Маршрутизация PAID включена",
+                    "مسیریابی PAID فعال است"
+                )
+                .to_string(),
+            ))
         }
     } else if app.paid_activation.eligible() {
         let msg = if let Some(until) = app.paid_activation.expires_at() {
-            format!(
+            trf_raw!(
+                "PAID license issued, not enabled · until {}",
                 "Лицензия PAID выдана, не включена · до {}",
+                "مجوز PAID صادر شده، غیرفعال · تا {}",
                 crate::paid::format_moscow_expiry(until)
             )
         } else {
-            "Лицензия PAID выдана, не включена".into()
+            tr_raw!(
+                "PAID license issued, not enabled",
+                "Лицензия PAID выдана, не включена",
+                "مجوز PAID صادر شده، اما فعال نیست"
+            )
+            .into()
         };
         Some((colors.ok, msg))
     } else if let Some(msg) = app
@@ -495,7 +607,15 @@ fn paid_status_line(
     {
         Some((colors.bad, msg.to_string()))
     } else if app.paid_activation.has_device() {
-        Some((colors.muted, "Ожидается выдача PAID".to_string()))
+        Some((
+            colors.muted,
+            tr_raw!(
+                "Awaiting PAID issuance",
+                "Ожидается выдача PAID",
+                "در انتظار صدور PAID"
+            )
+            .to_string(),
+        ))
     } else {
         None
     }
@@ -509,7 +629,12 @@ fn elevate_button(app: &mut App, ui: &mut egui::Ui) {
     if widgets::command(
         ui,
         widgets::KEY,
-        "Перезапустить от имени администратора",
+        tr!(
+            "Restart as administrator",
+            "Перезапустить от имени администратора",
+            "راه‌اندازی مجدد با دسترسی مدیر"
+        )
+        .as_ref(),
         false,
         !app.is_busy(),
     )
@@ -548,12 +673,27 @@ fn theme_toggle_button(
     let dark = ui.visuals().dark_mode;
     let icon = if dark { widgets::SUN } else { widgets::MOON };
     let mut hint = if dark {
-        "Переключить на светлую тему".to_string()
+        tr_raw!(
+            "Switch to light theme",
+            "Переключить на светлую тему",
+            "تغییر به پوسته روشن"
+        )
+        .to_string()
     } else {
-        "Переключить на тёмную тему".to_string()
+        tr_raw!(
+            "Switch to dark theme",
+            "Переключить на тёмную тему",
+            "تغییر به پوسته تاریک"
+        )
+        .to_string()
     };
     if current != crate::settings::ThemeMode::System {
-        hint.push_str("\nПравый клик — системная тема");
+        hint.push('\n');
+        hint.push_str(tr_raw!(
+            "Right-click — system theme",
+            "Правый клик — системная тема",
+            "راست‌کلیک — پوسته سیستم"
+        ));
     }
     let resp = ui
         .add(
@@ -566,7 +706,7 @@ fn theme_toggle_button(
             .min_size(egui::vec2(32.0, 32.0)),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(hint);
+        .on_hover_text(crate::i18n::display(&hint).as_ref());
     let next = if resp.clicked() {
         Some(if dark {
             crate::settings::ThemeMode::Light
@@ -593,7 +733,17 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
         widgets::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.label(egui::RichText::new("Проверяю систему…").size(15.0));
+                ui.label(
+                    egui::RichText::new(
+                        tr!(
+                            "Checking system…",
+                            "Проверяю систему…",
+                            "در حال بررسی سیستم…"
+                        )
+                        .as_ref(),
+                    )
+                    .size(15.0),
+                );
             });
         });
         return;
@@ -630,9 +780,29 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                 );
                 if h.tone == Tone::Ok {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Модель ответила").size(22.0).strong());
+                        ui.label(
+                            egui::RichText::new(
+                                tr!(
+                                    "Model replied",
+                                    "Модель ответила",
+                                    "مدل پاسخ داد"
+                                )
+                                .as_ref(),
+                            )
+                            .size(22.0)
+                            .strong(),
+                        );
                         if let Some(ago) = f.answer {
-                            ui.label(egui::RichText::new(format!("Последний ответ {}", status::ago_text(ago))).size(12.5).color(colors.muted));
+                            ui.label(
+                                egui::RichText::new(trf!(
+                                    "Last reply {}",
+                                    "Последний ответ {}",
+                                    "آخرین پاسخ {}",
+                                    status::ago_text(ago)
+                                ))
+                                .size(12.5)
+                                .color(colors.muted),
+                            );
                         }
                     });
                     if let Some(route) = f.route.as_deref().filter(|r| !r.is_empty()) {
@@ -641,18 +811,26 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                         });
                     }
                 } else {
-                    ui.label(egui::RichText::new(&h.title).size(22.0).strong());
+                    ui.label(
+                        egui::RichText::new(crate::i18n::display(&h.title).as_ref())
+                            .size(22.0)
+                            .strong(),
+                    );
                 }
             });
             if h.tone != Tone::Ok {
-                ui.label(egui::RichText::new(&h.detail).size(13.5).color(colors.text));
+                ui.label(
+                    egui::RichText::new(crate::i18n::display(&h.detail).as_ref())
+                        .size(13.5)
+                        .color(colors.text),
+                );
             }
             let exclusion_path = status::exclusion_path(&f, &h);
             if h.action.is_some() || exclusion_path.is_some() {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     if let Some(action) = h.action {
-                        if widgets::primary(ui, action.label(), !busy).clicked() {
+                        if widgets::primary(ui, action.label().as_ref(), !busy).clicked() {
                             pressed = Some(action);
                         }
                     }
@@ -662,13 +840,15 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                             .relay_path_copied
                             .is_some_and(|at| at.elapsed() < Duration::from_secs(4));
                         let label = if copied {
-                            "Путь скопирован"
+                            tr!("Path copied", "Путь скопирован", "مسیر کپی شد")
                         } else {
-                            "Скопировать путь"
+                            tr!("Copy path", "Скопировать путь", "کپی مسیر")
                         };
-                        if widgets::command(ui, widgets::COPY, label, false, true)
-                            .on_hover_text(format!(
-                                "Скопировать путь {path} для добавления в исключения антивируса, файрвола или VPN"
+                        if widgets::command(ui, widgets::COPY, label.as_ref(), false, true)
+                            .on_hover_text(trf!(
+                                "Copy path {path} to add to antivirus, firewall, or VPN exclusions",
+                                "Скопировать путь {path} для добавления в исключения антивируса, файрвола или VPN",
+                                "کپی مسیر {path} برای افزودن به استثناهای آنتی‌ویروس، فایروال یا VPN"
                             ))
                             .clicked()
                         {
@@ -685,28 +865,49 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
             }
             if super::report::ENABLED {
                 ui.add_space(6.0);
-                // The saved file is named on a line of its own, under the buttons.
-                // A report the size of these is pasted into a chat as a wall of
-                // text nobody reads and half of them arrive truncated, so the file
-                // *is* the deliverable and its name is what the user has to act on;
-                // the path is not shown, because «рабочий стол» plus «Показать» is
-                // what actually gets them to it.
                 let saved = app
                     .report_saved
                     .clone()
                     .filter(|(at, _)| at.elapsed() < REPORT_SHOWN_FOR);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!busy, egui::Button::new(egui::RichText::new("Сохранить отчёт").size(12.5)))
-                        .on_hover_text("Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним файлом на рабочем столе: приложите его к сообщению")
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(
+                                egui::RichText::new(
+                                    tr!("Save report", "Сохранить отчёт", "ذخیره گزارش").as_ref(),
+                                )
+                                .size(12.5),
+                            ),
+                        )
+                        .on_hover_text(
+                            tr!(
+                                "Everything needed to see why Antigravity is or isn't replying — in one file on your Desktop: attach it to your message",
+                                "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним файлом на рабочем столе: приложите его к сообщению",
+                                "تمام اطلاعات لازم برای بررسی وضعیت Antigravity — در یک فایل روی دسکتاپ: آن را به پیام خود پیوست کنید"
+                            )
+                            .as_ref(),
+                        )
                         .clicked()
                     {
                         copy = true;
                     }
                     if let Some((_, path)) = &saved {
                         if ui
-                            .add(egui::Button::new(egui::RichText::new("Показать файл").size(12.5)))
-                            .on_hover_text("Открыть папку с отчётом")
+                            .add(egui::Button::new(
+                                egui::RichText::new(
+                                    tr!("Show file", "Показать файл", "نمایش فایل").as_ref(),
+                                )
+                                .size(12.5),
+                            ))
+                            .on_hover_text(
+                                tr!(
+                                    "Open folder with report",
+                                    "Открыть папку с отчётом",
+                                    "باز کردن پوشه گزارش"
+                                )
+                                .as_ref(),
+                            )
                             .clicked()
                         {
                             reveal = Some(path.clone());
@@ -716,8 +917,10 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                 if let Some((_, path)) = &saved {
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(trf!(
+                            "Report saved to Desktop: \"{}\". Attach this file to your message.",
                             "Отчёт сохранён на рабочий стол: «{}». Приложите этот файл к сообщению.",
+                            "گزارش در دسکتاپ ذخیره شد: «{}». این فایل را به پیام خود پیوست کنید.",
                             path.file_name()
                                 .map(|f| f.to_string_lossy().into_owned())
                                 .unwrap_or_default()
@@ -734,7 +937,12 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "Файл сохранить не удалось — отчёт скопирован, вставьте его в сообщение.",
+                            tr!(
+                                "Could not save file — report copied, paste it into your message.",
+                                "Файл сохранить не удалось — отчёт скопирован, вставьте его в сообщение.",
+                                "ذخیره فایل ممکن نشد — گزارش کپی شد، آن را در پیام خود جای‌گذاری کنید."
+                            )
+                            .as_ref(),
                         )
                         .size(12.5)
                         .color(theme::palette(ui).warn),
@@ -779,14 +987,21 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
     }
     if f.relay_uses_vpn {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(status::VPN_TRAFFIC_NOTICE).color(theme::palette(ui).warn));
+        ui.label(
+            egui::RichText::new(status::vpn_traffic_notice().as_ref())
+                .color(theme::palette(ui).warn),
+        );
         vpn_exclusion_button(app, ui, &f);
     }
 }
 
 fn route_badge_box(ui: &mut egui::Ui, route: &str, colors: &theme::Palette) -> egui::Rect {
-    let title = egui::RichText::new("Маршрут").size(11.5).color(colors.muted);
-    let value = egui::RichText::new(route).size(13.5).strong();
+    let title = egui::RichText::new(tr!("Route", "Маршрут", "مسیر").as_ref())
+        .size(11.5)
+        .color(colors.muted);
+    let value = egui::RichText::new(crate::i18n::display(route).as_ref())
+        .size(13.5)
+        .strong();
     let title_galley = egui::WidgetText::from(title).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
@@ -864,7 +1079,7 @@ fn section_title(ui: &mut egui::Ui, label: &str) {
 }
 
 fn account_controls(app: &mut App, ui: &mut egui::Ui) {
-    section_title(ui, "Управление");
+    section_title(ui, tr!("Controls", "Управление", "کنترل‌ها").as_ref());
     cap_row(app, ui, Cap::ClientPatch);
     ui.separator();
     bypass_master(app, ui);
@@ -878,7 +1093,10 @@ fn account_controls(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn network_controls(app: &mut App, ui: &mut egui::Ui) {
-    section_title(ui, "Сеть и прокси");
+    section_title(
+        ui,
+        tr!("Network & proxy", "Сеть и прокси", "شبکه و پروکسی").as_ref(),
+    );
     let caps = [Cap::Dns, Cap::LocalProxy, Cap::OwnProxy];
     for (index, cap) in caps.into_iter().enumerate() {
         if index > 0 {
@@ -902,22 +1120,34 @@ fn bypass_master(app: &mut App, ui: &mut egui::Ui) {
     let ag_paid = crate::paid::antigravity_enabled();
     let mut on = !ag_paid && app.status.as_ref().is_some_and(|s| s.bypass_on());
     let enabled = !ag_paid && app.status.is_some() && !app.is_busy();
-    let flipped = widgets::switch_row(ui, &mut on, enabled, "Обход ошибки 400", |ui| {
-        control_label(
-            ui,
-            widgets::ROUTE,
-            "Обход ошибки 400",
-            if ag_paid {
-                "Отключено, пока для Antigravity включён режим PAID."
-            } else {
-                status::BYPASS_TEXT.1
-            },
-        );
+    let bypass_title = tr!(
+        "Bypass error 400",
+        "Обход ошибки 400",
+        "دور زدن خطای 400"
+    );
+    let flipped = widgets::switch_row(ui, &mut on, enabled, bypass_title.as_ref(), |ui| {
+        let desc = if ag_paid {
+            tr!(
+                "Disabled while PAID mode is active for Antigravity.",
+                "Отключено, пока для Antigravity включён режим PAID.",
+                "تا زمانی که حالت PAID برای Antigravity فعال است، غیرفعال است."
+            )
+        } else {
+            crate::i18n::display(status::bypass_text().1)
+        };
+        control_label(ui, widgets::ROUTE, bypass_title.as_ref(), desc.as_ref());
         if ag_paid {
             ui.label(
-                egui::RichText::new("Отключено: активен Antigravity PAID")
-                    .size(12.0)
-                    .color(theme::palette(ui).muted),
+                egui::RichText::new(
+                    tr!(
+                        "Disabled: Antigravity PAID is active",
+                        "Отключено: активен Antigravity PAID",
+                        "غیرفعال: Antigravity PAID فعال است"
+                    )
+                    .as_ref(),
+                )
+                .size(12.0)
+                .color(theme::palette(ui).muted),
             );
         }
     });
@@ -936,7 +1166,10 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     let Some(status) = app.status.as_ref() else {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(14.0));
-            widgets::hint(ui, "Идёт поиск…");
+            widgets::hint(
+                ui,
+                tr!("Searching…", "Идёт поиск…", "در حال جستجو…").as_ref(),
+            );
         });
         return;
     };
@@ -971,24 +1204,51 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             if paid_protected {
                 ui.colored_label(
                     colors.ok,
-                    "Режим PAID защищает трафик от утечек.",
+                    tr!(
+                        "PAID mode protects traffic against leaks.",
+                        "Режим PAID защищает трафик от утечек.",
+                        "حالت PAID از نشت ترافیک جلوگیری می‌کند."
+                    )
+                    .as_ref(),
                 );
             } else if paid_active {
-                ui.colored_label(colors.muted, "Защита PAID ещё не подтверждена. Подробности в журнале.");
+                ui.colored_label(
+                    colors.muted,
+                    tr!(
+                        "PAID protection not yet confirmed. See Log for details.",
+                        "Защита PAID ещё не подтверждена. Подробности в журнале.",
+                        "محافظت PAID هنوز تأیید نشده است. جزئیات در گزارش."
+                    )
+                    .as_ref(),
+                );
             } else if paid_eligible {
                 ui.colored_label(
                     colors.ok,
-                    "Лицензия PAID готова — выберите нужные IDE переключателями ниже.",
+                    tr!(
+                        "PAID license ready — select IDEs using the switches below.",
+                        "Лицензия PAID готова — выберите нужные IDE переключателями ниже.",
+                        "مجوز PAID آماده است — IDEهای مورد نظر را با کلیدهای زیر انتخاب کنید."
+                    )
+                    .as_ref(),
                 );
             } else {
                 widgets::hint(
                     ui,
-                    "FREE поддерживается только для Antigravity. Для остальных IDE и маршрута PAID активируйте PAID на вкладке «Обзор».",
+                    tr!(
+                        "FREE is supported only for Antigravity. For other IDEs and PAID routing, activate PAID on the Overview tab.",
+                        "FREE поддерживается только для Antigravity. Для остальных IDE и маршрута PAID активируйте PAID на вкладке «Обзор».",
+                        "حالت FREE فقط برای Antigravity پشتیبانی می‌شود. برای سایر IDEها و مسیر PAID، مجوز PAID را در تب «نمای کلی» فعال کنید."
+                    )
+                    .as_ref(),
                 );
             }
             #[cfg(windows)]
             if let Some(msg) = app.paid_activation.status_message() {
-                ui.label(egui::RichText::new(msg).size(12.5).color(colors.muted));
+                ui.label(
+                    egui::RichText::new(crate::i18n::display(msg).as_ref())
+                        .size(12.5)
+                        .color(colors.muted),
+                );
             }
         });
     ui.add_space(10.0);
@@ -1049,7 +1309,9 @@ fn paid_app_for_label(label: &str) -> Option<crate::paid::PaidApp> {
         "Antigravity 2.0" => Some(crate::paid::PaidApp::AntigravityDesktop),
         "Antigravity IDE" => Some(crate::paid::PaidApp::AntigravityIde),
         "Antigravity CLI" => Some(crate::paid::PaidApp::AntigravityCli),
-        "Antigravity для VS Code" => Some(crate::paid::PaidApp::AntigravityVscode),
+        "Antigravity для VS Code"
+        | "Antigravity for VS Code"
+        | "Antigravity برای VS Code" => Some(crate::paid::PaidApp::AntigravityVscode),
         _ => None,
     }
 }
@@ -1073,9 +1335,14 @@ fn integration_group(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let found = rows.iter().filter(|row| row.path.is_some()).count();
             ui.label(
-                egui::RichText::new(format!("Найдено {found} из {}", rows.len()))
-                    .size(12.5)
-                    .color(colors.muted),
+                egui::RichText::new(trf!(
+                    "Found {found} of {}",
+                    "Найдено {found} из {}",
+                    "یافت شد: {found} از {}",
+                    rows.len()
+                ))
+                .size(12.5)
+                .color(colors.muted),
             );
         });
     });
@@ -1112,7 +1379,7 @@ fn integration_row(
     let colors = theme::palette(ui);
     let enabled = !app.is_busy();
     ui.horizontal(|ui| {
-        let label = ui.label(row.label);
+        let label = ui.label(crate::i18n::display(row.label).as_ref());
         if let Some(path) = &row.path {
             label.on_hover_text(path.display().to_string());
         }
@@ -1126,15 +1393,31 @@ fn integration_row(
                     && status.app.paid_implemented()
                     && (paid_eligible || paid_on);
                 let tip = if row.path.is_none() {
-                    "Приложение не найдено"
+                    tr!(
+                        "Application not found",
+                        "Приложение не найдено",
+                        "برنامه یافت نشد"
+                    )
                 } else if !paid_eligible && !status.active {
-                    "Нужна выданная лицензия PAID"
+                    tr!(
+                        "An issued PAID license is required",
+                        "Нужна выданная лицензия PAID",
+                        "مجوز PAID صادرشده لازم است"
+                    )
                 } else if status.active {
-                    "Отключить PAID для этого приложения"
+                    tr!(
+                        "Disable PAID for this app",
+                        "Отключить PAID для этого приложения",
+                        "غیرفعال کردن PAID برای این برنامه"
+                    )
                 } else {
-                    "Включить PAID для этого приложения"
+                    tr!(
+                        "Enable PAID for this app",
+                        "Включить PAID для этого приложения",
+                        "فعال کردن PAID برای این برنامه"
+                    )
                 };
-                if route_switch(ui, status.app, &mut paid_on, can_toggle, tip).changed() {
+                if route_switch(ui, status.app, &mut paid_on, can_toggle, tip.as_ref()).changed() {
                     *toggle_app = Some((status.app, paid_on));
                 }
             }
@@ -1144,7 +1427,17 @@ fn integration_row(
                     .frame_when_inactive(false)
                     .min_size(egui::vec2(32.0, 28.0)),
             );
-            if edit.on_hover_text("Указать путь вручную").clicked() {
+            if edit
+                .on_hover_text(
+                    tr!(
+                        "Specify path manually",
+                        "Указать путь вручную",
+                        "تعیین دستی مسیر"
+                    )
+                    .as_ref(),
+                )
+                .clicked()
+            {
                 app.path_dialog = Some(
                     row.path
                         .as_ref()
@@ -1155,24 +1448,48 @@ fn integration_row(
             if let Some(path) = &row.path {
                 if row.manual
                     && ui
-                        .add_enabled(enabled, egui::Button::new("Отключить"))
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(
+                                tr!("Remove", "Отключить", "حذف").as_ref(),
+                            ),
+                        )
                         .clicked()
                 {
                     app.worker.send(Cmd::ForgetPath(path.clone()));
                 }
                 if row.patched == Some(false)
-                    && widgets::command(ui, widgets::REPAIR, "Пропатчить", false, enabled).clicked()
+                    && widgets::command(
+                        ui,
+                        widgets::REPAIR,
+                        tr!("Patch", "Пропатчить", "اعمال پچ").as_ref(),
+                        false,
+                        enabled,
+                    )
+                    .clicked()
                 {
                     app.worker.send(Cmd::PatchInstall(path.clone()));
                 }
             }
             let (icon, text, color) = match (&row.path, row.patched) {
-                (None, _) => ("", "Не найден", colors.muted),
-                (Some(_), Some(true)) => (widgets::CHECK, "Патч применён", colors.ok),
-                (Some(_), Some(false)) => ("", "Без патча", colors.muted),
-                (Some(_), None) => ("", "Патч не проверен", colors.muted),
+                (None, _) => ("", tr!("Not found", "Не найден", "یافت نشد"), colors.muted),
+                (Some(_), Some(true)) => (
+                    widgets::CHECK,
+                    tr!("Patched", "Патч применён", "پچ اعمال شده"),
+                    colors.ok,
+                ),
+                (Some(_), Some(false)) => (
+                    "",
+                    tr!("Not patched", "Без патча", "بدون پچ"),
+                    colors.muted,
+                ),
+                (Some(_), None) => (
+                    "",
+                    tr!("Not checked", "Патч не проверен", "بررسی نشده"),
+                    colors.muted,
+                ),
             };
-            ui.label(widgets::icon_text(icon, text, color));
+            ui.label(widgets::icon_text(icon, text.as_ref(), color));
         });
     });
 }
@@ -1206,10 +1523,19 @@ fn route_switch(
     } else {
         colors.muted
     }));
-    let ordinary = if app.supports_free() { "FREE" } else { "Обычный" };
-    let label = format!("Маршрут {} — {ordinary} / PAID", app.label());
+    let ordinary = if app.supports_free() {
+        std::borrow::Cow::Borrowed("FREE")
+    } else {
+        tr!("Normal", "Обычный", "عادی")
+    };
+    let label = trf!(
+        "Route {} — {ordinary} / PAID",
+        "Маршрут {} — {ordinary} / PAID",
+        "مسیر {} — {ordinary} / PAID",
+        app.label()
+    );
     let response = widgets::switch(ui, paid, enabled, &label).on_hover_text(tip);
-    ui.label(egui::RichText::new(ordinary).size(11.5).color(if *paid {
+    ui.label(egui::RichText::new(ordinary.as_ref()).size(11.5).color(if *paid {
         colors.muted
     } else {
         colors.text
@@ -1242,9 +1568,14 @@ fn paid_group_section(
         widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                egui::RichText::new(format!("Найдено {found} из {}", items.len()))
-                    .size(12.5)
-                    .color(colors.muted),
+                egui::RichText::new(trf!(
+                    "Found {found} of {}",
+                    "Найдено {found} из {}",
+                    "یافت شد: {found} از {}",
+                    items.len()
+                ))
+                .size(12.5)
+                .color(colors.muted),
             );
         });
     });
@@ -1268,25 +1599,55 @@ fn paid_group_section(
                         && implemented
                         && (paid_eligible || on);
                     let tip = if let Some(reason) = item.app.unavailable_reason() {
-                        reason
+                        crate::i18n::display(reason)
                     } else if !item.found {
-                        "Приложение не найдено"
+                        tr!(
+                            "Application not found",
+                            "Приложение не найдено",
+                            "برنامه یافت نشد"
+                        )
                     } else if !paid_eligible && !item.active {
-                        "Нужна выданная лицензия PAID"
+                        tr!(
+                            "An issued PAID license is required",
+                            "Нужна выданная лицензия PAID",
+                            "مجوز PAID صادرشده لازم است"
+                        )
                     } else if item.active {
-                        "Отключить PAID для этого приложения"
+                        tr!(
+                            "Disable PAID for this app",
+                            "Отключить PAID для этого приложения",
+                            "غیرفعال کردن PAID برای این برنامه"
+                        )
                     } else if item.app == crate::paid::PaidApp::CodexCli {
-                        "Включить PAID для Codex CLI в новых сеансах PowerShell"
+                        tr!(
+                            "Enable PAID for Codex CLI in new PowerShell sessions",
+                            "Включить PAID для Codex CLI в новых сеансах PowerShell",
+                            "فعال کردن PAID برای Codex CLI در نشست‌های جدید PowerShell"
+                        )
                     } else {
-                        "Включить PAID для этого приложения"
+                        tr!(
+                            "Enable PAID for this app",
+                            "Включить PAID для этого приложения",
+                            "فعال کردن PAID برای این برنامه"
+                        )
                     };
-                    if route_switch(ui, item.app, &mut on, can_toggle, tip).changed() {
+                    if route_switch(ui, item.app, &mut on, can_toggle, tip.as_ref()).changed() {
                         *toggle_app = Some((item.app, on));
                     }
                     if !item.found {
-                        ui.label(egui::RichText::new("Не найден").size(13.0).color(colors.muted));
+                        ui.label(
+                            egui::RichText::new(
+                                tr!("Not found", "Не найден", "یافت نشد").as_ref(),
+                            )
+                            .size(13.0)
+                            .color(colors.muted),
+                        );
                     } else if let Some(reason) = item.app.unavailable_reason() {
-                        ui.label(egui::RichText::new(reason).size(13.0).color(colors.muted));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::display(reason).as_ref())
+                                .size(13.0)
+                                .color(colors.muted),
+                        );
                     }
                 });
             });
@@ -1341,13 +1702,17 @@ fn vpn_exclusion_button(app: &mut App, ui: &mut egui::Ui, facts: &status::Facts)
         .vpn_path_copied
         .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
     let label = if copied {
-        "Путь скопирован"
+        tr!("Path copied", "Путь скопирован", "مسیر کپی شد")
     } else {
-        "Скопировать путь для исключения VPN"
+        tr!(
+            "Copy path for VPN exclusion",
+            "Скопировать путь для исключения VPN",
+            "کپی مسیر برای استثنای VPN"
+        )
     };
     ui.horizontal(|ui| {
         if ui
-            .add(egui::Button::new(egui::RichText::new(label).size(13.0)))
+            .add(egui::Button::new(egui::RichText::new(label.as_ref()).size(13.0)))
             .clicked()
         {
             if let Ok(exe) = vpn_exclusion_path(facts) {
@@ -1364,8 +1729,13 @@ fn vpn_exclusion_button(app: &mut App, ui: &mut egui::Ui, facts: &status::Facts)
     if info_open(ui, "vpn-info") {
         widgets::hint(
             ui,
-            "Копирует путь к запущенной службе обхода или к самому анлокеру, если служба \
-             выключена. Вставьте путь в список исключений VPN.",
+            tr!(
+                "Copies the path to the running bypass service or to AI Unlocker itself if the service is off. Paste it into your VPN's exclusion list.",
+                "Копирует путь к запущенной службе обхода или к самому анлокеру, если служба \
+                 выключена. Вставьте путь в список исключений VPN.",
+                "مسیر سرویس در حال اجرا یا خود برنامه آنلاکر را کپی می‌کند. آن را در فهرست استثناهای VPN قرار دهید."
+            )
+            .as_ref(),
         );
     }
     if copied {
@@ -1381,31 +1751,56 @@ fn network_facts(app: &App, ui: &mut egui::Ui, relay_uses_vpn: bool) {
         return;
     };
     let vpn = if !r.tunnel {
-        "VPN не обнаружен.".to_string()
+        tr!(
+            "VPN not detected.",
+            "VPN не обнаружен.",
+            "VPN شناسایی نشد."
+        )
     } else if r.vpn_exit.is_empty() {
-        "VPN включён — соединения службы с сервисами разблокировки идут мимо него.".to_string()
+        tr!(
+            "VPN is on — service connections to unblocking providers bypass it.",
+            "VPN включён — соединения службы с сервисами разблокировки идут мимо него.",
+            "VPN روشن است — اتصال‌های سرویس به ارائه‌دهندگان رفع محدودیت از آن عبور نمی‌کنند."
+        )
     } else if crate::upstream::region_is_blocked(&r.vpn_exit) {
-        format!(
+        std::borrow::Cow::Owned(trf!(
+            "VPN is on, exit: {} — error 400 occurs there, so connections bypass it.",
             "VPN включён, выход: {} — там ошибка 400, поэтому соединения идут мимо него.",
+            "VPN روشن است، خروجی: {} — آنجا خطای 400 رخ می‌دهد، بنابراین اتصال‌ها از آن عبور نمی‌کنند.",
             r.vpn_exit
-        )
+        ))
     } else {
-        format!(
+        std::borrow::Cow::Owned(trf!(
+            "VPN is on, exit: {} — used as one of the routes.",
             "VPN включён, выход: {} — используется как один из путей.",
+            "VPN روشن است، خروجی: {} — به‌عنوان یکی از مسیرها استفاده می‌شود.",
             r.vpn_exit
-        )
+        ))
     };
     if !relay_uses_vpn {
-        widgets::hint(ui, &vpn);
+        widgets::hint(ui, vpn.as_ref());
     }
     if !r.route.is_empty() {
-        widgets::hint(ui, &format!("Первый путь сейчас: {}.", r.route));
+        widgets::hint(
+            ui,
+            &trf!(
+                "First route now: {}.",
+                "Первый путь сейчас: {}.",
+                "مسیر اول اکنون: {}.",
+                r.route
+            ),
+        );
     }
     if !r.loopback {
         widgets::hint(
             ui,
-            "Служба ещё не перехватывает имена серверов Google — Antigravity идёт через них, \
-             только если перезапущен после включения обхода.",
+            tr!(
+                "Service is not intercepting Google server hostnames yet — Antigravity only goes through them if restarted after enabling the bypass.",
+                "Служба ещё не перехватывает имена серверов Google — Antigravity идёт через них, \
+                 только если перезапущен после включения обхода.",
+                "سرویس هنوز نام سرورهای گوگل را رهگیری نمی‌کند — Antigravity فقط در صورت راه‌اندازی مجدد پس از فعال‌سازی از آن‌ها عبور می‌کند."
+            )
+            .as_ref(),
         );
     }
     ui.add_space(8.0);
@@ -1444,9 +1839,16 @@ fn providers_list(app: &mut App, ui: &mut egui::Ui) {
     let mut dropped = false;
 
     egui::CollapsingHeader::new(
-        egui::RichText::new("Какие DNS использовать")
-            .size(12.5)
-            .color(theme::palette(ui).muted),
+        egui::RichText::new(
+            tr!(
+                "Which DNS providers to use",
+                "Какие DNS использовать",
+                "کدام سرورهای DNS استفاده شوند"
+            )
+            .as_ref(),
+        )
+        .size(12.5)
+        .color(theme::palette(ui).muted),
     )
     .id_salt("providers")
     .default_open(true)
@@ -1454,16 +1856,28 @@ fn providers_list(app: &mut App, ui: &mut egui::Ui) {
         let first_on = providers.iter().position(|p| p.enabled);
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("Порядок — перетаскиванием за «≡»")
-                    .size(12.0)
-                    .color(theme::palette(ui).muted),
+                egui::RichText::new(
+                    tr!(
+                        "Order — drag by \"≡\"",
+                        "Порядок — перетаскиванием за «≡»",
+                        "ترتیب — با کشیدن «≡»"
+                    )
+                    .as_ref(),
+                )
+                .size(12.0)
+                .color(theme::palette(ui).muted),
             );
             info_toggle(ui, "providers-info");
         });
         if info_open(ui, "providers-info") {
             widgets::hint(
                 ui,
-                "Зажмите полоски слева и перетащите. Первый в списке спрашивается первым.",
+                tr!(
+                    "Hold the bars on the left and drag. The first in the list is queried first.",
+                    "Зажмите полоски слева и перетащите. Первый в списке спрашивается первым.",
+                    "خطوط سمت چپ را بگیرید و بکشید. اولین مورد در فهرست ابتدا پرس‌وجو می‌شود."
+                )
+                .as_ref(),
             );
         }
         ui.add_space(4.0);
@@ -1507,9 +1921,15 @@ fn providers_list(app: &mut App, ui: &mut egui::Ui) {
                         text
                     });
                     if !p.available {
-                        widgets::hint(ui, "— не задан");
+                        widgets::hint(
+                            ui,
+                            tr!("— not set", "— не задан", "— تنظیم نشده").as_ref(),
+                        );
                     } else if idle {
-                        widgets::hint(ui, "— не используется");
+                        widgets::hint(
+                            ui,
+                            tr!("— unused", "— не используется", "— استفاده نمی‌شود").as_ref(),
+                        );
                     }
                 })
                 .response;
@@ -1573,6 +1993,9 @@ fn providers_list(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn settings(app: &mut App, ui: &mut egui::Ui) {
+    language_settings_row(app, ui);
+    ui.add_space(4.0);
+    ui.separator();
     proxy_heading(app, ui, Cap::OwnProxy);
     proxy_field(app, ui, Cap::OwnProxy);
     ui.add_space(4.0);
@@ -1581,9 +2004,41 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     ui.separator();
     ui.add_space(4.0);
-    egui::CollapsingHeader::new("Дополнительные параметры сети")
-        .default_open(dev_open())
-        .show(ui, |ui| advanced_network(app, ui));
+    egui::CollapsingHeader::new(
+        tr!(
+            "Advanced network settings",
+            "Дополнительные параметры сети",
+            "تنظیمات پیشرفته شبکه"
+        )
+        .as_ref(),
+    )
+    .default_open(dev_open())
+    .show(ui, |ui| advanced_network(app, ui));
+}
+
+fn language_settings_row(app: &mut App, ui: &mut egui::Ui) {
+    let colors = theme::palette(ui);
+    section_title(ui, tr!("Language", "Язык", "زبان").as_ref());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for lang in crate::i18n::Language::ALL {
+            let selected = app.language == lang;
+            let btn = egui::Button::selectable(
+                selected,
+                egui::RichText::new(lang.gui_name().as_ref()).color(if selected {
+                    colors.accent_text
+                } else {
+                    colors.text
+                }),
+            )
+            .fill(if selected { colors.soft } else { colors.card });
+            if ui.add(btn).clicked() && !selected {
+                app.language = lang;
+                crate::i18n::set(lang);
+                app.worker.send(Cmd::SetLanguage(lang));
+            }
+        }
+    });
 }
 
 fn proxy_configured(app: &App, cap: Cap) -> bool {
@@ -1598,16 +2053,16 @@ fn proxy_heading(app: &App, ui: &mut egui::Ui, cap: Cap) {
     let colors = theme::palette(ui);
     let on = app.status.as_ref().is_some_and(|s| s.get(cap).is_on());
     let (text, color) = if on {
-        ("Включён", colors.ok)
+        (tr!("Enabled", "Включён", "فعال"), colors.ok)
     } else if proxy_configured(app, cap) {
-        ("Выключен", colors.muted)
+        (tr!("Disabled", "Выключен", "غیرفعال"), colors.muted)
     } else {
-        ("Не настроен", colors.muted)
+        (tr!("Not configured", "Не настроен", "تنظیم نشده"), colors.muted)
     };
     ui.horizontal(|ui| {
-        section_title(ui, status::switch_text(cap).0);
+        section_title(ui, crate::i18n::display(status::switch_text(cap).0).as_ref());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(text).size(12.0).color(color));
+            ui.label(egui::RichText::new(text.as_ref()).size(12.0).color(color));
         });
     });
 }
@@ -1622,30 +2077,51 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
         Setup::GroupCode
     };
     let color = theme::palette(ui);
-    let (name, hint, value) = if own {
-        ("Адрес прокси", "user:password@address:port", &mut app.own_proxy_input)
+    let (name, hint, value): (_, _, &mut String) = if own {
+        (
+            tr!("Proxy address", "Адрес прокси", "آدرس پروکسی"),
+            tr!(
+                "user:password@address:port",
+                "user:password@address:port",
+                "user:password@address:port"
+            ),
+            &mut app.own_proxy_input,
+        )
     } else {
-        ("Код из группы", "Код из Telegram", &mut app.group_key_input)
+        (
+            tr!("Group code", "Код из группы", "کد گروه"),
+            tr!("Code from Telegram", "Код из Telegram", "کد از تلگرام"),
+            &mut app.group_key_input,
+        )
     };
-    let label = ui.label(egui::RichText::new(name).size(12.5).color(color.muted));
+    let label = ui.label(egui::RichText::new(name.as_ref()).size(12.5).color(color.muted));
     let mut submitted = false;
     ui.horizontal(|ui| {
         let button_width = if enabling { 186.0 } else { 128.0 };
         let available = (ui.available_width() - button_width).max(80.0);
         let selected = app.main_view.setup == Some(step);
         let field = egui::TextEdit::singleline(value)
-            .hint_text(hint)
+            .hint_text(hint.as_ref())
             .desired_width(available)
             .margin(egui::Margin::symmetric(9, 7))
             .background_color(if selected { color.soft } else { color.sunken });
+        let hover = if own {
+            tr!(
+                "user:password@address:port or address:port",
+                "user:password@address:port или address:port",
+                "user:password@address:port یا address:port"
+            )
+        } else {
+            tr!(
+                "Right-click — paste code from clipboard",
+                "Правый клик — вставить код из буфера",
+                "راست‌کلیک — چسباندن کد از کلیپ‌بورد"
+            )
+        };
         let response = ui
             .add_enabled(enabled, field)
             .labelled_by(label.id)
-            .on_hover_text(if own {
-                "user:password@address:port или address:port"
-            } else {
-                "Правый клик — вставить код из буфера"
-            });
+            .on_hover_text(hover.as_ref());
         app.main_view.focus(step, &response);
         if !own && response.secondary_clicked() && enabled {
             if let Some(text) = crate::utils::clipboard_text() {
@@ -1654,12 +2130,17 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
         }
         let can_save = enabled && ((!enabling && own) || !value.trim().is_empty());
         let save_text = if enabling {
-            "Сохранить и включить"
+            tr!(
+                "Save and enable",
+                "Сохранить и включить",
+                "ذخیره و فعال‌سازی"
+            )
         } else {
-            "Сохранить"
+            tr!("Save", "Сохранить", "ذخیره")
         };
         let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        submitted = widgets::command(ui, widgets::CHECK, save_text, false, can_save).clicked()
+        submitted = widgets::command(ui, widgets::CHECK, save_text.as_ref(), false, can_save)
+            .clicked()
             || (can_save && enter);
     });
     if submitted {
@@ -1678,50 +2159,100 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
     if let Some((saved_cap, result)) = &app.main_view.proxy_saved {
         if *saved_cap == cap {
             let (text, ink) = match result {
-                Ok(()) => ("Сохранено", color.ok),
-                Err(error) => (error.as_str(), color.bad),
+                Ok(()) => (tr!("Saved", "Сохранено", "ذخیره شد"), color.ok),
+                Err(error) => (crate::i18n::display(error), color.bad),
             };
-            ui.label(egui::RichText::new(text).size(12.5).color(ink));
+            ui.label(egui::RichText::new(text.as_ref()).size(12.5).color(ink));
         }
     }
 }
 
 /// User DNS joins the existing provider pool.
 fn custom_dns_field(app: &mut App, ui: &mut egui::Ui) {
-    section_title(ui, "Свой DNS");
+    section_title(ui, tr!("Custom DNS", "Свой DNS", "DNS شخصی").as_ref());
     let colors = theme::palette(ui);
     let enabled = !app.is_busy();
     let label = ui.label(
-        egui::RichText::new("Адрес DNS")
+        egui::RichText::new(tr!("DNS address", "Адрес DNS", "آدرس DNS").as_ref())
             .size(12.5)
             .color(colors.muted),
     );
     ui.horizontal(|ui| {
-        let response = ui.add_enabled(
-            enabled,
-            egui::TextEdit::singleline(&mut app.custom_dns_input)
-                .hint_text("IPv4, DoH или DoT")
-                .desired_width((ui.available_width() - 128.0).max(80.0))
-                .margin(egui::Margin::symmetric(9, 7)),
-        ).labelled_by(label.id).on_hover_text(
-            "Несколько адресов можно разделить пробелами. Примеры: 77.88.8.8, https://dns.example.com/dns-query, tls://dns.example.com.",
-        );
+        let response = ui
+            .add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut app.custom_dns_input)
+                    .hint_text(tr!("IPv4, DoH or DoT", "IPv4, DoH или DoT", "IPv4، DoH یا DoT").as_ref())
+                    .desired_width((ui.available_width() - 128.0).max(80.0))
+                    .margin(egui::Margin::symmetric(9, 7)),
+            )
+            .labelled_by(label.id)
+            .on_hover_text(
+                tr!(
+                    "Multiple addresses can be separated by spaces. Examples: 77.88.8.8, https://dns.example.com/dns-query, tls://dns.example.com.",
+                    "Несколько адресов можно разделить пробелами. Примеры: 77.88.8.8, https://dns.example.com/dns-query, tls://dns.example.com.",
+                    "چند آدرس را می‌توانید با فاصله جدا کنید. مثال: 77.88.8.8, https://dns.example.com/dns-query, tls://dns.example.com."
+                )
+                .as_ref(),
+            );
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if widgets::command(ui, widgets::CHECK, "Сохранить", false, enabled).clicked() || (enabled && enter) {
-            app.worker.send(Cmd::SetCustomDns(app.custom_dns_input.clone()));
+        if widgets::command(
+            ui,
+            widgets::CHECK,
+            tr!("Save", "Сохранить", "ذخیره").as_ref(),
+            false,
+            enabled,
+        )
+        .clicked()
+            || (enabled && enter)
+        {
+            app.worker
+                .send(Cmd::SetCustomDns(app.custom_dns_input.clone()));
         }
     });
 }
 
 fn cap_row(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
     let (title, icon, setup) = match cap {
-        Cap::ClientPatch => ("Разблокировка входа", widgets::KEY, None),
-        Cap::Watchdog => ("Автопатч", widgets::REFRESH, None),
-        Cap::Dns => ("Обход через DNS-AI", widgets::DNS, None),
-        Cap::LocalProxy => ("Локальный прокси", widgets::SERVER, None),
-        Cap::OwnProxy => ("Свой HTTP-прокси", widgets::PROXY, Some(Setup::OwnAddress)),
-        Cap::GroupProxy => ("Лицензия FREE", widgets::GROUP, Some(Setup::GroupCopy)),
-        Cap::DnsRotation => (status::switch_text(cap).0, widgets::REFRESH, None),
+        Cap::ClientPatch => (
+            tr!(
+                "Sign-in unlock",
+                "Разблокировка входа",
+                "رفع محدودیت ورود"
+            ),
+            widgets::KEY,
+            None,
+        ),
+        Cap::Watchdog => (
+            tr!("Auto-patch", "Автопатч", "پچ خودکار"),
+            widgets::REFRESH,
+            None,
+        ),
+        Cap::Dns => (
+            tr!("DNS-AI bypass", "Обход через DNS-AI", "دور زدن با DNS-AI"),
+            widgets::DNS,
+            None,
+        ),
+        Cap::LocalProxy => (
+            tr!("Local proxy", "Локальный прокси", "پروکسی محلی"),
+            widgets::SERVER,
+            None,
+        ),
+        Cap::OwnProxy => (
+            tr!("Custom HTTP proxy", "Свой HTTP-прокси", "پروکسی HTTP شخصی"),
+            widgets::PROXY,
+            Some(Setup::OwnAddress),
+        ),
+        Cap::GroupProxy => (
+            tr!("FREE License", "Лицензия FREE", "مجوز FREE"),
+            widgets::GROUP,
+            Some(Setup::GroupCopy),
+        ),
+        Cap::DnsRotation => (
+            crate::i18n::display(status::switch_text(cap).0),
+            widgets::REFRESH,
+            None,
+        ),
     };
     let (_, hint) = status::switch_text(cap);
     let state = app
@@ -1737,39 +2268,67 @@ fn cap_row(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
     let colors = theme::palette(ui);
     let mut want_elevate = false;
 
-    let flipped = widgets::switch_row(ui, &mut on, enabled, title, |ui| {
-        control_label(ui, icon, title, hint);
+    let flipped = widgets::switch_row(ui, &mut on, enabled, title.as_ref(), |ui| {
+        control_label(
+            ui,
+            icon,
+            title.as_ref(),
+            crate::i18n::display(hint).as_ref(),
+        );
         if needs_admin_now {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(state.note().unwrap_or("Нужны права администратора"))
-                        .size(12.0)
-                        .color(colors.warn),
+                    egui::RichText::new(
+                        state
+                            .note()
+                            .map(crate::i18n::display)
+                            .unwrap_or_else(|| {
+                                tr!(
+                                    "Administrator rights required",
+                                    "Нужны права администратора",
+                                    "دسترسی مدیر لازم است"
+                                )
+                            })
+                            .as_ref(),
+                    )
+                    .size(12.0)
+                    .color(colors.warn),
                 );
                 if ui
                     .link(
-                        egui::RichText::new("Перезапустить")
-                            .size(12.0)
-                            .color(colors.accent_text),
+                        egui::RichText::new(
+                            tr!("Restart", "Перезапустить", "راه‌اندازی مجدد").as_ref(),
+                        )
+                        .size(12.0)
+                        .color(colors.accent_text),
                     )
-                    .on_hover_text("Перезапустить от имени администратора")
+                    .on_hover_text(
+                        tr!(
+                            "Restart as administrator",
+                            "Перезапустить от имени администратора",
+                            "راه‌اندازی مجدد با دسترسی مدیر"
+                        )
+                        .as_ref(),
+                    )
                     .clicked()
                 {
                     want_elevate = true;
                 }
             });
         } else {
-            let note = state.note().or(if new_setup.is_some() {
-                Some("Не настроен")
-            } else {
-                None
+            let note = state.note().map(crate::i18n::display).or_else(|| {
+                if new_setup.is_some() {
+                    Some(tr!("Not configured", "Не настроен", "تنظیم نشده"))
+                } else {
+                    None
+                }
             });
             if let Some(note) = note {
-                ui.label(egui::RichText::new(note).size(12.0).color(if blocked {
-                    colors.warn
-                } else {
-                    colors.muted
-                }));
+                ui.label(
+                    egui::RichText::new(note.as_ref())
+                        .size(12.0)
+                        .color(if blocked { colors.warn } else { colors.muted }),
+                );
             }
         }
     });
@@ -1806,7 +2365,7 @@ fn journal(app: &mut App, ui: &mut egui::Ui) {
     // Consume select-all/copy before egui's per-label selection sees the event.
     log_keys(app, ui);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(Page::Log.label()).size(24.0).strong());
+        ui.label(egui::RichText::new(Page::Log.label().as_ref()).size(24.0).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             theme_toggle(app, ui);
             super::update_controls::update_button(app, ui);
@@ -1815,7 +2374,7 @@ fn journal(app: &mut App, ui: &mut egui::Ui) {
             if widgets::command(
                 ui,
                 widgets::COPY,
-                "Скопировать журнал",
+                tr!("Copy log", "Скопировать журнал", "کپی گزارش").as_ref(),
                 false,
                 !app.log.is_empty(),
             )
@@ -1829,11 +2388,17 @@ fn journal(app: &mut App, ui: &mut egui::Ui) {
                 if at.elapsed() < show_for {
                     let colors = theme::palette(ui);
                     let (text, color) = if copied {
-                        ("Журнал скопирован", colors.ok)
+                        (
+                            tr!("Log copied", "Журнал скопирован", "گزارش کپی شد"),
+                            colors.ok,
+                        )
                     } else {
-                        ("Не удалось скопировать", colors.bad)
+                        (
+                            tr!("Copy failed", "Не удалось скопировать", "کپی ناموفق بود"),
+                            colors.bad,
+                        )
                     };
-                    ui.label(egui::RichText::new(text).size(12.0).color(color));
+                    ui.label(egui::RichText::new(text.as_ref()).size(12.0).color(color));
                     ui.ctx()
                         .request_repaint_after(show_for.saturating_sub(at.elapsed()));
                 }
@@ -1847,7 +2412,7 @@ fn journal(app: &mut App, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if app.log.is_empty() {
-                widgets::hint(ui, "Пусто");
+                widgets::hint(ui, tr!("Empty", "Пусто", "خالی").as_ref());
             }
             let colors = theme::palette(ui);
             let fill = ui.visuals().selection.bg_fill;
@@ -1859,7 +2424,8 @@ fn journal(app: &mut App, ui: &mut egui::Ui) {
                     Level::Step => colors.text,
                     Level::Info => colors.muted,
                 };
-                let mut text = egui::RichText::new(log_line(*level, line))
+                let line_text = log_line(*level, line);
+                let mut text = egui::RichText::new(crate::i18n::display(&line_text).as_ref())
                     .color(color)
                     .size(13.0);
                 if *level == Level::Step {
@@ -1916,26 +2482,38 @@ fn log_keys(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn progress_message(app: &App) -> Option<&str> {
+fn progress_message(app: &App) -> Option<std::borrow::Cow<'_, str>> {
     #[cfg(windows)]
     {
         if let Some(message) = app.paid_activation.progress_message() {
             return Some(message);
         }
         if app.startup.applying() {
-            return Some("Применяем настройку автозапуска…");
+            return Some(tr!(
+                "Applying autostart setting…",
+                "Применяем настройку автозапуска…",
+                "در حال اعمال تنظیم اجرای خودکار…"
+            ));
         }
     }
     if let Some(message) = app.app_update.progress() {
         return Some(message);
     }
     if let Some(message) = app.busy.as_deref() {
-        return Some(message);
+        return Some(crate::i18n::display(message));
     }
     app.main_view.saving_proxy.map(|cap| match cap {
-        Cap::OwnProxy => "Проверяем прокси…",
-        Cap::GroupProxy => "Проверяем ключ…",
-        _ => "Применяем настройку…",
+        Cap::OwnProxy => tr!(
+            "Checking proxy…",
+            "Проверяем прокси…",
+            "در حال بررسی پروکسی…"
+        ),
+        Cap::GroupProxy => tr!("Checking key…", "Проверяем ключ…", "در حال بررسی کلید…"),
+        _ => tr!(
+            "Applying setting…",
+            "Применяем настройку…",
+            "در حال اعمال تنظیم…"
+        ),
     })
 }
 
@@ -1943,13 +2521,25 @@ fn footer(app: &mut App, ui: &mut egui::Ui) {
     let colors = theme::palette(ui);
     ui.horizontal(|ui| {
         let (label, color) = match app.status.as_ref() {
-            Some(s) if s.relay_outdated => ("Служба устарела", colors.warn),
-            Some(s) if s.relay_running => ("Служба запущена", colors.ok),
-            Some(_) => ("Служба остановлена", colors.muted),
-            None => ("Проверка службы…", colors.muted),
+            Some(s) if s.relay_outdated => (
+                tr!("Service outdated", "Служба устарела", "سرویس قدیمی است"),
+                colors.warn,
+            ),
+            Some(s) if s.relay_running => (
+                tr!("Service running", "Служба запущена", "سرویس در حال اجراست"),
+                colors.ok,
+            ),
+            Some(_) => (
+                tr!("Service stopped", "Служба остановлена", "سرویس متوقف است"),
+                colors.muted,
+            ),
+            None => (
+                tr!("Checking service…", "Проверка службы…", "در حال بررسی سرویس…"),
+                colors.muted,
+            ),
         };
         widgets::dot(ui, color);
-        ui.label(egui::RichText::new(label).size(12.5).color(colors.muted));
+        ui.label(egui::RichText::new(label.as_ref()).size(12.5).color(colors.muted));
         if app.main_view.page == Page::Overview {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if deactivation_button(ui, !app.is_busy()).clicked() {
@@ -1968,13 +2558,25 @@ fn deactivation_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
         enabled,
         egui::Button::new(widgets::icon_text(
             widgets::POWER,
-            "Полная деактивация",
+            tr!(
+                "Full deactivation",
+                "Полная деактивация",
+                "غیرفعال‌سازی کامل"
+            )
+            .as_ref(),
             colors.muted,
         ))
         .frame_when_inactive(false)
         .min_size(egui::vec2(0.0, 32.0)),
     )
-    .on_hover_text("Снять патчи, выключить обход ошибки 400 и удалить фоновые службы")
+    .on_hover_text(
+        tr!(
+            "Remove patches, disable error 400 bypass, and remove background services",
+            "Снять патчи, выключить обход ошибки 400 и удалить фоновые службы",
+            "حذف پچ‌ها، خاموش کردن دور زدن خطای 400 و حذف سرویس‌های پس‌زمینه"
+        )
+        .as_ref(),
+    )
 }
 
 fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
@@ -1983,17 +2585,49 @@ fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
     }
     let dialog = egui::Modal::new(egui::Id::new("confirm-deactivation")).show(ctx, |ui| {
         ui.set_max_width(420.0);
-        section_title(ui, "Полная деактивация");
-        ui.label("Antigravity будет закрыт. Патчи будут сняты, обход выключен, фоновые службы и данные анлокера удалены.");
+        section_title(
+            ui,
+            tr!(
+                "Full deactivation",
+                "Полная деактивация",
+                "غیرفعال‌سازی کامل"
+            )
+            .as_ref(),
+        );
+        ui.label(
+            tr!(
+                "Antigravity will be closed. Patches will be removed, bypass disabled, and background services and unlocker data deleted.",
+                "Antigravity будет закрыт. Патчи будут сняты, обход выключен, фоновые службы и данные анлокера удалены.",
+                "Antigravity بسته می‌شود. پچ‌ها حذف، دور زدن غیرفعال و سرویس‌ها و داده‌های آنلاکر پاک می‌شوند."
+            )
+            .as_ref(),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let confirm = widgets::command(ui, widgets::POWER, "Деактивировать", false, !app.is_busy()).clicked();
-            let cancel = ui.button("Отмена").clicked();
+            let confirm = widgets::command(
+                ui,
+                widgets::POWER,
+                tr!("Deactivate", "Деактивировать", "غیرفعال کردن").as_ref(),
+                false,
+                !app.is_busy(),
+            )
+            .clicked();
+            let cancel = ui
+                .button(tr!("Cancel", "Отмена", "لغو").as_ref())
+                .clicked();
             (confirm, cancel)
-        }).inner
+        })
+        .inner
     });
     let (confirm, cancel) = dialog.inner;
     if confirm {
-        app.busy = Some("Полная деактивация".into());
+        app.busy = Some(
+            tr_raw!(
+                "Full deactivation",
+                "Полная деактивация",
+                "غیرفعال‌سازی کامل"
+            )
+            .into(),
+        );
         app.worker.send(Cmd::Deactivate);
     }
     if confirm || cancel || dialog.should_close() {
@@ -2009,41 +2643,59 @@ pub fn path_dialog(app: &mut App, ctx: &egui::Context) {
     let mut keep_open = true;
     let mut submit = false;
 
-    egui::Window::new("Путь к Antigravity")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.set_min_width(420.0);
-            widgets::hint(
-                ui,
+    egui::Window::new(
+        tr!(
+            "Antigravity path",
+            "Путь к Antigravity",
+            "مسیر Antigravity"
+        )
+        .as_ref(),
+    )
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+    .show(ctx, |ui| {
+        ui.set_min_width(420.0);
+        widgets::hint(
+            ui,
+            tr!(
+                "Antigravity, IDE, or CLI installation folder. You can select a subfolder — the root will be found automatically.",
                 "Папка установки Antigravity, IDE или CLI. Можно указать вложенную — \
                  корень будет найден сам.",
+                "پوشه نصب Antigravity، IDE یا CLI. می‌توانید زیرپوشه را هم انتخاب کنید — ریشه به‌طور خودکار پیدا می‌شود."
+            )
+            .as_ref(),
+        );
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .desired_width(f32::INFINITY)
+                .hint_text("C:\\Users\\...\\Programs\\Antigravity"),
+        );
+        if let Some(err) = &app.path_dialog_error {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::display(err).as_ref())
+                    .color(theme::palette(ui).bad)
+                    .size(12.5),
             );
-            ui.add_space(8.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut text)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("C:\\Users\\...\\Programs\\Antigravity"),
-            );
-            if let Some(err) = &app.path_dialog_error {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(err)
-                        .color(theme::palette(ui).bad)
-                        .size(12.5),
-                );
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if widgets::primary(
+                ui,
+                tr!("Add", "Добавить", "افزودن").as_ref(),
+                !text.trim().is_empty(),
+            )
+            .clicked()
+            {
+                submit = true;
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if widgets::primary(ui, "Добавить", !text.trim().is_empty()).clicked() {
-                    submit = true;
-                }
-                if widgets::ghost(ui, "Отмена").clicked() {
-                    keep_open = false;
-                }
-            });
+            if widgets::ghost(ui, tr!("Cancel", "Отмена", "لغو").as_ref()).clicked() {
+                keep_open = false;
+            }
         });
+    });
 
     if submit {
         let cleaned = crate::clean_input_path(&text);
@@ -2054,8 +2706,14 @@ pub fn path_dialog(app: &mut App, ctx: &egui::Context) {
                 keep_open = false;
             }
             None => {
-                app.path_dialog_error =
-                    Some("По этому пути установка Antigravity не найдена.".into());
+                app.path_dialog_error = Some(
+                    tr_raw!(
+                        "No Antigravity installation found at this path.",
+                        "По этому пути установка Antigravity не найдена.",
+                        "نصب Antigravity در این مسیر یافت نشد."
+                    )
+                    .into(),
+                );
             }
         }
     }
@@ -2514,6 +3172,7 @@ mod panel_tests {
             paid_apps: Vec::new(),
             relay_egress: None,
         };
+        crate::i18n::set(crate::i18n::Language::Ru);
         let mut app = App {
             screen: super::super::Screen::Main,
             #[cfg(windows)]
@@ -2553,6 +3212,7 @@ mod panel_tests {
             report_clipboard_at: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            language: crate::i18n::Language::Ru,
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -2612,6 +3272,7 @@ mod panel_tests {
             paid_apps: Vec::new(),
             relay_egress: None,
         };
+        crate::i18n::set(crate::i18n::Language::Ru);
         let mut app = App {
             screen: super::super::Screen::Main,
             paid_activation: super::super::paid_activation::PaidActivation::default(),
@@ -2649,6 +3310,7 @@ mod panel_tests {
             report_clipboard_at: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            language: crate::i18n::Language::Ru,
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -2726,6 +3388,7 @@ mod panel_tests {
             expires_at: Some(1_798_313_247),
             reason: None,
         });
+        crate::i18n::set(crate::i18n::Language::Ru);
         let mut app = App {
             screen: super::super::Screen::Main,
             paid_activation,
@@ -2757,6 +3420,7 @@ mod panel_tests {
             report_clipboard_at: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            language: crate::i18n::Language::Ru,
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -2908,6 +3572,7 @@ mod panel_tests {
         };
         let mut main_view = ViewState::default();
         main_view.free_cmd_copied = true;
+        crate::i18n::set(crate::i18n::Language::Ru);
         let mut app = App {
             screen: super::super::Screen::Main,
             paid_activation: super::super::paid_activation::PaidActivation::default(),
@@ -2939,6 +3604,7 @@ mod panel_tests {
             report_clipboard_at: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            language: crate::i18n::Language::Ru,
         };
         let mut content_bottom = 0.0f32;
         let mut panel_bottom = 0.0f32;
@@ -3108,6 +3774,7 @@ mod panel_tests {
         };
         let mut main_view = ViewState::default();
         main_view.open(Page::Settings);
+        crate::i18n::set(crate::i18n::Language::Ru);
         let mut app = App {
             screen: super::super::Screen::Main,
             paid_activation: super::super::paid_activation::PaidActivation::default(),
@@ -3150,6 +3817,7 @@ mod panel_tests {
             report_clipboard_at: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            language: crate::i18n::Language::Ru,
         };
         let settings_out = ctx.run_ui(
             egui::RawInput {

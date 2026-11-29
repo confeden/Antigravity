@@ -26,9 +26,17 @@ pub const ENABLED: bool = cfg!(debug_assertions);
 /// group otherwise.
 pub fn when_stuck() -> &'static str {
     if ENABLED {
-        "нажмите «Сохранить отчёт» и пришлите файл с рабочего стола в группу."
+        tr_raw!(
+            "click \"Save report\" and send the file from your desktop to the group.",
+            "нажмите «Сохранить отчёт» и пришлите файл с рабочего стола в группу.",
+            "روی «ذخیره گزارش» کلیک کنید و فایل را از دسکتاپ به گروه بفرستید."
+        )
     } else {
-        "напишите об этом в группу."
+        tr_raw!(
+            "write about it in the group.",
+            "напишите об этом в группу.",
+            "در گروه درباره آن بنویسید."
+        )
     }
 }
 
@@ -41,77 +49,152 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
     let now = crate::utils::local_clock().map_or_else(String::new, |c| c.hms());
     let _ = writeln!(
         out,
-        "{} v{} — отчёт {}",
-        crate::APP_NAME,
-        crate::update::current_version(),
-        now
+        "{}",
+        trf_raw!(
+            "{} v{} — report {}",
+            "{} v{} — отчёт {}",
+            "{} v{} — گزارش {}",
+            crate::APP_NAME,
+            crate::update::current_version(),
+            now
+        )
     );
 
     match status {
         Some(s) => status_part(&mut out, s),
         None => {
-            let _ = writeln!(out, "Состояние системы ещё не прочитано.");
+            let _ = writeln!(
+                out,
+                "{}",
+                tr_raw!(
+                    "System state has not been read yet.",
+                    "Состояние системы ещё не прочитано.",
+                    "وضعیت سیستم هنوز خوانده نشده است."
+                )
+            );
         }
     }
 
-    let _ = writeln!(out, "\n— Antigravity (его собственные логи)");
+    let _ = writeln!(
+        out,
+        "{}",
+        tr_raw!(
+            "\n— Antigravity (its own logs)",
+            "\n— Antigravity (его собственные логи)",
+            "\n— Antigravity (لاگ‌های داخلی)"
+        )
+    );
     match view.answered {
         Some(a) => {
             let _ = writeln!(
                 out,
-                "Последний ответ модели: {} (за 12 ч: {})",
-                super::status::ago_text(a.ago),
-                a.count
+                "{}",
+                trf_raw!(
+                    "Last model reply: {} (in 12h: {})",
+                    "Последний ответ модели: {} (за 12 ч: {})",
+                    "آخرین پاسخ مدل: {} (در ۱۲ ساعت: {})",
+                    super::status::ago_text(a.ago),
+                    a.count
+                )
             );
         }
         None => {
-            let _ = writeln!(out, "Ответов модели за 12 ч в логах нет.");
+            let _ = writeln!(
+                out,
+                "{}",
+                tr_raw!(
+                    "No model replies in logs over the last 12h.",
+                    "Ответов модели за 12 ч в логах нет.",
+                    "هیچ پاسخی از مدل در ۱۲ ساعت گذشته ثبت نشده است."
+                )
+            );
         }
     }
     match view.refused_long {
         Some(r) => {
             let _ = writeln!(
                 out,
-                "Последняя ошибка 400: {} (строк за 10 мин: {})",
-                super::status::ago_text(r.ago),
-                view.seen.map_or(0, |s| s.count)
+                "{}",
+                trf_raw!(
+                    "Last error 400: {} (lines in 10m: {})",
+                    "Последняя ошибка 400: {} (строк за 10 мин: {})",
+                    "آخرین خطای 400: {} (تعداد در ۱۰ دقیقه: {})",
+                    super::status::ago_text(r.ago),
+                    view.seen.map_or(0, |s| s.count)
+                )
             );
         }
         None => {
-            let _ = writeln!(out, "Ошибок 400 за 12 ч в логах нет.");
+            let _ = writeln!(
+                out,
+                "{}",
+                tr_raw!(
+                    "No error 400 in logs over the last 12h.",
+                    "Ошибок 400 за 12 ч в логах нет.",
+                    "هیچ خطای 400 در ۱۲ ساعت گذشته ثبت نشده است."
+                )
+            );
         }
     }
     if let Some(o) = &view.overloaded {
         let model = if o.model.is_empty() {
             String::new()
         } else {
-            format!(", модель {}", o.model)
+            trf_raw!(
+                ", model {}",
+                ", модель {}",
+                "، مدل {}",
+                o.model
+            )
         };
         let label = match o.kind {
-            crate::ls_log::OverloadKind::Capacity => "Ошибка 503 (нет мощностей у Google",
-            crate::ls_log::OverloadKind::Quota => "Ошибка 429 (исчерпан лимит токенов",
+            crate::ls_log::OverloadKind::Capacity => tr_raw!(
+                "Error 503 (Google out of capacity",
+                "Ошибка 503 (нет мощностей у Google",
+                "خطای 503 (کمبود ظرفیت گوگل"
+            ),
+            crate::ls_log::OverloadKind::Quota => tr_raw!(
+                "Error 429 (token quota exhausted",
+                "Ошибка 429 (исчерпан лимит токенов",
+                "خطای 429 (سهمیه توکن تمام شد"
+            ),
         };
         let _ = writeln!(
             out,
-            "{label}{model}): {}, строк за 10 мин: {}",
-            super::status::ago_text(o.ago),
-            o.count
+            "{}",
+            trf_raw!(
+                "{label}{model}): {}, lines in 10m: {}",
+                "{label}{model}): {}, строк за 10 мин: {}",
+                "{label}{model}): {}، تعداد در ۱۰ دقیقه: {}",
+                super::status::ago_text(o.ago),
+                o.count
+            )
         );
     }
     if let Some(e) = &view.server_errors {
         let _ = writeln!(
             out,
-            "Ошибки на стороне Google (503/429/500) за 12 ч: {}, последняя {}",
-            e.count,
-            super::status::ago_text(e.ago)
+            "{}",
+            trf_raw!(
+                "Google server errors (503/429/500) in 12h: {}, last {}",
+                "Ошибки на стороне Google (503/429/500) за 12 ч: {}, последняя {}",
+                "خطاهای سرور گوگل (503/429/500) در ۱۲ ساعت: {}، آخرین {}",
+                e.count,
+                super::status::ago_text(e.ago)
+            )
         );
     }
     if let Some(u) = &view.unauthorized {
         let _ = writeln!(
             out,
-            "Ошибка 401 (учётные данные не приняты): {}, строк за 10 мин: {}",
-            super::status::ago_text(u.ago),
-            u.count
+            "{}",
+            trf_raw!(
+                "Error 401 (credentials rejected): {}, lines in 10m: {}",
+                "Ошибка 401 (учётные данные не приняты): {}, строк за 10 мин: {}",
+                "خطای 401 (اطلاعات ورود رد شد): {}، تعداد در ۱۰ دقیقه: {}",
+                super::status::ago_text(u.ago),
+                u.count
+            )
         );
     }
     // When, and on which host - never the link: it carries a one-time token,
@@ -124,22 +207,51 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
             .unwrap_or("");
         let _ = writeln!(
             out,
-            "Google просил верификацию аккаунта: {} ({host})",
-            super::status::ago_text(v.ago)
+            "{}",
+            trf_raw!(
+                "Google requested account verification: {} ({host})",
+                "Google просил верификацию аккаунта: {} ({host})",
+                "گوگل درخواست تأیید حساب داد: {} ({host})",
+                super::status::ago_text(v.ago)
+            )
         );
     }
 
     // Fresh from the file, not the window's copy: the route table's ages move
     // every pass and the watcher does not wake the window for them.
-    let _ = writeln!(out, "\n— Служба обхода (её запись)");
+    let _ = writeln!(
+        out,
+        "{}",
+        tr_raw!(
+            "\n— Bypass service (its record)",
+            "\n— Служба обхода (её запись)",
+            "\n— سرویس دور زدن (گزارش داخلی)"
+        )
+    );
     match crate::gate::read() {
         Some(r) => relay_part(&mut out, &r),
         None => {
-            let _ = writeln!(out, "Записи нет — служба не запущена или старая.");
+            let _ = writeln!(
+                out,
+                "{}",
+                tr_raw!(
+                    "No record — service is not running or outdated.",
+                    "Записи нет — служба не запущена или старая.",
+                    "رکوردی وجود ندارد — سرویس در حال اجرا نیست یا قدیمی است."
+                )
+            );
         }
     }
 
-    let _ = writeln!(out, "\n— Журнал службы (последние строки)");
+    let _ = writeln!(
+        out,
+        "{}",
+        tr_raw!(
+            "\n— Service log (latest lines)",
+            "\n— Журнал службы (последние строки)",
+            "\n— گزارش سرویس (آخرین خطوط)"
+        )
+    );
     let log = std::fs::read_to_string(crate::dns_forwarder::log_path()).unwrap_or_default();
     let lines: Vec<&str> = log.lines().collect();
     let from = lines.len().saturating_sub(LOG_LINES);
@@ -148,117 +260,229 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
         let _ = writeln!(out, "{}", mask_addresses(line, own.as_deref()));
     }
     if lines.is_empty() {
-        let _ = writeln!(out, "(пусто)");
+        let _ = writeln!(out, "{}", tr_raw!("(empty)", "(пусто)", "(خالی)"));
     }
     out
 }
 
 fn onoff(s: &State) -> String {
     match s {
-        State::On => "вкл".to_string(),
-        State::Off => "выкл".to_string(),
-        State::Partial(n) => format!("частично ({n})"),
-        State::OffNote(n) => format!("выкл ({n})"),
-        State::Blocked(n) => format!("недоступно ({n})"),
+        State::On => tr_raw!("on", "вкл", "روشن").to_string(),
+        State::Off => tr_raw!("off", "выкл", "خاموش").to_string(),
+        State::Partial(n) => trf_raw!("partial ({n})", "частично ({n})", "ناقص ({n})"),
+        State::OffNote(n) => trf_raw!("off ({n})", "выкл ({n})", "خاموش ({n})"),
+        State::Blocked(n) => trf_raw!("unavailable ({n})", "недоступно ({n})", "غیرقابل دسترس ({n})"),
     }
 }
 
 fn status_part(out: &mut String, s: &Status) {
     let _ = writeln!(
         out,
-        "Права администратора: {}",
-        if s.admin { "да" } else { "нет" }
+        "{}",
+        trf_raw!(
+            "Administrator rights: {}",
+            "Права администратора: {}",
+            "دسترسی مدیر: {}",
+            if s.admin {
+                tr_raw!("yes", "да", "بله")
+            } else {
+                tr_raw!("no", "нет", "خیر")
+            }
+        )
     );
-    let _ = writeln!(out, "\n— Установки");
+    let _ = writeln!(
+        out,
+        "{}",
+        tr_raw!("\n— Installations", "\n— Установки", "\n— نصب‌ها")
+    );
     for row in &s.installs {
         let path = row
             .path
             .as_ref()
             .map(|p| mask_path(&p.display().to_string()))
-            .unwrap_or_else(|| "не найдена".to_string());
+            .unwrap_or_else(|| {
+                tr_raw!("not found", "не найдена", "یافت نشد").to_string()
+            });
         let patched = match row.patched {
-            Some(true) => "пропатчена",
-            Some(false) => "НЕ пропатчена",
-            None => "не проверена",
+            Some(true) => tr_raw!("patched", "пропатчена", "پچ شده"),
+            Some(false) => tr_raw!("NOT patched", "НЕ пропатчена", "پچ نشده"),
+            None => tr_raw!("not checked", "не проверена", "بررسی نشده"),
         };
         let _ = writeln!(out, "{}: {} — {}", row.label, path, patched);
     }
-    let _ = writeln!(out, "\n— Переключатели");
-    let _ = writeln!(out, "Разблокировка входа: {}", onoff(&s.client_patch));
-    let _ = writeln!(out, "Автопатч: {}", onoff(&s.watchdog));
-    let _ = writeln!(out, "Обход через DNS: {}", onoff(&s.dns));
-    let _ = writeln!(out, "Локальный прокси: {}", onoff(&s.local_proxy));
+    let _ = writeln!(
+        out,
+        "{}",
+        tr_raw!("\n— Switches", "\n— Переключатели", "\n— کلیدها")
+    );
+    let _ = writeln!(
+        out,
+        "{}: {}",
+        tr_raw!("Sign-in unlock", "Разблокировка входа", "رفع محدودیت ورود"),
+        onoff(&s.client_patch)
+    );
+    let _ = writeln!(
+        out,
+        "{}: {}",
+        tr_raw!("Auto-patch", "Автопатч", "پچ خودکار"),
+        onoff(&s.watchdog)
+    );
+    let _ = writeln!(
+        out,
+        "{}: {}",
+        tr_raw!("DNS bypass", "Обход через DNS", "دور زدن DNS"),
+        onoff(&s.dns)
+    );
+    let _ = writeln!(
+        out,
+        "{}: {}",
+        tr_raw!("Local proxy", "Локальный прокси", "پروکسی محلی"),
+        onoff(&s.local_proxy)
+    );
     let key_present = if crate::settings::group_key().is_empty() {
-        "нет"
+        tr_raw!("none", "нет", "ندارد")
     } else if crate::group::key_rejected() {
-        "есть, но сервер его не принимает (перестал работать)"
+        tr_raw!(
+            "present, but rejected by server (stopped working)",
+            "есть, но сервер его не принимает (перестал работать)",
+            "موجود است، اما سرور آن را رد کرد"
+        )
     } else {
-        "есть"
+        tr_raw!("present", "есть", "موجود")
     };
     let _ = writeln!(
         out,
-        "Прокси из группы: {}, ключ: {}, код ПК: {}",
-        onoff(&s.group_proxy),
-        key_present,
-        crate::hwid::pc_code()
+        "{}",
+        trf_raw!(
+            "Group proxy: {}, key: {}, PC code: {}",
+            "Прокси из группы: {}, ключ: {}, код ПК: {}",
+            "پروکسی گروه: {}، کلید: {}، کد رایانه: {}",
+            onoff(&s.group_proxy),
+            key_present,
+            crate::hwid::pc_code()
+        )
     );
-    let _ = writeln!(out, "Свой прокси: {}", onoff(&s.own_proxy));
     let _ = writeln!(
         out,
-        "Служба: {}{}; правила DNS: {}",
-        if s.relay_running {
-            "запущена"
-        } else {
-            "НЕ запущена"
-        },
-        if s.relay_outdated {
-            ", устарела"
-        } else {
-            ""
-        },
-        if s.rules { "есть" } else { "НЕТ" }
+        "{}: {}",
+        tr_raw!("Custom proxy", "Свой прокси", "پروکسی شخصی"),
+        onoff(&s.own_proxy)
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        trf_raw!(
+            "Service: {}{}; DNS rules: {}",
+            "Служба: {}{}; правила DNS: {}",
+            "سرویس: {}{}؛ قوانین DNS: {}",
+            if s.relay_running {
+                tr_raw!("running", "запущена", "در حال اجرا")
+            } else {
+                tr_raw!("NOT running", "НЕ запущена", "متوقف")
+            },
+            if s.relay_outdated {
+                tr_raw!(", outdated", ", устарела", "، قدیمی")
+            } else {
+                ""
+            },
+            if s.rules {
+                tr_raw!("present", "есть", "موجود")
+            } else {
+                tr_raw!("NONE", "НЕТ", "ندارد")
+            }
+        )
     );
     if let Some(vpn) = s.vpn {
-        let _ = writeln!(out, "VPN (по сокетам Antigravity): {:?}", vpn);
+        let _ = writeln!(
+            out,
+            "{}: {:?}",
+            tr_raw!(
+                "VPN (by Antigravity sockets)",
+                "VPN (по сокетам Antigravity)",
+                "VPN (بر اساس سوکت‌های Antigravity)"
+            ),
+            vpn
+        );
     }
     if let Some(eg) = s.relay_egress {
-        let _ = writeln!(out, "Сокеты службы: {:?}", eg);
+        let _ = writeln!(
+            out,
+            "{}: {:?}",
+            tr_raw!("Service sockets", "Сокеты службы", "سوکت‌های سرویس"),
+            eg
+        );
     }
 }
 
 fn relay_part(out: &mut String, r: &Report) {
     let _ = writeln!(
         out,
-        "Версия службы: {} (эта программа ждёт {}), запись {} с назад",
-        r.version,
-        crate::dns_forwarder::RELAY_VERSION,
-        r.age().as_secs()
+        "{}",
+        trf_raw!(
+            "Service version: {} (expected {}), record {}s ago",
+            "Версия службы: {} (эта программа ждёт {}), запись {} с назад",
+            "نسخه سرویس: {} (مورد انتظار {})، ثبت‌شده {} ثانیه پیش",
+            r.version,
+            crate::dns_forwarder::RELAY_VERSION,
+            r.age().as_secs()
+        )
     );
     let _ = writeln!(
         out,
-        "Гейт-хосты через локальные адреса: {}",
-        if r.loopback { "да" } else { "нет" }
+        "{}: {}",
+        tr_raw!(
+            "Gate hosts via local addresses",
+            "Гейт-хосты через локальные адреса",
+            "میزبان‌های درگاه از طریق آدرس‌های محلی"
+        ),
+        if r.loopback {
+            tr_raw!("yes", "да", "بله")
+        } else {
+            tr_raw!("no", "нет", "خیر")
+        }
     );
     for b in &r.blockers {
-        let _ = writeln!(out, "Мешает обходу: {}", super::status::blocker_line(b));
+        let _ = writeln!(
+            out,
+            "{}: {}",
+            tr_raw!("Blocked by", "Мешает обходу", "مسدود شده توسط"),
+            super::status::blocker_line(b)
+        );
     }
     if crate::proxy::port() != crate::proxy::DEFAULT_PORT {
         let _ = writeln!(
             out,
-            "Порт локального прокси: {} (перенесён со стандартного {})",
-            crate::proxy::port(),
-            crate::proxy::DEFAULT_PORT
+            "{}",
+            trf_raw!(
+                "Local proxy port: {} (moved from default {})",
+                "Порт локального прокси: {} (перенесён со стандартного {})",
+                "پورت پروکسی محلی: {} (منتقل‌شده از پیش‌فرض {})",
+                crate::proxy::port(),
+                crate::proxy::DEFAULT_PORT
+            )
         );
     }
     if r.started_at != 0 {
         let _ = writeln!(
             out,
-            "Ответ из интернета служба получала: {}",
+            "{}: {}",
+            tr_raw!(
+                "Last internet response received by service",
+                "Ответ из интернета служба получала",
+                "آخرین پاسخ اینترنتی دریافتی سرویس"
+            ),
             if r.reached_at == 0 {
-                "ни разу с запуска".to_string()
+                tr_raw!(
+                    "never since start",
+                    "ни разу с запуска",
+                    "هرگز از زمان شروع"
+                )
+                .to_string()
             } else {
-                format!(
+                trf_raw!(
+                    "{}s ago",
                     "{} с назад",
+                    "{} ثانیه پیش",
                     crate::gate::now_unix().saturating_sub(r.reached_at)
                 )
             }
@@ -266,98 +490,171 @@ fn relay_part(out: &mut String, r: &Report) {
     }
     let _ = writeln!(
         out,
-        "VPN держит маршрут по умолчанию: {}{}",
-        if r.tunnel { "да" } else { "нет" },
-        if r.vpn_exit.is_empty() {
-            String::new()
-        } else {
-            format!(", выход: {}", r.vpn_exit)
-        }
+        "{}",
+        trf_raw!(
+            "VPN holds default route: {}{}",
+            "VPN держит маршрут по умолчанию: {}{}",
+            "VPN مسیر پیش‌فرض را در اختیار دارد: {}{}",
+            if r.tunnel {
+                tr_raw!("yes", "да", "بله")
+            } else {
+                tr_raw!("no", "нет", "خیر")
+            },
+            if r.vpn_exit.is_empty() {
+                String::new()
+            } else {
+                trf_raw!(
+                    ", exit: {}",
+                    ", выход: {}",
+                    "، خروجی: {}",
+                    r.vpn_exit
+                )
+            }
+        )
     );
-    // The table's own first usable row, not `r.route`: that one is the
-    // hysteresis memory (`routes::leader`) and can still name a route the order
-    // has moved past, which put a headline in the report contradicting the
-    // table printed right under it (field report, 2026-09-20).
     let first = r
         .routes
         .iter()
         .find(|row| row.usable)
         .map(|row| row.label.as_str())
         .unwrap_or(r.route.as_str());
-    let _ = writeln!(out, "Первый маршрут сейчас: {}", non_empty(first));
+    let _ = writeln!(
+        out,
+        "{}: {}",
+        tr_raw!("First route now", "Первый маршрут сейчас", "مسیر اول اکنون"),
+        non_empty(first)
+    );
     if let Some(ok) = &r.last_ok {
         let _ = writeln!(
             out,
-            "Последний ответ модели, который видела служба: {} с назад, маршрут: {}",
-            crate::gate::now_unix().saturating_sub(ok.at),
-            non_empty(&ok.route)
+            "{}",
+            trf_raw!(
+                "Last model reply seen by service: {}s ago, route: {}",
+                "Последний ответ модели, который видела служба: {} с назад, маршрут: {}",
+                "آخرین پاسخ مدل مشاهده‌شده توسط سرویس: {} ثانیه پیش، مسیر: {}",
+                crate::gate::now_unix().saturating_sub(ok.at),
+                non_empty(&ok.route)
+            )
         );
     }
     if let Some(err) = &r.last_paid_error {
         let _ = writeln!(
             out,
-            "Последний сбой PAID: {} с назад, host={}, stage={}, status={}, reason={}, conn={} — {}",
-            crate::gate::now_unix().saturating_sub(err.at),
-            err.host,
-            err.stage,
-            err.status,
-            err.reason,
-            err.conn_id,
-            err.summary
+            "{}",
+            trf_raw!(
+                "Last PAID error: {}s ago, host={}, stage={}, status={}, reason={}, conn={} — {}",
+                "Последний сбой PAID: {} с назад, host={}, stage={}, status={}, reason={}, conn={} — {}",
+                "آخرین خطای PAID: {} ثانیه پیش، host={}, stage={}, status={}, reason={}, conn={} — {}",
+                crate::gate::now_unix().saturating_sub(err.at),
+                err.host,
+                err.stage,
+                err.status,
+                err.reason,
+                err.conn_id,
+                err.summary
+            )
         );
     }
     if let Some(e) = &r.last_400 {
         let _ = writeln!(
             out,
-            "Последняя ошибка 400, которую видела служба: {} с назад, строк: {}, маршрут: {}{}",
-            crate::gate::now_unix().saturating_sub(e.at),
-            e.count,
-            non_empty(&e.route),
-            if e.bypassed {
-                " (мимо обхода)"
-            } else {
-                ""
-            }
+            "{}",
+            trf_raw!(
+                "Last error 400 seen by service: {}s ago, lines: {}, route: {}{}",
+                "Последняя ошибка 400, которую видела служба: {} с назад, строк: {}, маршрут: {}{}",
+                "آخرین خطای 400 مشاهده‌شده توسط سرویس: {} ثانیه پیش، خطوط: {}، مسیر: {}{}",
+                crate::gate::now_unix().saturating_sub(e.at),
+                e.count,
+                non_empty(&e.route),
+                if e.bypassed {
+                    tr_raw!(" (bypassed)", " (мимо обхода)", " (خارج از آنلاکر)")
+                } else {
+                    ""
+                }
+            )
         );
         if !e.acted.is_empty() {
-            let _ = writeln!(out, "Что сделано: {}", e.acted);
+            let _ = writeln!(
+                out,
+                "{}: {}",
+                tr_raw!("Action taken", "Что сделано", "اقدام انجام‌شده"),
+                e.acted
+            );
         }
     }
-    let _ = writeln!(out, "Маршруты (в порядке выбора):");
+    let _ = writeln!(
+        out,
+        "{}",
+        tr_raw!(
+            "Routes (in selection order):",
+            "Маршруты (в порядке выбора):",
+            "مسیرها (به ترتیب اولویت):"
+        )
+    );
     for row in &r.routes {
         let mut parts: Vec<String> = Vec::new();
-        // One state word, not two: «доступен … отложен ещё на 10 мин» is what a
-        // benched-but-still-offered route used to print, and it reads as a
-        // contradiction to the person pasting it.
         parts.push(match (row.usable, row.bench_left) {
-            (false, _) => "сейчас не используется".to_string(),
-            (true, Some(b)) => format!("отложен ещё на {} мин, но в очереди", b / 60 + 1),
-            (true, None) => "доступен".to_string(),
+            (false, _) => tr_raw!(
+                "not currently used",
+                "сейчас не используется",
+                "اکنون استفاده نمی‌شود"
+            )
+            .to_string(),
+            (true, Some(b)) => trf_raw!(
+                "deferred for {}m more, but queued",
+                "отложен ещё на {} мин, но в очереди",
+                "برای {} دقیقه دیگر به تعویق افتاده، اما در صف است",
+                b / 60 + 1
+            ),
+            (true, None) => tr_raw!("available", "доступен", "در دسترس").to_string(),
         });
         if let Some(ms) = row.latency_ms {
-            parts.push(format!("{ms} мс"));
+            parts.push(trf_raw!("{ms} ms", "{ms} мс", "{ms} میلی‌ثانیه"));
         }
         if row.proven {
-            parts.push("проверен ответом модели".to_string());
+            parts.push(
+                tr_raw!(
+                    "verified by model reply",
+                    "проверен ответом модели",
+                    "تأییدشده با پاسخ مدل"
+                )
+                .to_string(),
+            );
         }
         if let Some(a) = row.ok_ago {
-            parts.push(format!("ответ {a} с назад"));
+            parts.push(trf_raw!("reply {a}s ago", "ответ {a} с назад", "پاسخ {a} ثانیه پیش"));
         }
         if let Some(a) = row.refused_ago {
-            parts.push(format!("ошибка 400 {a} с назад"));
+            parts.push(trf_raw!(
+                "error 400 {a}s ago",
+                "ошибка 400 {a} с назад",
+                "خطای 400 {a} ثانیه پیش"
+            ));
         }
-        // The tally, not just the two timestamps: «ответ 34 с назад, ошибка 400
-        // 14 с назад» is the same line for a route that answers nine times out
-        // of ten and for one that answers once in fifty, and three field
-        // reports (2026-09-21) turned on telling those apart.
         if row.answers > 0 || row.refusals > 0 {
-            parts.push(format!("ответов {}, отказов {}", row.answers, row.refusals));
+            parts.push(trf_raw!(
+                "replies {}, refusals {}",
+                "ответов {}, отказов {}",
+                "پاسخ‌ها {}، ردها {}",
+                row.answers,
+                row.refusals
+            ));
         }
         if let Some(b) = row.bench_left.filter(|_| !row.usable) {
-            parts.push(format!("отложен ещё на {} мин", b / 60 + 1));
+            parts.push(trf_raw!(
+                "deferred for {}m more",
+                "отложен ещё на {} мин",
+                "به تعویق افتاده برای {} دقیقه دیگر",
+                b / 60 + 1
+            ));
         }
         if row.open > 0 {
-            parts.push(format!("открытых соединений: {}", row.open));
+            parts.push(trf_raw!(
+                "open connections: {}",
+                "открытых соединений: {}",
+                "اتصال‌های باز: {}",
+                row.open
+            ));
         }
         let _ = writeln!(out, "  {} — {}", row.label, parts.join(", "));
     }

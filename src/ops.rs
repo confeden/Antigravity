@@ -71,13 +71,29 @@ impl Cap {
 
     pub fn title(self) -> &'static str {
         match self {
-            Cap::ClientPatch => "Разблокировать вход в аккаунт",
-            Cap::Watchdog => "Автопатч Antigravity",
-            Cap::Dns => "Обход через DNS",
-            Cap::LocalProxy => "Локальный прокси",
-            Cap::OwnProxy => "Свой HTTP-прокси",
-            Cap::GroupProxy => "Лицензия FREE",
-            Cap::DnsRotation => "Ротация DNS-серверов",
+            Cap::ClientPatch => tr_raw!(
+                "Unlock account sign-in",
+                "Разблокировать вход в аккаунт",
+                "رفع محدودیت ورود به حساب"
+            ),
+            Cap::Watchdog => tr_raw!(
+                "Auto-patch Antigravity",
+                "Автопатч Antigravity",
+                "پچ خودکار Antigravity"
+            ),
+            Cap::Dns => tr_raw!("DNS bypass", "Обход через DNS", "دور زدن با DNS"),
+            Cap::LocalProxy => tr_raw!("Local proxy", "Локальный прокси", "پروکسی محلی"),
+            Cap::OwnProxy => tr_raw!(
+                "Custom HTTP proxy",
+                "Свой HTTP-прокси",
+                "پروکسی HTTP شخصی"
+            ),
+            Cap::GroupProxy => tr_raw!("FREE License", "Лицензия FREE", "مجوز FREE"),
+            Cap::DnsRotation => tr_raw!(
+                "DNS server rotation",
+                "Ротация DNS-серверов",
+                "چرخش سرورهای DNS"
+            ),
         }
     }
 }
@@ -292,6 +308,8 @@ pub enum Event {
 pub enum Cmd {
     /// Persist the user's UI theme preference.
     SetTheme(crate::settings::ThemeMode),
+    /// Persist and apply the user's UI language preference.
+    SetLanguage(crate::i18n::Language),
     /// Ask the system again where the client's traffic leaves.
     ///
     /// Its own command because it is the one measurement that goes stale on its
@@ -481,6 +499,7 @@ fn run_worker(
     } else {
         push_status(&mut ctx, Scan::System);
     }
+    ctx.busy(None);
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -490,6 +509,14 @@ fn run_worker(
                     ctx.settings.theme = mode;
                     ctx.settings.save();
                 }
+            }
+            Cmd::SetLanguage(lang) => {
+                crate::i18n::set(lang);
+                if ctx.settings.language != lang {
+                    ctx.settings.language = lang;
+                    ctx.settings.save();
+                }
+                push_status(&mut ctx, Scan::Settings);
             }
             // Off the queue, not on it. The measurement drives PowerShell and
             // takes seconds; on the queue, a user flipping a switch in the
@@ -542,7 +569,11 @@ fn run_worker(
                 push_status(&mut ctx, Scan::Settings);
             }
             Cmd::DeepRefresh => {
-                ctx.busy(Some("Проверка установок"));
+                ctx.busy(Some(tr_raw!(
+                    "Checking installations",
+                    "Проверка установок",
+                    "در حال بررسی نصب‌ها"
+                )));
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
@@ -554,9 +585,6 @@ fn run_worker(
                 apply(&mut ctx, cap, on);
                 ctx.settings.save();
                 push_status(&mut ctx, scan_after(cap));
-                // Turning auto-patch on is asking for Antigravity to be patched;
-                // waiting for the watchdog's next poll would show the switch on
-                // and the install still grey.
                 if cap == Cap::Watchdog && on && auto_patch_found(&mut ctx) {
                     push_status(&mut ctx, Scan::Deep);
                 }
@@ -574,19 +602,30 @@ fn run_worker(
                 {
                     let _ = crate::launch_guard::uninstall();
                 }
-                ctx.busy(Some("Проверка установок"));
+                ctx.busy(Some(tr_raw!(
+                    "Checking installations",
+                    "Проверка установок",
+                    "در حال بررسی نصب‌ها"
+                )));
                 push_status(&mut ctx, Scan::Deep);
-                // The path the user just pointed at is an install found at last.
                 if auto_patch_found(&mut ctx) {
                     push_status(&mut ctx, Scan::Deep);
                 }
                 ctx.busy(None);
             }
             Cmd::PatchInstall(p) => {
-                ctx.busy(Some("Патч"));
+                ctx.busy(Some(tr_raw!("Patching", "Патч", "اعمال پچ")));
                 let label = crate::install_label(&p);
                 if !patch_found(&mut ctx, vec![(label, p)]) {
-                    ctx.log(Level::Warn, format!("{}: патч не записан, см. выше", label));
+                    ctx.log(
+                        Level::Warn,
+                        trf_raw!(
+                            "{}: patch not written, see above",
+                            "{}: патч не записан, см. выше",
+                            "{}: پچ نوشته نشد، بالا را ببینید",
+                            label
+                        ),
+                    );
                 }
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
@@ -597,7 +636,11 @@ fn run_worker(
                 push_status(&mut ctx, Scan::System);
             }
             Cmd::SetOwnProxy { text, enable } => {
-                ctx.busy(Some("Проверка прокси"));
+                ctx.busy(Some(tr_raw!(
+                    "Checking proxy",
+                    "Проверка прокси",
+                    "در حال بررسی پروکسی"
+                )));
                 let enable = enable
                     || ctx.settings.own_proxy_enabled
                     || ctx.last.as_ref().is_some_and(|status| status.own_proxy.is_on());
@@ -612,7 +655,11 @@ fn run_worker(
                 push_status(&mut ctx, Scan::Settings);
             }
             Cmd::SetGroupKey { text, enable } => {
-                ctx.busy(Some("Проверка ключа"));
+                ctx.busy(Some(tr_raw!(
+                    "Checking key",
+                    "Проверка ключа",
+                    "در حال بررسی کلید"
+                )));
                 let result = set_group_key(&mut ctx, &text, enable);
                 if result.is_ok() {
                     push_status(&mut ctx, scan_after(Cap::GroupProxy));
@@ -621,16 +668,27 @@ fn run_worker(
                 ctx.busy(None);
             }
             Cmd::EnableAll => {
-                ctx.busy(Some("Включаю"));
+                ctx.busy(Some(tr_raw!("Enabling", "Включаю", "در حال فعال‌سازی")));
                 enable_all(&mut ctx);
                 ctx.settings.save();
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
             Cmd::Deactivate => {
-                ctx.busy(Some("Полная деактивация"));
+                ctx.busy(Some(tr_raw!(
+                    "Full deactivation",
+                    "Полная деактивация",
+                    "غیرفعال‌سازی کامل"
+                )));
                 if cfg!(windows) && !is_admin() {
-                    ctx.log(Level::Err, "Для полной деактивации запустите анлокер от администратора.");
+                    ctx.log(
+                        Level::Err,
+                        tr_raw!(
+                            "Run AI Unlocker as administrator for full deactivation.",
+                            "Для полной деактивации запустите анлокер от администратора.",
+                            "برای غیرفعال‌سازی کامل، آنلاکر را با دسترسی مدیر اجرا کنید."
+                        ),
+                    );
                     ctx.busy(None);
                     continue;
                 }
@@ -642,14 +700,26 @@ fn run_worker(
                 ctx.settings.group_proxy = false;
                 ctx.settings.own_proxy_enabled = false;
                 if !ctx.settings.save() {
-                    ctx.log(Level::Err, "Не удалось сохранить отключение автопатча; откат не начат.");
+                    ctx.log(
+                        Level::Err,
+                        tr_raw!(
+                            "Could not save disabling auto-patch; rollback not started.",
+                            "Не удалось сохранить отключение автопатча; откат не начат.",
+                            "ذخیره غیرفعال‌سازی پچ خودکار ناموفق بود؛ بازگردانی شروع نشد."
+                        ),
+                    );
                     ctx.busy(None);
                     continue;
                 }
                 let mut errors = crate::deactivate::run(&ctx.settings.manual_paths);
                 #[cfg(windows)]
                 if let Err(error) = crate::windows_shell::startup(Some(false)) {
-                    errors.push(format!("Автозапуск AI Unlocker: {error}"));
+                    errors.push(trf_raw!(
+                        "AI Unlocker autostart: {}",
+                        "Автозапуск AI Unlocker: {}",
+                        "اجرای خودکار AI Unlocker: {}",
+                        error
+                    ));
                 }
                 if errors.is_empty() {
                     let _ = ctx.events.send(Event::Deactivated);
@@ -659,12 +729,23 @@ fn run_worker(
                 for error in errors {
                     ctx.log(Level::Err, error);
                 }
-                ctx.log(Level::Warn, "Деактивация не завершена. Устраните ошибки и повторите.");
+                ctx.log(
+                    Level::Warn,
+                    tr_raw!(
+                        "Deactivation incomplete. Fix the errors and try again.",
+                        "Деактивация не завершена. Устраните ошибки и повторите.",
+                        "غیرفعال‌سازی کامل نشد. خطاها را برطرف کرده و دوباره تلاش کنید."
+                    ),
+                );
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
             Cmd::Repair => {
-                ctx.busy(Some("Чиню службу обхода"));
+                ctx.busy(Some(tr_raw!(
+                    "Repairing bypass service",
+                    "Чиню службу обхода",
+                    "در حال تعمیر سرویس دور زدن"
+                )));
                 repair(&mut ctx);
                 ctx.settings.save();
                 push_status(&mut ctx, Scan::System);
@@ -676,34 +757,46 @@ fn run_worker(
                 ctx.log(
                     Level::Info,
                     match first_enabled_provider(&ctx.settings) {
-                        Some(n) => format!("Порядок DNS изменён, первый — {}", n),
-                        None => "Порядок DNS изменён.".to_string(),
+                        Some(n) => trf_raw!(
+                            "DNS order updated, first — {}",
+                            "Порядок DNS изменён, первый — {}",
+                            "ترتیب DNS تغییر کرد، اول — {}",
+                            n
+                        ),
+                        None => tr_raw!(
+                            "DNS order updated.",
+                            "Порядок DNS изменён.",
+                            "ترتیب DNS تغییر کرد."
+                        )
+                        .to_string(),
                     },
                 );
-                // The order is ours alone — nothing on the machine changed, so
-                // there is nothing on the machine to re-read.
                 push_status(&mut ctx, Scan::Settings);
             }
             Cmd::SetProvider(name, on) => {
                 ctx.settings.set_provider_enabled(&name, on);
-                // Never let the last one go: an empty pool is a dead DNS layer
-                // that still draws as installed.
                 if all_providers_disabled(&ctx.settings) {
                     ctx.settings.set_provider_enabled(&name, true);
                     ctx.log(
                         Level::Warn,
-                        "Нельзя отключить все DNS-серверы — хотя бы один должен остаться.",
+                        tr_raw!(
+                            "Cannot disable all DNS servers — at least one must remain.",
+                            "Нельзя отключить все DNS-серверы — хотя бы один должен остаться.",
+                            "نمی‌توان همه سرورهای DNS را غیرفعال کرد — حداقل یکی باید باقی بماند."
+                        ),
                     );
                 } else {
                     ctx.log(
                         Level::Info,
-                        format!(
+                        trf_raw!(
+                            "DNS server {} {}",
                             "DNS-сервер {} {}",
+                            "سرور DNS {} {}",
                             name,
                             if on {
-                                "включён"
+                                tr_raw!("enabled", "включён", "فعال شد")
                             } else {
-                                "отключён"
+                                tr_raw!("disabled", "отключён", "غیرفعال شد")
                             }
                         ),
                     );
@@ -748,15 +841,31 @@ fn startup_housekeeping(ctx: &mut Ctx) {
         {
             false
         } else {
-            ctx.busy(Some("Настраиваем защиту PAID…"));
+            ctx.busy(Some(tr_raw!(
+                "Configuring PAID protection…",
+                "Настраиваем защиту PAID…",
+                "در حال پیکربندی محافظت PAID…"
+            )));
             match crate::paid_windows::transition_apps(&apps) {
                 Ok(()) => {
                     ctx.settings = Settings::load();
-                    ctx.log(Level::Ok, "Защита PAID применена автоматически.");
+                    ctx.log(
+                        Level::Ok,
+                        tr_raw!(
+                            "PAID protection applied automatically.",
+                            "Защита PAID применена автоматически.",
+                            "محافظت PAID به‌طور خودکار اعمال شد."
+                        ),
+                    );
                 }
                 Err(error) => ctx.log(
                     Level::Err,
-                    format!("Автоматическая настройка защиты PAID: {error}"),
+                    trf_raw!(
+                        "Automatic PAID protection setup: {}",
+                        "Автоматическая настройка защиты PAID: {}",
+                        "پیکربندی خودکار محافظت PAID: {}",
+                        error
+                    ),
                 ),
             }
             ctx.busy(None);
@@ -780,9 +889,23 @@ fn startup_housekeeping(ctx: &mut Ctx) {
             set_watchdog(ctx, true);
         }
         match crate::sidecar::reap_orphans() {
-            Ok(n) if n > 0 => ctx.log(Level::Info, format!("Закрыто осиротевших процессов Antigravity: {n}")),
-            Ok(_) => {},
-            Err(e) => ctx.log(Level::Warn, format!("Не удалось убрать фоновые процессы: {e}")),
+            Ok(n) if n > 0 => ctx.log(
+                Level::Info,
+                trf_raw!(
+                    "Closed orphaned Antigravity processes: {n}",
+                    "Закрыто осиротевших процессов Antigravity: {n}",
+                    "فرآیندهای سرگردان Antigravity بسته شدند: {n}"
+                ),
+            ),
+            Ok(_) => {}
+            Err(e) => ctx.log(
+                Level::Warn,
+                trf_raw!(
+                    "Could not clean up background processes: {e}",
+                    "Не удалось убрать фоновые процессы: {e}",
+                    "پاک‌سازی فرآیندهای پس‌زمینه ناموفق بود: {e}"
+                ),
+            ),
         }
     }
     let before = dns::is_nrpt_applied();
@@ -791,8 +914,12 @@ fn startup_housekeeping(ctx: &mut Ctx) {
     if before && !dns::is_nrpt_applied() {
         ctx.log(
             Level::Warn,
-            "Antigravity идёт через активный VPN — правила DNS сняты, чтобы не перебивать \
-             ваш туннель. Выключите VPN и включите «Обход через DNS» заново.",
+            tr_raw!(
+                "Antigravity is going through an active VPN — DNS rules were removed so as not to conflict with your tunnel. Turn off the VPN and re-enable \"DNS bypass\".",
+                "Antigravity идёт через активный VPN — правила DNS сняты, чтобы не перебивать \
+                 ваш туннель. Выключите VPN и включите «Обход через DNS» заново.",
+                "Antigravity از VPN فعال عبور می‌کند — قوانین DNS برای جلوگیری از تداخل حذف شدند. VPN را خاموش کرده و «دور زدن با DNS» را دوباره فعال کنید."
+            ),
         );
     }
 }
@@ -805,7 +932,14 @@ fn refresh_installed_services(ctx: &mut Ctx) {
     }
     #[cfg(windows)]
     if !is_admin() {
-        ctx.log(Level::Info, "Для обновления фоновых служб перезапустите AI Unlocker от имени администратора.");
+        ctx.log(
+            Level::Info,
+            tr_raw!(
+                "To update background services, restart AI Unlocker as administrator.",
+                "Для обновления фоновых служб перезапустите AI Unlocker от имени администратора.",
+                "برای به‌روزرسانی سرویس‌های پس‌زمینه، AI Unlocker را با دسترسی مدیر راه‌اندازی مجدد کنید."
+            ),
+        );
         return;
     }
     let result = if relay {
@@ -814,7 +948,14 @@ fn refresh_installed_services(ctx: &mut Ctx) {
         background::enable_watchdog()
     };
     if let Err(error) = result {
-        ctx.log(Level::Warn, format!("Не удалось обновить фоновую службу: {error}"));
+        ctx.log(
+            Level::Warn,
+            trf_raw!(
+                "Could not update background service: {error}",
+                "Не удалось обновить фоновую службу: {error}",
+                "به‌روزرسانی سرویس پس‌زمینه ناموفق بود: {error}"
+            ),
+        );
     }
 }
 
@@ -952,9 +1093,21 @@ impl Status {
         }
         let ag_paid = active_paid.iter().any(|app| app.is_antigravity());
         if ag_paid {
-            self.dns = State::Blocked("Активен Antigravity PAID".into());
-            self.local_proxy = State::Blocked("Активен Antigravity PAID".into());
-            self.group_proxy = State::OffNote("Отключён: активен Antigravity PAID".into());
+            let paid_active = tr_raw!(
+                "Antigravity PAID is active",
+                "Активен Antigravity PAID",
+                "Antigravity PAID فعال است"
+            );
+            self.dns = State::Blocked(paid_active.into());
+            self.local_proxy = State::Blocked(paid_active.into());
+            self.group_proxy = State::OffNote(
+                tr_raw!(
+                    "Disabled: Antigravity PAID is active",
+                    "Отключён: активен Antigravity PAID",
+                    "غیرفعال: Antigravity PAID فعال است"
+                )
+                .into(),
+            );
         } else {
             self.group_proxy = if s.group_proxy_wanted() && crate::group::key_rejected() {
                 State::Partial(crate::group::KEY_DEAD_NOTE.into())
@@ -966,12 +1119,19 @@ impl Status {
         self.dns_rotation = if s.rotate_providers {
             State::On
         } else {
-            // Naming the one that will answer is the whole point of switching
-            // rotation off, so the switch says which it is rather than leaving
-            // the user to count down the list.
             State::OffNote(match first_enabled_provider(s) {
-                Some(name) => format!("используется только {}", name),
-                None => "ни один сервер не включён".to_string(),
+                Some(name) => trf_raw!(
+                    "only {} is used",
+                    "используется только {}",
+                    "فقط {} استفاده می‌شود",
+                    name
+                ),
+                None => tr_raw!(
+                    "no server is enabled",
+                    "ни один сервер не включён",
+                    "هیچ سروری فعال نیست"
+                )
+                .to_string(),
             })
         };
         self.providers = crate::resolvers::ordered_provider_names()
@@ -1030,14 +1190,28 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         // Not inspected yet, or nothing found. Fall back to what the user asked
         // for rather than claiming knowledge we do not have.
         if ctx.settings.client_patch {
-            State::Partial("состояние ещё не проверено".into())
+            State::Partial(
+                tr_raw!(
+                    "state not checked yet",
+                    "состояние ещё не проверено",
+                    "وضعیت هنوز بررسی نشده"
+                )
+                .into(),
+            )
         } else {
             State::Off
         }
     } else if patched.iter().all(|p| *p) {
         State::On
     } else if patched.iter().any(|p| *p) {
-        State::Partial("пропатчены не все установки".into())
+        State::Partial(
+            tr_raw!(
+                "not all installations patched",
+                "пропатчены не все установки",
+                "همه نصب‌ها پچ نشده‌اند"
+            )
+            .into(),
+        )
     } else {
         State::Off
     };
@@ -1121,18 +1295,32 @@ fn measure_vpn() -> (VpnSeen, Option<crate::egress::ClientEgress>) {
 /// not a change worth a line: it says only that Antigravity stopped running.
 fn vpn_change_line(now: VpnSeen) -> Option<&'static str> {
     match now {
-        VpnSeen::None => Some("VPN отключён — обход снова работает сам."),
-        VpnSeen::CarryingClient => Some(
+        VpnSeen::None => Some(tr_raw!(
+            "VPN disconnected — bypass works on its own again.",
+            "VPN отключён — обход снова работает сам.",
+            "VPN قطع شد — دور زدن دوباره به‌طور خودکار کار می‌کند."
+        )),
+        VpnSeen::CarryingClient => Some(tr_raw!(
+            "Antigravity went through VPN — error 400 bypass now depends on your VPN server.",
             "Antigravity пошёл через VPN — снятие ошибки 400 теперь зависит от вашего сервера.",
-        ),
-        VpnSeen::NotCarryingClient => Some("Трафик Antigravity идёт мимо VPN — обход применяется."),
-        VpnSeen::ViaLocalProxy => Some(
+            "Antigravity از VPN عبور کرد — رفع خطای 400 اکنون به سرور VPN شما بستگی دارد."
+        )),
+        VpnSeen::NotCarryingClient => Some(tr_raw!(
+            "Antigravity traffic bypasses VPN — unlocker is active.",
+            "Трафик Antigravity идёт мимо VPN — обход применяется.",
+            "ترافیک Antigravity از VPN عبور نمی‌کند — آنلاکر فعال است."
+        )),
+        VpnSeen::ViaLocalProxy => Some(tr_raw!(
+            "Antigravity goes through local proxy — the bypass service opens connections to Google servers.",
             "Antigravity ходит через локальный прокси — до серверов Google \
              соединение открывает служба обхода, а не он сам.",
-        ),
-        VpnSeen::PartlyCarryingClient => {
-            Some("Часть трафика Antigravity пошла через VPN, часть идёт мимо.")
-        }
+            "Antigravity از پروکسی محلی عبور می‌کند — سرویس آنلاکر اتصال به سرورهای گوگل را برقرار می‌کند."
+        )),
+        VpnSeen::PartlyCarryingClient => Some(tr_raw!(
+            "Part of Antigravity traffic went through VPN, part bypasses it.",
+            "Часть трафика Antigravity пошла через VPN, часть идёт мимо.",
+            "بخشی از ترافیک Antigravity از VPN عبور کرد و بخشی مستقیم است."
+        )),
         VpnSeen::Unmeasured => None,
     }
 }
@@ -1149,7 +1337,14 @@ fn read_watchdog(admin: bool) -> State {
     if background::is_watchdog_enabled() {
         State::On
     } else if !admin && cfg!(target_os = "windows") {
-        State::Blocked("нужны права администратора".into())
+        State::Blocked(
+            tr_raw!(
+                "administrator rights required",
+                "нужны права администратора",
+                "دسترسی مدیر لازم است"
+            )
+            .into(),
+        )
     } else {
         State::Off
     }
@@ -1196,25 +1391,46 @@ fn dns_state(
     let _ = (vpn, detect_on);
     match (rules, relay) {
         (true, true) => State::On,
-        // The rules name the relay first (I5). Rules without it resolve through
-        // the fallback providers only, which works but is not what was asked
-        // for — and it is exactly what a crashed relay looks like.
-        (true, false) => State::Partial("правила стоят, служба не запущена".into()),
-        // A service that runs for the sake of a route (own proxy, group, exits)
-        // is not a half-installed DNS layer: the DNS switch is off, and drawing
-        // it as `Partial` - which reads as on - made it impossible to switch off
-        // while any route kept the service up.
+        (true, false) => State::Partial(
+            tr_raw!(
+                "rules are set, service is not running",
+                "правила стоят, служба не запущена",
+                "قوانین تنظیم شده‌اند، سرویس متوقف است"
+            )
+            .into(),
+        ),
         (false, true) if !wanted => {
             if !admin && cfg!(target_os = "windows") {
-                State::Blocked("нужны права администратора".into())
+                State::Blocked(
+                    tr_raw!(
+                        "administrator rights required",
+                        "нужны права администратора",
+                        "دسترسی مدیر لازم است"
+                    )
+                    .into(),
+                )
             } else {
                 State::Off
             }
         }
-        (false, true) => State::Partial("служба работает, правил нет".into()),
+        (false, true) => State::Partial(
+            tr_raw!(
+                "service is running, no rules",
+                "служба работает, правил нет",
+                "سرویس در حال اجراست، قوانینی نیست"
+            )
+            .into(),
+        ),
         (false, false) => {
             if !admin && cfg!(target_os = "windows") {
-                State::Blocked("нужны права администратора".into())
+                State::Blocked(
+                    tr_raw!(
+                        "administrator rights required",
+                        "нужны права администратора",
+                        "دسترسی مدیر لازم است"
+                    )
+                    .into(),
+                )
             } else {
                 State::Off
             }
@@ -1222,45 +1438,41 @@ fn dns_state(
     }
 }
 
-/// The local-proxy switch: what the user asked for, and whether the variable
-/// has caught up with it.
-///
-/// Both halves, because the two readers of this route are not the same process.
-/// The relay obeys `settings.local_proxy` and nothing else; the window used to
-/// draw the switch from the environment alone, so a variable that outlived a
-/// failed removal made the window say «вкл» in the same minute the service
-/// logged «выключена в настройках», with nothing on screen to explain it or
-/// any way for the user to act on it (G74, two field reports on `2.15.1`).
 fn read_local_proxy(settings: &Settings) -> State {
     let url = proxy::proxy_url();
     if let Some(foreign) = endpoint::foreign_proxy(&url) {
-        // Measured (G33): ours wins over theirs inside the patched server, so
-        // leaving both set silently hijacks a proxy the user configured on
-        // purpose. Theirs means ours stays off - whatever the setting says.
         let _ = foreign;
-        return State::Blocked("в системе задан свой прокси".into());
+        return State::Blocked(
+            tr_raw!(
+                "system proxy is set",
+                "в системе задан свой прокси",
+                "پروکسی سیستم تنظیم شده است"
+            )
+            .into(),
+        );
     }
     local_proxy_state(settings.local_proxy, endpoint::proxy_env_is_ours())
 }
 
-/// The switch itself, away from the machine it reads.
-///
-/// The invariant, and the whole point of the split: the switch **never reads as
-/// on while the setting is off**, because the setting is the only thing the
-/// relay obeys. Anything else is a window that disagrees with the service and
-/// leaves the user nothing to act on (G74).
 fn local_proxy_state(wanted: bool, ours: bool) -> State {
     match (wanted, ours) {
         (true, true) => State::On,
-        // Asked for, not written yet: the relay writes it once its listener
-        // answers, and `repair` does the same while the window is open. An
-        // on-ish state, so `Partial` and never `OffNote` - the switch has to
-        // stay switchable (G41).
-        (true, false) => State::Partial("переменная ещё не выставлена".into()),
-        // Off, and the variable is still there: a removal that did not land.
-        // The relay takes it off within a minute now; saying so beats a switch
-        // that contradicts the service's own log.
-        (false, true) => State::OffNote("переменная ещё не снята".into()),
+        (true, false) => State::Partial(
+            tr_raw!(
+                "variable not set yet",
+                "переменная ещё не выставлена",
+                "متغیر هنوز تنظیم نشده"
+            )
+            .into(),
+        ),
+        (false, true) => State::OffNote(
+            tr_raw!(
+                "variable not removed yet",
+                "переменная ещё не снята",
+                "متغیر هنوز حذف نشده"
+            )
+            .into(),
+        ),
         (false, false) => State::Off,
     }
 }
@@ -1373,26 +1585,19 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
     if cap.needs_admin() && !is_admin() {
         ctx.log(
             Level::Err,
-            "Нужны права администратора. Нажмите «Перезапустить от имени администратора».",
+            tr_raw!(
+                "Administrator rights required. Click \"Restart as administrator\".",
+                "Нужны права администратора. Нажмите «Перезапустить от имени администратора».",
+                "دسترسی مدیر لازم است. روی «راه‌اندازی مجدد با دسترسی مدیر» کلیک کنید."
+            ),
         );
         return;
     }
 
     match (cap, on) {
         (Cap::ClientPatch, true) => {
-            // From the click, unlike the line below: the user wants the patch
-            // whether or not an install was found to take it, and auto-patch
-            // puts it on whatever turns up later (D27).
             ctx.settings.patch_declined = false;
-            // Set from the result, not from the click: a run that found no
-            // install patched nothing, and persisting `true` there would leave
-            // the switch reading On for ever on a machine with no Antigravity.
             ctx.settings.client_patch = enable_client_patch(ctx);
-            // Switching the patch off took the watchdog task down with it. The
-            // relay's own watchdog thread acts again the moment the decline is
-            // gone, so without the task back the switch would read off while
-            // patching went on. `set_watchdog` no longer starts the relay, so
-            // this does not depend on the bypass being wanted.
             if watchdog_allowed(is_admin())
                 && ctx.settings.auto_patch_wanted()
                 && !background::is_watchdog_enabled()
@@ -1402,23 +1607,21 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
         }
         (Cap::ClientPatch, false) => {
             ctx.settings.client_patch = false;
-            // The one wish auto-patch has to respect (G38). Saved before
-            // anything is unpatched, so a watchdog reading the file mid-run
-            // already sees it.
             ctx.settings.patch_declined = true;
             if !ctx.settings.save() {
                 ctx.log(
                     Level::Warn,
-                    "Настройки не сохранились (файл занят?) — автопатч может вернуть патч. Выключите и «Автопатч».",
+                    tr_raw!(
+                        "Settings were not saved (file busy?) — auto-patch may re-apply the patch. Turn off \"Auto-patch\" too.",
+                        "Настройки не сохранились (файл занят?) — автопатч может вернуть патч. Выключите и «Автопатч».",
+                        "تنظیمات ذخیره نشد (فایل در حال استفاده است؟) — پچ خودکار ممکن است پچ را برگرداند. «پچ خودکار» را هم خاموش کنید."
+                    ),
                 );
             }
             disable_client_patch(ctx);
         }
         (Cap::Watchdog, on) => {
             ctx.settings.auto_patch = on;
-            // Auto-patch switched on is the newer wish, and it means "keep
-            // Antigravity patched" - a patch declined earlier would otherwise
-            // leave the switch on and the watchdog doing nothing.
             if on {
                 ctx.settings.patch_declined = false;
             }
@@ -1444,7 +1647,12 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
             if on {
                 let text = ctx.settings.own_proxy.clone();
                 let result = if text.trim().is_empty() {
-                    Err("Укажите адрес своего прокси в настройках.".into())
+                    Err(tr_raw!(
+                        "Enter your proxy address in Settings.",
+                        "Укажите адрес своего прокси в настройках.",
+                        "آدرس پروکسی خود را در تنظیمات وارد کنید."
+                    )
+                    .into())
                 } else {
                     set_own_proxy(ctx, &text, true)
                 };
@@ -1455,10 +1663,24 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
                 match upstream::try_clear() {
                     Ok(()) => {
                         ctx.settings.own_proxy_enabled = false;
-                        ctx.log(Level::Ok, "Свой прокси отключён.");
+                        ctx.log(
+                            Level::Ok,
+                            tr_raw!(
+                                "Custom proxy disabled.",
+                                "Свой прокси отключён.",
+                                "پروکسی شخصی غیرفعال شد."
+                            ),
+                        );
                         release_route_carrier(ctx);
                     }
-                    Err(error) => ctx.log(Level::Err, format!("Свой прокси не отключён: {error}")),
+                    Err(error) => ctx.log(
+                        Level::Err,
+                        trf_raw!(
+                            "Could not disable custom proxy: {error}",
+                            "Свой прокси не отключён: {error}",
+                            "غیرفعال کردن پروکسی شخصی ناموفق بود: {error}"
+                        ),
+                    ),
                 }
             }
         }
@@ -1469,31 +1691,57 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
             ctx.log(
                 Level::Ok,
                 if on {
-                    "Ротация включена — запрос идёт ко всем включённым серверам, ответ сверяется с эталонным."
-                        .to_string()
+                    tr_raw!(
+                        "Rotation enabled — queries go to all enabled servers and are verified against a reference.",
+                        "Ротация включена — запрос идёт ко всем включённым серверам, ответ сверяется с эталонным.",
+                        "چرخش فعال شد — درخواست‌ها به همه سرورهای فعال ارسال و با مرجع بررسی می‌شوند."
+                    )
+                    .to_string()
                 } else {
                     match first_enabled_provider(&ctx.settings) {
-                        Some(name) => format!(
+                        Some(name) => trf_raw!(
+                            "Rotation disabled — only {} is used. No fallback servers.",
                             "Ротация выключена — используется только {}. Запасных серверов не будет.",
+                            "چرخش غیرفعال شد — فقط {} استفاده می‌شود. سرور پشتیبان نخواهد بود.",
                             name
                         ),
-                        None => "Ротация выключена, но все серверы отключены.".to_string(),
+                        None => tr_raw!(
+                            "Rotation disabled, and all servers are off.",
+                            "Ротация выключена, но все серверы отключены.",
+                            "چرخش غیرفعال شد، اما همه سرورها خاموش هستند."
+                        )
+                        .to_string(),
                     }
                 },
             );
         }
         (Cap::GroupProxy, on) => {
             if on && !ctx.settings.group_proxy_configured() {
-                ctx.log(Level::Warn, "Добавьте код для прокси из группы.");
+                ctx.log(
+                    Level::Warn,
+                    tr_raw!(
+                        "Add a code for the group proxy.",
+                        "Добавьте код для прокси из группы.",
+                        "کد پروکسی گروه را اضافه کنید."
+                    ),
+                );
                 return;
             }
             ctx.settings.group_proxy = on;
             ctx.log(
                 Level::Ok,
                 if on {
-                    "Прокси из группы включён."
+                    tr_raw!(
+                        "Group proxy enabled.",
+                        "Прокси из группы включён.",
+                        "پروکسی گروه فعال شد."
+                    )
                 } else {
-                    "Прокси из группы выключен."
+                    tr_raw!(
+                        "Group proxy disabled.",
+                        "Прокси из группы выключен.",
+                        "پروکسی گروه غیرفعال شد."
+                    )
                 },
             );
             if on {
@@ -1528,7 +1776,11 @@ fn enable_all(ctx: &mut Ctx) {
         }
         ctx.log(
             Level::Ok,
-            "Готово. Для Antigravity активен режим PAID.",
+            tr_raw!(
+                "Done. PAID mode is active for Antigravity.",
+                "Готово. Для Antigravity активен режим PAID.",
+                "انجام شد. حالت PAID برای Antigravity فعال است."
+            ),
         );
         return;
     }
@@ -1679,7 +1931,7 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
         return false;
     }
 
-    ctx.busy(Some("Автопатч"));
+    ctx.busy(Some(tr_raw!("Auto-patch", "Автопатч", "پچ خودکار")));
     let mut wrote = false;
     for (label, inst) in found {
         // Never a password prompt nobody asked for: the automatic pass leaves a
@@ -1687,8 +1939,10 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
         if crate::elevate::needs_root(&inst) {
             ctx.log(
                 Level::Warn,
-                format!(
+                trf_raw!(
+                    "Auto-patch: {} — installation is owned by root. Click \"Enable all\" and enter password.",
                     "Автопатч: {} — установка принадлежит root. Нажмите «Включить всё» и введите пароль.",
+                    "پچ خودکار: {} — نصب متعلق به root است. «فعال‌سازی همه» را بزنید و رمز را وارد کنید.",
                     label
                 ),
             );
@@ -1711,24 +1965,33 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
             wrote = true;
             ctx.log(
                 Level::Ok,
-                format!("Автопатч: {} — патч наложен ({})", label, where_),
+                trf_raw!(
+                    "Auto-patch: {} — patched ({})",
+                    "Автопатч: {} — патч наложен ({})",
+                    "پچ خودکار: {} — پچ اعمال شد ({})",
+                    label,
+                    where_
+                ),
             );
         }
         if let Some(e) = failed {
             ctx.log(
                 Level::Warn,
-                format!(
+                trf_raw!(
+                    "Auto-patch: {} — failed to write ({}). Close Antigravity and click \"Enable all\".",
                     "Автопатч: {} — не удалось записать ({}). Закройте Antigravity и нажмите «Включить всё».",
-                    label, e
+                    "پچ خودکار: {} — نوشتن ناموفق بود ({}). Antigravity را ببندید و «فعال‌سازی همه» را بزنید.",
+                    label,
+                    e
                 ),
             );
         } else if unknown > 0 && patched == 0 {
-            // The watchdog's rule (I19): a build this patcher does not know is
-            // left exactly as it is, so Antigravity shows its own error.
             ctx.log(
                 Level::Warn,
-                format!(
+                trf_raw!(
+                    "Auto-patch: {} — this Antigravity build is not recognized yet, files untouched. A newer AI Unlocker version is needed. [{}]",
                     "Автопатч: {} — эта сборка Antigravity анлокеру ещё не знакома, файлы не тронуты. Нужна новая версия анлокера. [{}]",
+                    "پچ خودکار: {} — این نسخه Antigravity هنوز شناخته شده نیست، فایل‌ها دست نخوردند. نسخه جدیدتر آنلاکر لازم است. [{}]",
                     label,
                     patch_binary::describe_targets(&inst)
                 ),
@@ -2154,10 +2417,22 @@ fn stop_relay(ctx: &mut Ctx) {
         background::disable_watchdog();
     }
     match background::disable() {
-        Ok(()) => ctx.log(Level::Ok, "Локальная служба DNS остановлена."),
+        Ok(()) => ctx.log(
+            Level::Ok,
+            tr_raw!(
+                "Local DNS service stopped.",
+                "Локальная служба DNS остановлена.",
+                "سرویس محلی DNS متوقف شد."
+            ),
+        ),
         Err(e) => ctx.log(
             Level::Warn,
-            format!("Служба остановлена не полностью: {}", e),
+            trf_raw!(
+                "Service stopped partially: {}",
+                "Служба остановлена не полностью: {}",
+                "سرویس به‌طور کامل متوقف نشد: {}",
+                e
+            ),
         ),
     }
     if restore_watchdog {
@@ -2183,12 +2458,24 @@ fn ensure_route_carrier(ctx: &mut Ctx) {
     if cfg!(target_os = "windows") && !is_admin() {
         ctx.log(
             Level::Warn,
-            "Служба обхода не запущена: нужны права администратора. Нажмите «Перезапустить от имени администратора».",
+            tr_raw!(
+                "Bypass service is not running: administrator rights required. Click \"Restart as administrator\".",
+                "Служба обхода не запущена: нужны права администратора. Нажмите «Перезапустить от имени администратора».",
+                "سرویس در حال اجرا نیست: دسترسی مدیر لازم است. روی «راه‌اندازی مجدد با دسترسی مدیر» کلیک کنید."
+            ),
         );
         return;
     }
     if let Err(e) = background::ensure_running() {
-        ctx.log(Level::Err, format!("Служба обхода не запустилась: {}", e));
+        ctx.log(
+            Level::Err,
+            trf_raw!(
+                "Bypass service failed to start: {}",
+                "Служба обхода не запустилась: {}",
+                "راه‌اندازی سرویس ناموفق بود: {}",
+                e
+            ),
+        );
         return;
     }
     // Wanted, whatever `enable_local_proxy` manages below: the relay writes the
@@ -2258,7 +2545,11 @@ fn reapply_dns_rules(ctx: &mut Ctx) -> bool {
     if !is_admin() && cfg!(target_os = "windows") {
         ctx.log(
             Level::Warn,
-            "Список DNS сохранён, но правила не переписаны — нужны права администратора.",
+            tr_raw!(
+                "DNS list saved, but rules were not rewritten — administrator rights required.",
+                "Список DNS сохранён, но правила не переписаны — нужны права администратора.",
+                "فهرست DNS ذخیره شد، اما قوانین بازنویسی نشدند — دسترسی مدیر لازم است."
+            ),
         );
         return false;
     }
@@ -2266,9 +2557,24 @@ fn reapply_dns_rules(ctx: &mut Ctx) -> bool {
         Ok(_) => {
             dns::invalidate_cache();
             dns::flush_client_cache();
-            ctx.log(Level::Ok, "Правила DNS переписаны под новый список.");
+            ctx.log(
+                Level::Ok,
+                tr_raw!(
+                    "DNS rules updated for the new list.",
+                    "Правила DNS переписаны под новый список.",
+                    "قوانین DNS برای فهرست جدید به‌روزرسانی شدند."
+                ),
+            );
         }
-        Err(e) => ctx.log(Level::Warn, format!("Правила DNS не переписаны: {}", e)),
+        Err(e) => ctx.log(
+            Level::Warn,
+            trf_raw!(
+                "DNS rules not rewritten: {}",
+                "Правила DNS не переписаны: {}",
+                "قوانین DNS بازنویسی نشدند: {}",
+                e
+            ),
+        ),
     }
     true
 }
@@ -2276,41 +2582,55 @@ fn reapply_dns_rules(ctx: &mut Ctx) -> bool {
 // --- local proxy -----------------------------------------------------------
 
 fn enable_local_proxy(ctx: &mut Ctx) {
-    ctx.log(Level::Step, "Локальный прокси");
+    ctx.log(
+        Level::Step,
+        tr_raw!("Local proxy", "Локальный прокси", "پروکسی محلی"),
+    );
     let url = proxy::proxy_url();
 
-    // 1. The user-wide pair that builds up to 2.11.0_4 wrote. It goes first:
-    //    leaving it puts the whole machine through loopback (D19).
     match endpoint::remove_legacy_proxy_env(&url) {
-        Ok(true) => ctx.log(Level::Ok, "Прежняя общесистемная HTTPS_PROXY снята."),
+        Ok(true) => ctx.log(
+            Level::Ok,
+            tr_raw!(
+                "Previous system-wide HTTPS_PROXY removed.",
+                "Прежняя общесистемная HTTPS_PROXY снята.",
+                "متغیر HTTPS_PROXY قبلی سیستم حذف شد."
+            ),
+        ),
         Ok(false) => {}
         Err(e) => {
-            ctx.log(Level::Err, format!("Прежняя HTTPS_PROXY не снята: {}", e));
+            ctx.log(
+                Level::Err,
+                trf_raw!(
+                    "Could not remove previous HTTPS_PROXY: {}",
+                    "Прежняя HTTPS_PROXY не снята: {}",
+                    "حذف HTTPS_PROXY قبلی ناموفق بود: {}",
+                    e
+                ),
+            );
             return;
         }
     }
 
-    // 2. Measured (G33): ours outranks theirs inside the patched server. A user
-    //    who configured their own proxy must keep it, so ours comes off — this
-    //    is not a "skip".
     if endpoint::foreign_proxy(&url).is_some() {
         match endpoint::remove_proxy(&url, "") {
             Ok(()) => {
                 ctx.log(
                     Level::Warn,
-                    "В системе задан свой прокси — наш не включаем, чтобы не перехватывать чужой.",
+                    tr_raw!(
+                        "A system proxy is already configured — ours is not enabled so it won't override yours.",
+                        "В системе задан свой прокси — наш не включаем, чтобы не перехватывать чужой.",
+                        "پروکسی سیستم از قبل تنظیم شده است — پروکسی ما فعال نشد تا جایگزین آن نشود."
+                    ),
                 );
                 ctx.settings.local_proxy = false;
             }
-            // Swallowed by a `let _ =` until `2.15.1_2`, and that is one way the
-            // two readers came apart: the setting went off while the variable
-            // stayed set, so the relay stopped writing it and the window went on
-            // drawing it as on (G74). A removal that did not happen must not be
-            // recorded as a switch that did.
             Err(e) => ctx.log(
                 Level::Err,
-                format!(
+                trf_raw!(
+                    "A system proxy is configured, and removing our variable failed: {}",
                     "В системе задан свой прокси, но нашу переменную снять не удалось: {}",
+                    "پروکسی سیستم تنظیم شده است، اما حذف متغیر ما ناموفق بود: {}",
                     e
                 ),
             ),
@@ -2318,48 +2638,81 @@ fn enable_local_proxy(ctx: &mut Ctx) {
         return;
     }
 
-    // 3. The variable has a private name that only a patched binary reads. If
-    //    the rename did not land, writing it is writing into nothing.
     if ctx.proxy_var_carried == Some(false) {
         ctx.log(
             Level::Err,
             if ctx.proxy_var_retryable {
-                "Файл был занят — закройте Antigravity полностью и включите переключатель заново."
+                tr_raw!(
+                    "File was busy — close Antigravity completely and toggle the switch again.",
+                    "Файл был занят — закройте Antigravity полностью и включите переключатель заново.",
+                    "فایل در حال استفاده بود — Antigravity را کاملاً ببندید و کلید را دوباره بزنید."
+                )
             } else {
-                "В этой сборке Antigravity нет места для переменной прокси — \
-                 вероятно, вышла новая версия и нужен более новый анлокер."
+                tr_raw!(
+                    "This Antigravity build has no slot for the proxy variable — a newer version of AI Unlocker may be needed.",
+                    "В этой сборке Antigravity нет места для переменной прокси — \
+                     вероятно, вышла новая версия и нужен более новый анлокер.",
+                    "در این نسخه از Antigravity فضایی برای متغیر پروکسی وجود ندارد — احتمالاً نسخه جدیدتری از آنلاکر لازم است."
+                )
             },
         );
         return;
     }
 
-    // 4. I53/G31: never name a listener that is not there. A variable pointing
-    //    at a dead port takes the sign-in down with it.
-    //    Named by the port that answered, not the one read above: the relay can
-    //    move the proxy while this waits (P26), and a URL for the port it left
-    //    would be a dead one no watchdog takes back off.
     let Some(port) = proxy::wait_for_our_listener(Duration::from_secs(3)) else {
         ctx.log(
             Level::Err,
-            "Локальный прокси не отвечает — сначала включите «Обход через DNS».",
+            tr_raw!(
+                "Local proxy is not responding — enable \"DNS bypass\" first.",
+                "Локальный прокси не отвечает — сначала включите «Обход через DNS».",
+                "پروکسی محلی پاسخ نمی‌دهد — ابتدا «دور زدن با DNS» را فعال کنید."
+            ),
         );
         return;
     };
     let url = proxy::url_at(port);
 
     match endpoint::apply_proxy(&url, "") {
-        Ok(_) => ctx.log(Level::Ok, "Локальный прокси включён."),
-        Err(e) => ctx.log(Level::Err, format!("Не удалось включить: {}", e)),
+        Ok(_) => ctx.log(
+            Level::Ok,
+            tr_raw!(
+                "Local proxy enabled.",
+                "Локальный прокси включён.",
+                "پروکسی محلی فعال شد."
+            ),
+        ),
+        Err(e) => ctx.log(
+            Level::Err,
+            trf_raw!(
+                "Failed to enable: {}",
+                "Не удалось включить: {}",
+                "فعال‌سازی ناموفق بود: {}",
+                e
+            ),
+        ),
     }
 }
 
 fn disable_local_proxy(ctx: &mut Ctx) {
     let url = proxy::proxy_url();
-    // I45 again: `remove_proxy` collects its own failures and joins them, so a
-    // half-failed removal still takes off everything it can.
     match endpoint::remove_proxy(&url, "") {
-        Ok(()) => ctx.log(Level::Ok, "Локальный прокси отключён."),
-        Err(e) => ctx.log(Level::Warn, format!("Снято не полностью: {}", e)),
+        Ok(()) => ctx.log(
+            Level::Ok,
+            tr_raw!(
+                "Local proxy disabled.",
+                "Локальный прокси отключён.",
+                "پروکسی محلی غیرفعال شد."
+            ),
+        ),
+        Err(e) => ctx.log(
+            Level::Warn,
+            trf_raw!(
+                "Partially removed: {}",
+                "Снято не полностью: {}",
+                "به‌طور کامل حذف نشد: {}",
+                e
+            ),
+        ),
     }
 }
 
@@ -2372,7 +2725,10 @@ fn set_custom_dns(ctx: &mut Ctx, text: &str) {
     let text = text.trim();
     if text.is_empty() {
         ctx.settings.custom_dns.clear();
-        ctx.log(Level::Ok, "Свой DNS убран.");
+        ctx.log(
+            Level::Ok,
+            tr_raw!("Custom DNS removed.", "Свой DNS убран.", "DNS شخصی حذف شد."),
+        );
         return;
     }
     let found = match crate::resolvers::parse_custom_dns(text) {
@@ -2381,8 +2737,10 @@ fn set_custom_dns(ctx: &mut Ctx, text: &str) {
         Err(e) => {
             ctx.log(
                 Level::Err,
-                format!(
-                    "{} Принимаются IPv4-адрес (77.88.8.8), DoH (https://dns.example.com/dns-query)                      и DoT (tls://dns.example.com), через пробел.",
+                trf_raw!(
+                    "{} Accepted: IPv4 (77.88.8.8), DoH (https://dns.example.com/dns-query), and DoT (tls://dns.example.com), space-separated.",
+                    "{} Принимаются IPv4-адрес (77.88.8.8), DoH (https://dns.example.com/dns-query) и DoT (tls://dns.example.com), через пробел.",
+                    "{} موارد مجاز: IPv4 (77.88.8.8)، DoH (https://dns.example.com/dns-query) و DoT (tls://dns.example.com) با فاصله.",
                     e
                 ),
             );
@@ -2394,8 +2752,10 @@ fn set_custom_dns(ctx: &mut Ctx, text: &str) {
         .set_provider_enabled(crate::resolvers::CUSTOM_NAME, true);
     ctx.log(
         Level::Ok,
-        format!(
+        trf_raw!(
+            "Custom DNS saved ({}). It joins the pool and is verified against the reference resolver.",
             "Свой DNS сохранён ({}). Он участвует в пуле наравне с остальными: ответ сверяется с эталонным.",
+            "DNS شخصی ذخیره شد ({}). در استخر DNS همراه با بقیه بررسی می‌شود.",
             ctx.settings.custom_dns
         ),
     );
@@ -2416,13 +2776,21 @@ fn set_group_key(ctx: &mut Ctx, text: &str, enable: bool) -> Result<(), String> 
     settings.group_key = text.trim().to_string();
     settings.group_key_at = crate::gate::now_unix();
     if !settings.save() {
-        return Err("Не удалось сохранить код из группы.".into());
+        return Err(tr_raw!(
+            "Could not save group code.",
+            "Не удалось сохранить код из группы.",
+            "ذخیره کد گروه ناموفق بود."
+        )
+        .into());
     }
     ctx.settings = settings;
     if ctx.settings.group_proxy_wanted() {
         apply(ctx, Cap::GroupProxy, true);
     }
-    ctx.log(Level::Ok, "Ключ принят.");
+    ctx.log(
+        Level::Ok,
+        tr_raw!("Key accepted.", "Ключ принят.", "کلید پذیرفته شد."),
+    );
     Ok(())
 }
 
@@ -2432,52 +2800,107 @@ fn set_own_proxy(ctx: &mut Ctx, text: &str, enable: bool) -> Result<(), String> 
     settings.own_proxy = text.to_string();
     settings.own_proxy_enabled = enable && !text.is_empty();
     if text.is_empty() {
-        upstream::try_clear().map_err(|error| format!("Не удалось убрать свой прокси: {error}"))?;
+        upstream::try_clear().map_err(|error| {
+            trf_raw!(
+                "Could not remove custom proxy: {error}",
+                "Не удалось убрать свой прокси: {error}",
+                "حذف پروکسی شخصی ناموفق بود: {error}"
+            )
+        })?;
         ctx.settings = settings;
         if !ctx.settings.save() {
-            return Err("Свой прокси отключён, но не удалось удалить его адрес из настроек.".into());
+            return Err(tr_raw!(
+                "Custom proxy disabled, but could not remove its address from settings.",
+                "Свой прокси отключён, но не удалось удалить его адрес из настроек.",
+                "پروکسی شخصی غیرفعال شد، اما حذف آدرس آن از تنظیمات ناموفق بود."
+            )
+            .into());
         }
-        ctx.log(Level::Ok, "Свой прокси убран.");
+        ctx.log(
+            Level::Ok,
+            tr_raw!(
+                "Custom proxy removed.",
+                "Свой прокси убран.",
+                "پروکسی شخصی حذف شد."
+            ),
+        );
         release_route_carrier(ctx);
         return Ok(());
     }
 
-    let up = upstream::parse(text).map_err(|error| format!("Адрес не разобран: {error}"))?;
+    let up = upstream::parse(text).map_err(|error| {
+        trf_raw!(
+            "Invalid address: {error}",
+            "Адрес не разобран: {error}",
+            "آدرس نامعتبر است: {error}"
+        )
+    })?;
     if !enable {
         if !settings.save() {
-            return Err("Не удалось сохранить адрес своего прокси.".into());
+            return Err(tr_raw!(
+                "Could not save custom proxy address.",
+                "Не удалось сохранить адрес своего прокси.",
+                "ذخیره آدرس پروکسی شخصی ناموفق بود."
+            )
+            .into());
         }
         ctx.settings = settings;
-        ctx.log(Level::Ok, "Адрес своего прокси сохранён.");
+        ctx.log(
+            Level::Ok,
+            tr_raw!(
+                "Custom proxy address saved.",
+                "Адрес своего прокси сохранён.",
+                "آدرس پروکسی شخصی ذخیره شد."
+            ),
+        );
         return Ok(());
     }
 
-    // Saved and switched on whatever the network probe says: the user typed it in,
-    // and the route table is what decides whether it carries anything - a proxy
-    // that does not open is stepped around on the connection that finds out, and
-    // one that draws a region 400 is benched by the watch (G81). Refusing to save
-    // it made the user keep a proxy they wanted out of the table altogether.
-    upstream::save(&up).map_err(|error| format!("Прокси не сохранён: {error}"))?;
+    upstream::save(&up).map_err(|error| {
+        trf_raw!(
+            "Proxy not saved: {error}",
+            "Прокси не сохранён: {error}",
+            "پروکسی ذخیره نشد: {error}"
+        )
+    })?;
     settings.own_proxy_at = crate::gate::now_unix();
     ctx.settings = settings;
     let saved = ctx.settings.save();
-    ctx.log(Level::Ok, format!("Свой прокси включён: {}", up.display()));
-    // Alone it needs the service and the variable; DNS is not part of it.
+    ctx.log(
+        Level::Ok,
+        trf_raw!(
+            "Custom proxy enabled: {}",
+            "Свой прокси включён: {}",
+            "پروکسی شخصی فعال شد: {}",
+            up.display()
+        ),
+    );
     ensure_route_carrier(ctx);
 
-    // Whether it carries a request to Google, and nothing else. Its exit country
-    // is never traced (D34): through the user's proxy the only traffic is to
-    // Google, and the region is judged by the refusal Google actually gives -
-    // Cloudflare's geolocation only guessed at it, and no unsigned Google call
-    // can tell (401/403 from any exit, measured).
-    ctx.log(Level::Info, "Проверяю прокси…");
+    ctx.log(
+        Level::Info,
+        tr_raw!(
+            "Checking proxy…",
+            "Проверяю прокси…",
+            "در حال بررسی پروکسی…"
+        ),
+    );
     match upstream::probe(&up) {
-        Ok(()) => ctx.log(Level::Ok, "Прокси отвечает."),
+        Ok(()) => ctx.log(
+            Level::Ok,
+            tr_raw!(
+                "Proxy is responding.",
+                "Прокси отвечает.",
+                "پروکسی پاسخ می‌دهد."
+            ),
+        ),
         Err(e) => {
             ctx.log(
                 Level::Warn,
-                format!(
+                trf_raw!(
+                    "Proxy is not responding: {} — saved anyway; while it is unreachable, other routes will be used.",
                     "Прокси не отвечает: {} — сохранён всё равно; пока он не отвечает, запросы пойдут другими маршрутами.",
+                    "پروکسی پاسخ نمی‌دهد: {} — به هر حال ذخیره شد؛ تا زمانی که در دسترس نباشد از مسیرهای دیگر استفاده می‌شود.",
                     e
                 ),
             );
@@ -2486,7 +2909,12 @@ fn set_own_proxy(ctx: &mut Ctx, text: &str, enable: bool) -> Result<(), String> 
     if saved {
         Ok(())
     } else {
-        Err("Свой прокси включён, но не удалось сохранить адрес в настройках.".into())
+        Err(tr_raw!(
+            "Custom proxy enabled, but could not save address to settings.",
+            "Свой прокси включён, но не удалось сохранить адрес в настройках.",
+            "پروکسی شخصی فعال شد، اما ذخیره آدرس در تنظیمات ناموفق بود."
+        )
+        .into())
     }
 }
 
