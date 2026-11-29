@@ -1,52 +1,41 @@
-# AI Unlocker — Linux (бета порта)
+**[English](README.md)** | [Русский](README.ru.md) | [فارسی](README.fa.md)
 
-Разблокировка Antigravity 2.0 / IDE / CLI на Linux. Делает две вещи:
+# AI Unlocker — Linux (beta port)
 
-1. **Патч клиентских бинарников и JS** — снимает проверку eligibility.
-2. **Прокси-маршрут (обход ошибки 400 «User location is not supported»)** —
-   поднимает локальный прокси и уводит запросы к серверам Google через выход в
-   разрешённом регионе, так что серверная блокировка по региону снимается.
-   Свой VPN/прокси при этом **не нужен** — используется встроенный выход.
+Unlocks Antigravity 2.0 / IDE / CLI on Linux. Does two things:
 
-Всё работает **под обычным пользователем, без root** (sudo не спрашивается).
+1. **Client binary and JS patch** — removes the eligibility check.
+2. **Proxy route (error 400 “User location is not supported” bypass)** — starts a local proxy and routes Google server requests through an exit in an allowed region, lifting the server-side region block. Your own VPN/proxy is **not required** — the built-in exit is used.
 
-## Запуск — максимально просто
+Everything runs **as a regular user, without root** (`sudo` is not requested).
 
-1. Распакуйте архив и запустите **`bash install.sh`** под своим пользователем.
-2. Откройте **AI Unlocker** из меню приложений. Установленная копия
-   получает обновления через кнопку **«Обновить AI Unlocker»**.
-3. Нажмите **«Включить всё»**.
-4. **Закройте Antigravity полностью и откройте снова** — языковой сервер
-   подхватит прокси, и ошибка 400 уйдёт.
+## Quick start
 
-Без графического сеанса (сервер по SSH) анлокер сам откроется прямо в
-терминале. Или без архива, одной командой:
+1. Extract the archive and run **`bash install.sh`** as your regular user.
+2. Open **AI Unlocker** from your applications menu. The installed copy receives updates via the **“Update AI Unlocker”** button.
+3. Click **“Enable all”**.
+4. **Close Antigravity completely and reopen it** — the language server will pick up the proxy and error 400 will go away.
+
+Without a graphical session (a server over SSH), the unlocker automatically opens in terminal mode (TUI). Or without an archive, in one command:
 
     curl -fsSL https://raw.githubusercontent.com/confeden/Antigravity/main/tui.sh | sh
 
-## Как отключить
+## How to disable
 
-Выключите те же переключатели — «Разблокировать вход в аккаунт» вернёт файлы
-как были, «Обход ошибки 400» уберёт локальный прокси и `AG_LS_PROXY`. Вручную:
-удалить `~/.config/environment.d/ag-unlocker.conf` и
-`systemctl --user disable --now ag-unlocker-proxy`.
+Turn off the same switches — “Unlock account sign-in” restores the files as they were, and “Bypass error 400” removes the local proxy and `AG_LS_PROXY`. Manually: delete `~/.config/environment.d/ag-unlocker.conf` and run `systemctl --user disable --now ag-unlocker-proxy`.
 
-## Если установка не нашлась автоматически
+## If an installation was not found automatically
 
-Карандаш **✏** в строке нужной установки — указать путь вручную. Типичные
-места: `/opt/antigravity`, `~/.local/share/antigravity`, `~/.local/bin` (CLI).
-Snap-версия не патчится (read-only), используйте не-snap установку.
+Click the pencil icon **✏** on the row of the desired installation to specify the path manually. Typical locations: `/opt/antigravity`, `~/.local/share/antigravity`, `~/.local/bin` (CLI). Snap versions cannot be patched (read-only); use a non-snap installation.
 
-## Чего на Linux пока нет
+## What is not on Linux yet
 
-DNS-слой (правила NRPT и локальный релей на `:53`) — это Windows. На Linux
-работает патч клиента и прокси-маршрут через встроенный выход; переключатели
-DNS-части в окне ничего не поставят.
+The DNS layer (NRPT rules and local relay on `:53`) is Windows-only. On Linux, the client patch and proxy route via the built-in exit work; the DNS-part switches in the window do not install anything.
 
-## Файлы
+## Files
 
-| Файл | Что это |
+| File | Description |
 |---|---|
-| `ag_unlocker` | патчер + прокси + окно и терминальный режим (ELF x86-64, glibc 2.17+) |
-| `launch.sh` | обёртка: проверяет права на запуск; без графического сеанса — терминальный режим |
-| `install.sh` | устанавливает программу и добавляет её в меню приложений |
+| `ag_unlocker` | patcher + proxy + GUI window and terminal mode (ELF x86-64, glibc 2.17+) |
+| `launch.sh` | wrapper: checks execute permissions; without a graphical session, launches terminal mode |
+| `install.sh` | installs the program and adds it to the applications menu |

@@ -154,6 +154,10 @@ pub struct Settings {
     /// UI color theme preference (`system`, `light`, or `dark`).
     #[serde(default)]
     pub theme: ThemeMode,
+
+    /// UI language (`en`, `ru`, or `fa`).
+    #[serde(default = "crate::i18n::Language::detect_system")]
+    pub language: crate::i18n::Language,
 }
 
 impl Default for Settings {
@@ -182,6 +186,7 @@ impl Default for Settings {
             own_proxy_enabled: false,
             manual_paths: Vec::new(),
             theme: ThemeMode::System,
+            language: crate::i18n::Language::detect_system(),
         }
     }
 }

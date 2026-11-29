@@ -80,12 +80,24 @@ pub fn run(note: Option<String>) -> Result<(), String> {
         std::panic::set_hook(Box::new(|info| {
             crate::utils::message_box(
                 crate::APP_NAME,
-                &format!("Программа аварийно завершилась.\n\n{info}"),
+                &trf_raw!(
+                    "The application crashed.\n\n{}",
+                    "Программа аварийно завершилась.\n\n{}",
+                    "برنامه دچار خطای غیرمنتظره شد.\n\n{}",
+                    info
+                ),
             );
         }));
     }
 
-    let mut terminal = ratatui::try_init().map_err(|e| format!("терминал недоступен: {e}"))?;
+    let mut terminal = ratatui::try_init().map_err(|e| {
+        trf_raw!(
+            "terminal unavailable: {}",
+            "терминал недоступен: {}",
+            "ترمینال در دسترس نیست: {}",
+            e
+        )
+    })?;
     // Bracketed paste makes a pasted key one event instead of 25 keystrokes.
     // Windows' console has no such mode; there a paste arrives as keys, which
     // the key field takes just as well.
@@ -187,9 +199,10 @@ impl App {
             if crate::utils::is_admin() {
                 log.push((
                     Level::Warn,
-                    format!(
-                        "Запущено через sudo: Antigravity ищется в домашней папке root, а не {user}. \
-                         Запустите без sudo — права root не нужны."
+                    trf_raw!(
+                        "Started via sudo: Antigravity is searched in root's home folder instead of {user}. Run without sudo — root rights are not needed.",
+                        "Запущено через sudo: Antigravity ищется в домашней папке root, а не {user}. Запустите без sudo — права root не нужны.",
+                        "با sudo اجرا شده: Antigravity در پوشه root جستجو می‌شود نه {user}. بدون sudo اجرا کنید — دسترسی root لازم نیست."
                     ),
                 ));
             }
@@ -226,13 +239,16 @@ impl App {
             if dirty || drawn_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 terminal
                     .draw(|f| self.draw(f))
-                    .map_err(|e| format!("терминал: {e}"))?;
+                    .map_err(|e| trf_raw!("terminal: {e}", "терминал: {e}", "ترمینال: {e}"))?;
                 drawn_at = Some(Instant::now());
                 dirty = false;
             }
-            if event::poll(Duration::from_millis(200)).map_err(|e| format!("терминал: {e}"))?
+            if event::poll(Duration::from_millis(200))
+                .map_err(|e| trf_raw!("terminal: {e}", "терминал: {e}", "ترمینال: {e}"))?
             {
-                match event::read().map_err(|e| format!("терминал: {e}"))? {
+                match event::read()
+                    .map_err(|e| trf_raw!("terminal: {e}", "терминал: {e}", "ترمینال: {e}"))?
+                {
                     // Windows reports releases too; only a press is a keystroke.
                     TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
                     TermEvent::Paste(text) => self.on_paste(&text),
@@ -354,7 +370,14 @@ impl App {
                     None => {
                         self.input = Some(Input::Path {
                             text,
-                            error: Some("По этому пути установка Antigravity не найдена.".into()),
+                            error: Some(
+                                tr_raw!(
+                                    "No Antigravity installation found at this path.",
+                                    "По этому пути установка Antigravity не найдена.",
+                                    "نصب Antigravity در این مسیر یافت نشد."
+                                )
+                                .into(),
+                            ),
                         })
                     }
                 }
@@ -440,6 +463,16 @@ impl App {
             KeyCode::Char('a') => self.act_if_offered(Action::EnableAll),
             KeyCode::Char('r') => self.act_if_offered(Action::Repair),
             KeyCode::Char('v') => self.act_if_offered(Action::Verify),
+            KeyCode::Char('l') => {
+                let next = match crate::i18n::current() {
+                    crate::i18n::Language::En => crate::i18n::Language::Ru,
+                    crate::i18n::Language::Ru => crate::i18n::Language::Fa,
+                    crate::i18n::Language::Fa => crate::i18n::Language::En,
+                };
+                crate::i18n::set(next);
+                self.worker.send(Cmd::SetLanguage(next));
+                self.toast(next.native_name());
+            }
             KeyCode::Char('o') if crate::gui::report::ENABLED => self.save_report(),
             KeyCode::Char('x') | KeyCode::Delete => {
                 if let Some(Row::Install(i)) = row {
@@ -457,7 +490,11 @@ impl App {
 
     fn busy_refusal(&mut self) -> bool {
         if let Some(what) = self.busy.clone() {
-            self.toast(format!("Подождите — идёт: {what}"));
+            self.toast(trf_raw!(
+                "Please wait — running: {what}",
+                "Подождите — идёт: {what}",
+                "لطفاً صبر کنید — در حال انجام: {what}"
+            ));
             return true;
         }
         false
@@ -476,7 +513,11 @@ impl App {
                     .map(|s| s.get(cap).clone())
                     .unwrap_or(State::Off);
                 if let State::Blocked(why) = &state {
-                    self.toast(format!("Не включается: {why}"));
+                    self.toast(trf_raw!(
+                        "Cannot enable: {why}",
+                        "Не включается: {why}",
+                        "فعال نمی‌شود: {why}"
+                    ));
                     return;
                 }
                 if cap == Cap::OwnProxy
@@ -518,7 +559,11 @@ impl App {
                 }
                 if let Some(p) = self.status.as_ref().and_then(|s| s.providers.get(i)) {
                     if !p.available {
-                        self.toast("Свой DNS не задан — добавьте сервер в поле ниже.");
+                        self.toast(tr_raw!(
+                            "Custom DNS is not set — add a server in the field below.",
+                            "Свой DNS не задан — добавьте сервер в поле ниже.",
+                            "DNS شخصی تنظیم نشده — سروری را در فیلد پایین اضافه کنید."
+                        ));
                         return;
                     }
                     self.worker
@@ -527,16 +572,32 @@ impl App {
             }
             Row::GroupProxyOpenRoom => {
                 crate::utils::open_url("https://t.me/nova_txt/69864");
-                self.toast("Открыто в браузере: https://t.me/nova_txt/69864");
+                self.toast(tr_raw!(
+                    "Opened in browser: https://t.me/nova_txt/69864",
+                    "Открыто в браузере: https://t.me/nova_txt/69864",
+                    "در مرورگر باز شد: https://t.me/nova_txt/69864"
+                ));
             }
             Row::GroupProxyCopy => {
                 let cmd = format!("/ag+{}", crate::hwid::pc_code());
                 let message = if crate::utils::set_clipboard_text(&cmd) {
-                    "Команда скопирована — вставьте её в Telegram."
+                    tr_raw!(
+                        "Command copied — paste it into Telegram.",
+                        "Команда скопирована — вставьте её в Telegram.",
+                        "دستور کپی شد — آن را در تلگرام جای‌گذاری کنید."
+                    )
                 } else if copy_to_terminal(&cmd).is_ok() {
-                    "Если вставка не сработает, выделите команду в списке."
+                    tr_raw!(
+                        "If paste doesn't work, select the command from the list.",
+                        "Если вставка не сработает, выделите команду в списке.",
+                        "اگر جای‌گذاری کار نکرد، دستور را از فهرست انتخاب کنید."
+                    )
                 } else {
-                    "Не удалось скопировать — выделите команду в списке."
+                    tr_raw!(
+                        "Could not copy — select the command from the list.",
+                        "Не удалось скопировать — выделите команду в списке.",
+                        "کپی ناموفق بود — دستور را از فهرست انتخاب کنید."
+                    )
                 };
                 self.toast(message);
             }
@@ -572,8 +633,18 @@ impl App {
         let offered = self.facts().and_then(|f| status::headline(&f).action);
         match offered {
             Some(a) if a == action => self.act(action),
-            Some(a) => self.toast(format!("Сейчас нужно другое: {}.", a.label())),
-            None => self.toast(format!("«{}» сейчас не нужно.", action.label())),
+            Some(a) => self.toast(trf_raw!(
+                "Another action is needed now: {}.",
+                "Сейчас нужно другое: {}.",
+                "اکنون اقدام دیگری لازم است: {}.",
+                a.label()
+            )),
+            None => self.toast(trf_raw!(
+                "\"{}\" is not needed right now.",
+                "«{}» сейчас не нужно.",
+                "«{}» اکنون لازم نیست.",
+                action.label()
+            )),
         }
     }
 
@@ -590,15 +661,19 @@ impl App {
                     self.quit = true;
                     return;
                 }
-                self.toast("Права администратора не получены.");
+                self.toast(tr_raw!(
+                    "Administrator rights not granted.",
+                    "Права администратора не получены.",
+                    "دسترسی مدیر دریافت نشد."
+                ));
             }
-            // Opened, and also shown: a terminal with no desktop behind it has
-            // no browser to open, and the link is then copied from here.
             Action::Verify => {
                 if let Some((_, url)) = self.facts().and_then(|f| f.verify) {
                     crate::utils::open_url_as_user(&url);
-                    self.toast(format!(
-                        "Если браузер не открылся, откройте ссылку вручную: {url}"
+                    self.toast(trf_raw!(
+                        "If the browser didn't open, open the link manually: {url}",
+                        "Если браузер не открылся, откройте ссылку вручную: {url}",
+                        "اگر مرورگر باز نشد، پیوند را دستی باز کنید: {url}"
                     ));
                 }
             }
@@ -619,7 +694,11 @@ impl App {
                 let p = p.clone();
                 self.worker.send(Cmd::ForgetPath(p));
             }
-            _ => self.toast("Убрать можно только путь, указанный вручную."),
+            _ => self.toast(tr_raw!(
+                "Only manually added paths can be removed.",
+                "Убрать можно только путь, указанный вручную.",
+                "فقط مسیرهای اضافه‌شده به‌صورت دستی قابل حذف هستند."
+            )),
         }
     }
 
@@ -675,19 +754,30 @@ impl App {
             });
         let copied = copy_out(&text);
         let msg = match (saved, copied) {
-            (Some(path), Copied::Clipboard) => {
-                format!("Отчёт сохранён: {} (и скопирован)", path.display())
-            }
-            (Some(path), Copied::Terminal) => format!(
-                "Отчёт сохранён: {} (и передан терминалу для буфера обмена)",
+            (Some(path), Copied::Clipboard) => trf_raw!(
+                "Report saved: {} (and copied)",
+                "Отчёт сохранён: {} (и скопирован)",
+                "گزارش ذخیره شد: {} (و کپی شد)",
                 path.display()
             ),
-            (None, Copied::Clipboard) => {
-                "Файл сохранить не удалось — отчёт скопирован в буфер обмена.".to_string()
-            }
-            (None, Copied::Terminal) => {
-                "Файл сохранить не удалось — отчёт передан терминалу для буфера обмена.".to_string()
-            }
+            (Some(path), Copied::Terminal) => trf_raw!(
+                "Report saved: {} (and sent to terminal clipboard)",
+                "Отчёт сохранён: {} (и передан терминалу для буфера обмена)",
+                "گزارش ذخیره شد: {} (و به کلیپ‌بورد ترمینال ارسال شد)",
+                path.display()
+            ),
+            (None, Copied::Clipboard) => tr_raw!(
+                "Could not save file — report copied to clipboard.",
+                "Файл сохранить не удалось — отчёт скопирован в буфер обмена.",
+                "ذخیره فایل ممکن نشد — گزارش در کلیپ‌بورد کپی شد."
+            )
+            .to_string(),
+            (None, Copied::Terminal) => tr_raw!(
+                "Could not save file — report sent to terminal clipboard.",
+                "Файл сохранить не удалось — отчёт передан терминалу для буфера обмена.",
+                "ذخیره فایل ممکن نشد — گزارش به کلیپ‌بورد ترمینال ارسال شد."
+            )
+            .to_string(),
         };
         self.toast(msg);
     }
@@ -735,7 +825,7 @@ impl App {
         match row {
             Row::Action(a) => format!("Enter — {}.", a.label()),
             Row::Cap(cap) => status::switch_text(cap).1.to_string(),
-            Row::Bypass => status::BYPASS_TEXT.1.to_string(),
+            Row::Bypass => status::bypass_text().1.to_string(),
             Row::Install(i) => {
                 let manual = self
                     .status
@@ -743,28 +833,78 @@ impl App {
                     .and_then(|s| s.installs.get(i))
                     .is_some_and(|r| r.manual);
                 let full = self.install_path(i).unwrap_or_default();
-                let mut s = "Enter — указать путь вручную".to_string();
+                let mut s = tr_raw!(
+                    "Enter — specify path manually",
+                    "Enter — указать путь вручную",
+                    "Enter — تعیین دستی مسیر"
+                )
+                .to_string();
                 if manual {
-                    s.push_str(", x — убрать указанный путь");
+                    s.push_str(tr_raw!(
+                        ", x — remove manual path",
+                        ", x — убрать указанный путь",
+                        "، x — حذف مسیر دستی"
+                    ));
                 }
                 if !full.is_empty() {
                     s.push_str(&format!(". {full}"));
                 }
                 s
             }
-            Row::Advanced => "Детали обхода: DNS-серверы, прокси, выходы.".into(),
-            Row::Provider(_) => "Пробел — включить или выключить сервер, +/- — выше или ниже в списке.".into(),
-            Row::GroupProxyText => "Команда для Telegram и состояние ключа.".into(),
-            Row::GroupProxyOpenRoom => "Открыть Telegram-комнату для получения ключа.".into(),
-            Row::GroupProxyCopy => "Скопировать команду для получения ключа.".into(),
-            Row::GroupProxyPaste => "Вставить полученный ключ (из буфера обмена или в поле ввода).".into(),
-            Row::CustomDnsText => "Enter — задать свой DNS: IPv4, https://… (DoH) или tls://… (DoT) через пробел.".into(),
-            Row::OwnProxyText => {
-                "Enter — изменить адрес: логин:пароль@адрес:порт (или адрес:порт без пароля).".into()
-            }
-            Row::Report => {
-                "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом для группы.".into()
-            }
+            Row::Advanced => tr_raw!(
+                "Bypass details: DNS servers, proxies, exits.",
+                "Детали обхода: DNS-серверы, прокси, выходы.",
+                "جزئیات دور زدن: سرورهای DNS، پروکسی‌ها، خروجی‌ها."
+            )
+            .into(),
+            Row::Provider(_) => tr_raw!(
+                "Space — enable/disable server, +/- — move up/down in list.",
+                "Пробел — включить или выключить сервер, +/- — выше или ниже в списке.",
+                "Space — فعال/غیرفعال کردن سرور، +/- — جابه‌جایی در فهرست."
+            )
+            .into(),
+            Row::GroupProxyText => tr_raw!(
+                "Telegram command and key status.",
+                "Команда для Telegram и состояние ключа.",
+                "دستور تلگرام و وضعیت کلید."
+            )
+            .into(),
+            Row::GroupProxyOpenRoom => tr_raw!(
+                "Open Telegram room to get a key.",
+                "Открыть Telegram-комнату для получения ключа.",
+                "باز کردن گروه تلگرام برای دریافت کلید."
+            )
+            .into(),
+            Row::GroupProxyCopy => tr_raw!(
+                "Copy command to get a key.",
+                "Скопировать команду для получения ключа.",
+                "کپی دستور برای دریافت کلید."
+            )
+            .into(),
+            Row::GroupProxyPaste => tr_raw!(
+                "Paste received key (from clipboard or input field).",
+                "Вставить полученный ключ (из буфера обмена или в поле ввода).",
+                "جای‌گذاری کلید دریافت‌شده (از کلیپ‌بورد یا فیلد ورودی)."
+            )
+            .into(),
+            Row::CustomDnsText => tr_raw!(
+                "Enter — set custom DNS: IPv4, https://… (DoH) or tls://… (DoT) space-separated.",
+                "Enter — задать свой DNS: IPv4, https://… (DoH) или tls://… (DoT) через пробел.",
+                "Enter — تنظیم DNS شخصی: IPv4، https://… (DoH) یا tls://… (DoT) با فاصله."
+            )
+            .into(),
+            Row::OwnProxyText => tr_raw!(
+                "Enter — change address: user:pass@host:port (or host:port without password).",
+                "Enter — изменить адрес: логин:пароль@адрес:порт (или адрес:порт без пароля).",
+                "Enter — تغییر آدرس: user:pass@host:port (یا host:port بدون رمز)."
+            )
+            .into(),
+            Row::Report => tr_raw!(
+                "Everything needed to see why Antigravity is or isn't replying — in one text for the group.",
+                "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом для группы.",
+                "همه اطلاعات لازم برای بررسی وضعیت Antigravity — در یک متن برای گروه."
+            )
+            .into(),
         }
     }
 
@@ -794,7 +934,7 @@ impl App {
             Row::Bypass => {
                 let on = self.status.as_ref().is_some_and(|s| s.bypass_on());
                 let state = if on { State::On } else { State::Off };
-                switch_line("", status::BYPASS_TEXT.0, &state, busy, width)
+                switch_line("", status::bypass_text().0, &state, busy, width)
             }
             Row::Install(i) => {
                 let Some(r) = self.status.as_ref().and_then(|s| s.installs.get(i)) else {
@@ -804,7 +944,12 @@ impl App {
                     (None, _) => (
                         "○",
                         Color::DarkGray,
-                        "не найдено — Enter: указать путь".to_string(),
+                        tr_raw!(
+                            "not found — Enter: specify path",
+                            "не найдено — Enter: указать путь",
+                            "یافت نشد — Enter: تعیین مسیر"
+                        )
+                        .to_string(),
                     ),
                     (Some(p), patched) => (
                         "●",
@@ -817,9 +962,11 @@ impl App {
                     ),
                 };
                 let tail = match (&r.path, r.patched) {
-                    (Some(_), Some(true)) => " · пропатчен",
-                    (Some(_), Some(false)) => " · не пропатчен",
-                    (Some(_), None) => " · проверяю…",
+                    (Some(_), Some(true)) => tr_raw!(" · patched", " · пропатчен", " · پچ شده"),
+                    (Some(_), Some(false)) => {
+                        tr_raw!(" · not patched", " · не пропатчен", " · پچ نشده")
+                    }
+                    (Some(_), None) => tr_raw!(" · checking…", " · проверяю…", " · در حال بررسی…"),
                     (None, _) => "",
                 };
                 ListItem::new(Line::from(vec![
@@ -831,8 +978,10 @@ impl App {
                 ]))
             }
             Row::Advanced => ListItem::new(Line::styled(
-                format!(
+                trf_raw!(
+                    "{} Advanced settings",
                     "{} Настройки для опытных",
+                    "{} تنظیمات پیشرفته",
                     if self.advanced { "▾" } else { "▸" }
                 ),
                 Style::new().fg(Color::Gray),
@@ -848,14 +997,22 @@ impl App {
             Row::GroupProxyText => {
                 let pc = crate::hwid::pc_code();
                 let key_text = if crate::settings::group_key().is_empty() {
-                    "ключа нет"
+                    tr_raw!("no key", "ключа нет", "کلید ندارد")
                 } else if crate::group::key_rejected() {
-                    "код перестал работать - получите новый в группе"
+                    tr_raw!(
+                        "code stopped working — get a new one in the group",
+                        "код перестал работать - получите новый в группе",
+                        "کد از کار افتاده — کد جدید از گروه بگیرید"
+                    )
                 } else {
-                    "ключ есть"
+                    tr_raw!("key present", "ключ есть", "کلید موجود است")
                 };
                 ListItem::new(Line::from(vec![
-                    Span::raw("      Команда: "),
+                    Span::raw(tr_raw!(
+                        "      Command: ",
+                        "      Команда: ",
+                        "      دستور: "
+                    )),
                     Span::styled(
                         format!("/ag+{pc} - {key_text}"),
                         Style::new().fg(Color::Gray),
@@ -863,44 +1020,68 @@ impl App {
                 ]))
             }
             Row::GroupProxyOpenRoom => ListItem::new(Line::from(vec![Span::styled(
-                "      > Открыть комнату группы",
+                tr_raw!(
+                    "      > Open group room",
+                    "      > Открыть комнату группы",
+                    "      > باز کردن گروه"
+                ),
                 Style::new().fg(Color::Cyan),
             )])),
             Row::GroupProxyCopy => ListItem::new(Line::from(vec![Span::styled(
-                "      > Скопировать команду",
+                tr_raw!(
+                    "      > Copy command",
+                    "      > Скопировать команду",
+                    "      > کپی دستور"
+                ),
                 Style::new().fg(Color::Cyan),
             )])),
             Row::GroupProxyPaste => ListItem::new(Line::from(vec![Span::styled(
-                "      > Вставить ключ из буфера",
+                tr_raw!(
+                    "      > Paste key from clipboard",
+                    "      > Вставить ключ из буфера",
+                    "      > جای‌گذاری کلید از کلیپ‌بورد"
+                ),
                 Style::new().fg(Color::Cyan),
             )])),
             Row::CustomDnsText => {
                 let text = self.custom_dns_text();
                 let shown = if text.is_empty() {
-                    "не задан".to_string()
+                    tr_raw!("not set", "не задан", "تنظیم نشده").to_string()
                 } else {
                     text
                 };
                 ListItem::new(Line::from(vec![
-                    Span::raw("      Свой DNS: "),
+                    Span::raw(tr_raw!(
+                        "      Custom DNS: ",
+                        "      Свой DNS: ",
+                        "      DNS شخصی: "
+                    )),
                     Span::styled(shown, Style::new().fg(Color::Gray)),
                 ]))
             }
             Row::OwnProxyText => {
                 let text = self.own_proxy_text();
                 let shown = if text.is_empty() {
-                    "не задан".to_string()
+                    tr_raw!("not set", "не задан", "تنظیم نشده").to_string()
                 } else {
                     text
                 };
                 ListItem::new(Line::from(vec![
-                    Span::raw("      Адрес прокси: "),
+                    Span::raw(tr_raw!(
+                        "      Proxy address: ",
+                        "      Адрес прокси: ",
+                        "      آدرس پروکسی: "
+                    )),
                     Span::styled(shown, Style::new().fg(Color::Gray)),
                 ]))
             }
             Row::Report => ListItem::new(Line::from(vec![
                 Span::styled("⎘ ", Style::new().fg(Color::Cyan)),
-                Span::raw("Сохранить отчёт"),
+                Span::raw(tr_raw!(
+                    "Save report",
+                    "Сохранить отчёт",
+                    "ذخیره گزارش"
+                )),
             ])),
         }
     }
@@ -913,9 +1094,12 @@ impl App {
         let area = f.area();
         if area.width < MIN_W || area.height < MIN_H {
             f.render_widget(
-                Paragraph::new(format!(
+                Paragraph::new(trf_raw!(
+                    "Terminal window is too small: need at least {MIN_W}×{MIN_H} (currently {}×{}).",
                     "Окно терминала слишком маленькое: нужно хотя бы {MIN_W}×{MIN_H} (сейчас {}×{}).",
-                    area.width, area.height
+                    "پنجره ترمینال بسیار کوچک است: حداقل {MIN_W}×{MIN_H} لازم است (اکنون {}×{}).",
+                    area.width,
+                    area.height
                 ))
                 .wrap(Wrap { trim: true }),
                 area,
@@ -932,8 +1116,10 @@ impl App {
         )];
         if let Some(rel) = &self.update {
             spans.push(Span::styled(
-                format!(
+                trf_raw!(
+                    " ⬆ new version {}: {} ",
                     " ⬆ новая версия {}: {} ",
+                    " ⬆ نسخه جدید {}: {} ",
                     rel.display_version(),
                     update::RELEASES_LATEST_URL
                 ),
@@ -954,8 +1140,9 @@ impl App {
             None => 3,
         }
         .min(area.height / 3);
+        let vpn_notice = status::vpn_traffic_notice();
         let vpn_h = if facts.as_ref().is_some_and(|f| f.relay_uses_vpn) {
-            wrapped_height(status::VPN_TRAFFIC_NOTICE, area.width)
+            wrapped_height(vpn_notice.as_ref(), area.width)
         } else {
             0
         };
@@ -976,7 +1163,7 @@ impl App {
         self.draw_card(f, card, headline.as_ref());
         if vpn_h != 0 {
             f.render_widget(
-                Paragraph::new(status::VPN_TRAFFIC_NOTICE)
+                Paragraph::new(vpn_notice.as_ref())
                     .style(Style::new().fg(Color::Yellow))
                     .wrap(Wrap { trim: true }),
                 vpn,
@@ -1012,7 +1199,12 @@ impl App {
     fn draw_card(&self, f: &mut Frame, area: Rect, headline: Option<&status::Headline>) {
         let Some(h) = headline else {
             f.render_widget(
-                Paragraph::new("Проверяю систему…").block(Block::new().borders(Borders::ALL)),
+                Paragraph::new(tr_raw!(
+                    "Checking system…",
+                    "Проверяю систему…",
+                    "در حال بررسی سیستم…"
+                ))
+                .block(Block::new().borders(Borders::ALL)),
                 area,
             );
             return;
@@ -1049,7 +1241,10 @@ impl App {
     fn draw_journal(&self, f: &mut Frame, area: Rect) {
         let block = Block::new()
             .borders(Borders::TOP)
-            .title(Span::styled(" Журнал ", Style::new().fg(Color::Gray)))
+            .title(Span::styled(
+                tr_raw!(" Log ", " Журнал ", " گزارش "),
+                Style::new().fg(Color::Gray),
+            ))
             .border_style(Style::new().fg(Color::DarkGray));
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -1092,17 +1287,29 @@ impl App {
             self.toast = None;
         }
         let offered = match self.facts().and_then(|f| status::headline(&f).action) {
-            Some(Action::EnableAll) => " · a — включить всё",
-            Some(Action::Repair) => " · r — починить",
-            Some(Action::Verify) => " · v — пройти верификацию",
+            Some(Action::EnableAll) => tr_raw!(
+                " · a — enable all",
+                " · a — включить всё",
+                " · a — فعال‌سازی همه"
+            ),
+            Some(Action::Repair) => tr_raw!(" · r — repair", " · r — починить", " · r — تعمیر"),
+            Some(Action::Verify) => tr_raw!(
+                " · v — verify",
+                " · v — пройти верификацию",
+                " · v — تأیید هویت"
+            ),
             _ => "",
         };
         let report = if crate::gui::report::ENABLED {
-            " · o — отчёт"
+            tr_raw!(" · o — report", " · o — отчёт", " · o — گزارش")
         } else {
             ""
         };
-        let keys = format!("↑↓ выбор · Пробел/Enter — вкл/выкл{offered}{report} · q — выход");
+        let keys = trf_raw!(
+            "↑↓ select · Space/Enter — toggle{offered}{report} · l — lang · q — quit",
+            "↑↓ выбор · Пробел/Enter — вкл/выкл{offered}{report} · l — язык · q — выход",
+            "↑↓ انتخاب · Space/Enter — تغییر{offered}{report} · l — زبان · q — خروج"
+        );
         f.render_widget(
             Paragraph::new(keys).style(Style::new().fg(Color::DarkGray)),
             area,
@@ -1112,28 +1319,42 @@ impl App {
     fn draw_input(&self, f: &mut Frame, area: Rect) {
         let (title, hint, text, error) = match &self.input {
             Some(Input::Path { text, error }) => (
-                " Путь к Antigravity ",
-                "Папка установки Antigravity, IDE или CLI. Можно указать вложенную — корень будет найден сам.",
+                tr_raw!(" Antigravity path ", " Путь к Antigravity ", " مسیر Antigravity "),
+                tr_raw!(
+                    "Antigravity, IDE, or CLI installation folder. You can select a subfolder — the root will be found automatically.",
+                    "Папка установки Antigravity, IDE или CLI. Можно указать вложенную — корень будет найден сам.",
+                    "پوشه نصب Antigravity، IDE یا CLI. می‌توانید زیرپوشه را هم انتخاب کنید — ریشه خودکار پیدا می‌شود."
+                ),
                 text,
                 error.as_deref(),
             ),
             Some(Input::CustomDns { text }) => (
-                " Свой DNS ",
-                "IPv4-адреса DNS-серверов через пробел. Сервер участвует в пуле наравне с остальными, ответ сверяется с эталонным. Пустая строка — убрать.",
+                tr_raw!(" Custom DNS ", " Свой DNS ", " DNS شخصی "),
+                tr_raw!(
+                    "IPv4 DNS server addresses separated by spaces. Joins the pool and is verified against the reference resolver. Empty line to remove.",
+                    "IPv4-адреса DNS-серверов через пробел. Сервер участвует в пуле наравне с остальными, ответ сверяется с эталонным. Пустая строка — убрать.",
+                    "آدرس‌های IPv4 سرورهای DNS با فاصله. در استخر DNS بررسی می‌شوند. خط خالی برای حذف."
+                ),
                 text,
                 None,
             ),
             Some(Input::OwnProxy { text }) => (
-                " Свой HTTP-прокси ",
-                "Формат: логин:пароль@адрес:порт — или просто адрес:порт, если пароля нет. \
-                 Например ivan:secret@203.0.113.9:3128. Только HTTP-прокси. \
-                 Пустая строка — убрать прокси.",
+                tr_raw!(" Custom HTTP proxy ", " Свой HTTP-прокси ", " پروکسی HTTP شخصی "),
+                tr_raw!(
+                    "Format: user:pass@host:port — or host:port if no password (e.g. user:secret@203.0.113.9:3128). HTTP proxy only. Empty line to remove.",
+                    "Формат: логин:пароль@адрес:порт — или просто адрес:порт, если пароля нет. Например ivan:secret@203.0.113.9:3128. Только HTTP-прокси. Пустая строка — убрать прокси.",
+                    "قالب: user:pass@host:port — یا host:port بدون رمز (مثلاً user:secret@203.0.113.9:3128). فقط پروکسی HTTP. خط خالی برای حذف."
+                ),
                 text,
                 None,
             ),
             Some(Input::GroupKey { text }) => (
-                " Ключ группового прокси ",
-                "Буфер обмена недоступен или пуст. Вставьте ключ сюда (Ctrl+Shift+V или правая кнопка мыши в терминале) или наберите его.",
+                tr_raw!(" Group proxy key ", " Ключ группового прокси ", " کلید پروکسی گروه "),
+                tr_raw!(
+                    "Clipboard is unavailable or empty. Paste the key here (Ctrl+Shift+V or right-click in terminal) or type it.",
+                    "Буфер обмена недоступен или пуст. Вставьте ключ сюда (Ctrl+Shift+V или правая кнопка мыши в терминале) или наберите его.",
+                    "کلیپ‌بورد در دسترس نیست یا خالی است. کلید را اینجا جای‌گذاری (Ctrl+Shift+V یا راست‌کلیک) یا تایپ کنید."
+                ),
                 text,
                 None,
             ),

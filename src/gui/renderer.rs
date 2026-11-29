@@ -82,7 +82,11 @@ impl Kind {
             #[cfg(windows)]
             Kind::Dx12 => "DirectX 12",
             #[cfg(windows)]
-            Kind::Warp => "DirectX 12 (программный)",
+            Kind::Warp => tr_raw!(
+                "DirectX 12 (software)",
+                "DirectX 12 (программный)",
+                "DirectX 12 (نرم‌افزاری)"
+            ),
             #[cfg(not(windows))]
             Kind::Wgpu => "Vulkan/GL",
             Kind::Gl => "OpenGL",
@@ -129,7 +133,12 @@ impl Kind {
                         })
                         .cloned()
                         .ok_or_else(|| {
-                            "программный адаптер DirectX 12 (WARP) не найден".to_string()
+                            tr_raw!(
+                                "DirectX 12 software adapter (WARP) not found",
+                                "программный адаптер DirectX 12 (WARP) не найден",
+                                "آداپتور نرم‌افزاری DirectX 12 (WARP) یافت نشد"
+                            )
+                            .to_string()
                         })
                 }));
             }
@@ -308,7 +317,12 @@ pub fn install() {
         }
         crate::utils::message_box(
             crate::APP_NAME,
-            &format!("Программа аварийно завершилась.\n\n{what}"),
+            &trf_raw!(
+                "The application crashed.\n\n{}",
+                "Программа аварийно завершилась.\n\n{}",
+                "برنامه دچار خطای غیرمنتظره شد.\n\n{}",
+                what
+            ),
         );
     }));
 }

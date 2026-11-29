@@ -88,12 +88,12 @@ impl Kind {
     /// (I46).
     pub fn label(self) -> &'static str {
         match self {
-            Kind::Own => "свой прокси",
-            Kind::Group => "прокси из группы",
-            Kind::Exits => "встроенный выход",
-            Kind::Relay => "резервный релей",
-            Kind::Direct => "напрямую",
-            Kind::Vpn => "через ваш VPN",
+            Kind::Own => tr_raw!("custom proxy", "свой прокси", "پروکسی شخصی"),
+            Kind::Group => tr_raw!("group proxy", "прокси из группы", "پروکسی گروه"),
+            Kind::Exits => tr_raw!("built-in exit", "встроенный выход", "خروجی داخلی"),
+            Kind::Relay => tr_raw!("backup relay", "резервный релей", "رله پشتیبان"),
+            Kind::Direct => tr_raw!("direct", "напрямую", "مستقیم"),
+            Kind::Vpn => tr_raw!("via your VPN", "через ваш VPN", "از طریق VPN شما"),
         }
     }
 }
