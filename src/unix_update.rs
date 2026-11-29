@@ -16,6 +16,19 @@ const PLATFORM: &str = "linux";
 const INSTALLER: &str = "Установить.command";
 #[cfg(not(target_os = "macos"))]
 const INSTALLER: &str = "install.sh";
+#[cfg(target_os = "macos")]
+const PAYLOAD_EXE: &str = "AI Unlocker.app/Contents/MacOS/ag_unlocker";
+#[cfg(not(target_os = "macos"))]
+const PAYLOAD_EXE: &str = "ag_unlocker";
+#[cfg(target_os = "macos")]
+const REQUIRED_PAYLOAD_FILES: &[&str] = &[
+    PAYLOAD_EXE,
+    "AI Unlocker.app/Contents/Info.plist",
+    "AI Unlocker.app/Contents/_CodeSignature/CodeResources",
+    INSTALLER,
+];
+#[cfg(not(target_os = "macos"))]
+const REQUIRED_PAYLOAD_FILES: &[&str] = &[PAYLOAD_EXE, INSTALLER];
 
 fn install_parent() -> Option<PathBuf> {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
@@ -174,13 +187,13 @@ pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
         Duration::from_secs(45),
     )?;
     let payload = prepared.staging.join(&prepared.bundle);
-    for name in ["ag_unlocker", INSTALLER] {
+    for name in REQUIRED_PAYLOAD_FILES {
         if !fs::symlink_metadata(payload.join(name)).is_ok_and(|meta| meta.is_file()) {
             return Err(format!("В установщике отсутствует {name}"));
         }
     }
     let output = crate::utils::bounded_output(
-        Command::new(payload.join("ag_unlocker")).arg("--version"),
+        Command::new(payload.join(PAYLOAD_EXE)).arg("--version"),
         Duration::from_secs(10),
     )
     .ok_or("Не удалось запустить новую версию. Проверьте архитектуру и права на запуск.")?;

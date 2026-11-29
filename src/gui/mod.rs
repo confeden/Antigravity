@@ -27,6 +27,7 @@ use crate::settings::Settings;
 use crate::update::{self, ReleaseInfo};
 
 pub const TELEGRAM_GROUP_URL: &str = "https://t.me/nova_txt";
+pub const TELEGRAM_KEYS_URL: &str = "https://t.me/nova_txt/69864";
 pub const DONATE_URL: &str = "https://nova.gratis/donate/";
 
 const WIN_W: f32 = 940.0;

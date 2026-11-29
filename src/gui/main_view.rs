@@ -4,7 +4,7 @@ use eframe::egui;
 use std::time::{Duration, Instant};
 
 use super::status::{self, Action, Tone};
-use super::{theme, widgets, App, DONATE_URL, TELEGRAM_GROUP_URL};
+use super::{theme, widgets, App, DONATE_URL, TELEGRAM_GROUP_URL, TELEGRAM_KEYS_URL};
 use crate::ops::{Cap, Cmd, InstallRow, Level, State};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
@@ -62,6 +62,8 @@ pub(super) struct ViewState {
     focus_setup: bool,
     saving_proxy: Option<Cap>,
     proxy_saved: Option<(Cap, Result<(), String>)>,
+    free_cmd_copied: bool,
+    relay_path_copied: Option<Instant>,
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
     product_icons: std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
@@ -239,11 +241,30 @@ fn page_content(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+fn license_header(ui: &mut egui::Ui, label: &str, active: bool) {
+    let colors = theme::palette(ui);
+    let (fill, ink, pad_x) = if active {
+        (colors.soft, colors.accent_text, 7)
+    } else {
+        (egui::Color32::TRANSPARENT, colors.text, 0)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(pad_x, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(label).strong().color(ink));
+        });
+}
+
 fn license(app: &mut App, ui: &mut egui::Ui) {
     let paid = crate::paid::enabled();
     let colors = theme::palette(ui);
     let group = app.status.as_ref().map(|status| status.group_proxy.clone());
     let saved = proxy_configured(app, Cap::GroupProxy);
+    let free_rejected = saved && matches!(group.as_ref(), Some(State::Partial(_)));
+    let free_active = saved && !free_rejected;
+    #[cfg(windows)]
     let found_paid: Vec<crate::paid::PaidApp> = app
         .status
         .as_ref()
@@ -260,108 +281,224 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
     egui::Frame::new()
         .fill(colors.card)
         .corner_radius(egui::CornerRadius::same(theme::RADIUS))
-        .inner_margin(egui::Margin::symmetric(14, 7))
+        .inner_margin(egui::Margin::symmetric(14, 6))
         .stroke(egui::Stroke::new(1.0, colors.line))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.strong("Лицензия AI Unlocker:");
-                if paid {
-                    widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
-                } else {
-                    widgets::badge(ui, "FREE", colors.chrome, colors.muted);
-                }
-                if paid {
-                    #[cfg(windows)]
-                    let (color, msg) =
-                        if app.paid_activation.checked_once() && !app.paid_activation.eligible() {
-                            (
-                                colors.bad,
-                                app.paid_activation
-                                    .reason()
-                                    .and_then(crate::paid::LicenseReason::user_message)
-                                    .unwrap_or("Лицензия PAID неактивна или отозвана — отключите PAID")
-                                    .to_string(),
-                            )
-                        } else if let Some(until) = app.paid_activation.expires_at() {
-                            (
-                                colors.ok,
-                                format!(
-                                    "Лицензия действует до {}",
-                                    crate::paid::format_moscow_expiry(until)
-                                ),
-                            )
-                        } else if app.paid_activation.license_started() {
-                            (colors.ok, "Лицензия действует".to_string())
-                        } else {
-                            (colors.ok, "Маршрутизация PAID включена".to_string())
-                        };
-                    #[cfg(not(windows))]
-                    let (color, msg) = (colors.ok, "Маршрутизация PAID включена".to_string());
-                    ui.add(egui::Label::new(egui::RichText::new(msg).color(color)).wrap());
-                } else {
-                    #[cfg(windows)]
-                    let paid_eligible = app.paid_activation.eligible();
-                    #[cfg(not(windows))]
-                    let paid_eligible = false;
-                    #[cfg(windows)]
-                    let has_device = app.paid_activation.has_device();
-                    #[cfg(not(windows))]
-                    let has_device = false;
-                    #[cfg(windows)]
-                    let paid_reason = app
-                        .paid_activation
-                        .reason()
-                        .and_then(crate::paid::LicenseReason::user_message);
-                    #[cfg(not(windows))]
-                    let paid_reason: Option<&str> = None;
-
-                    if paid_eligible {
-                        #[cfg(windows)]
-                        let msg = if let Some(until) = app.paid_activation.expires_at() {
-                            format!(
-                                "Лицензия PAID выдана, не включена · до {}",
-                                crate::paid::format_moscow_expiry(until)
-                            )
-                        } else {
-                            "Лицензия PAID выдана, не включена".into()
-                        };
-                        #[cfg(not(windows))]
-                        let msg = "Лицензия PAID выдана, не включена".to_string();
-                        ui.colored_label(colors.ok, msg);
-                    } else if let Some(msg) = paid_reason {
-                        ui.add(egui::Label::new(egui::RichText::new(msg).color(colors.bad)).wrap());
-                    } else if saved {
-                        match group {
-                            Some(State::Partial(_)) => {
-                                ui.colored_label(colors.bad, "Код FREE отклонён");
-                            }
-                            Some(state) if state.is_on() => {
-                                ui.colored_label(colors.ok, "Бессрочный код активен");
-                            }
-                            _ => {
-                                ui.label(
-                                    egui::RichText::new("Код FREE сохранён")
-                                        .color(colors.muted),
-                                );
-                            }
-                        }
-                    } else if has_device {
-                        ui.label(
-                            egui::RichText::new("Ожидается выдача PAID")
-                                .color(colors.muted),
-                        );
-                    }
-                }
-            });
-
             #[cfg(windows)]
             {
-                ui.add_space(4.0);
-                app.paid_activation.view_compact(ui, &found_paid);
+                let total_w = ui.available_width();
+                let gap = 16.0;
+                let item_gap = ui.spacing().item_spacing.x;
+                let spacer = (gap - item_gap).max(0.0);
+                let left_w = ((total_w - gap) * 0.5).floor().max(200.0);
+                let right_w = (total_w - gap - left_w).max(200.0);
+                let painter = ui.painter().clone();
+                let (left_rect, right_rect) = ui
+                    .horizontal_top(|ui| {
+                        let left_rect = ui
+                            .allocate_ui_with_layout(
+                                egui::vec2(left_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_min_width(left_w);
+                                    ui.set_max_width(left_w);
+                                    free_license_block(app, ui, free_active, free_rejected);
+                                },
+                            )
+                            .response
+                            .rect;
+                        ui.add_space(spacer);
+                        let right_rect = ui
+                            .allocate_ui_with_layout(
+                                egui::vec2(right_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_min_width(right_w);
+                                    ui.set_max_width(right_w);
+                                    paid_license_block(app, ui, paid, &found_paid);
+                                },
+                            )
+                            .response
+                            .rect;
+                        (left_rect, right_rect)
+                    })
+                    .inner;
+                let divider_x = (left_rect.right() + right_rect.left()) / 2.0;
+                let top = left_rect.top().min(right_rect.top());
+                let bottom = left_rect.bottom().max(right_rect.bottom());
+                painter.vline(
+                    divider_x,
+                    top..=bottom,
+                    egui::Stroke::new(1.0, colors.line),
+                );
+            }
+            #[cfg(not(windows))]
+            let _ = paid;
+            #[cfg(not(windows))]
+            free_license_block(app, ui, free_active, free_rejected);
+
+            if !free_active {
+                let free_msg = match &app.main_view.proxy_saved {
+                    Some((Cap::GroupProxy, Err(error))) => Some((colors.bad, error.as_str())),
+                    _ if app.main_view.free_cmd_copied => Some((
+                        colors.ok,
+                        "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу.",
+                    )),
+                    _ => None,
+                };
+                if let Some((color, text)) = free_msg {
+                    ui.add_space(3.0);
+                    ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap());
+                }
             }
         });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
+}
+
+fn free_license_block(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    free_active: bool,
+    free_rejected: bool,
+) {
+    let colors = theme::palette(ui);
+    license_header(ui, "FREE", free_active);
+    ui.add_space(3.0);
+    if free_active {
+        ui.colored_label(colors.ok, "Лицензия FREE: активна");
+        return;
+    }
+
+    if free_rejected {
+        ui.colored_label(colors.bad, "Код FREE отклонён");
+        ui.add_space(2.0);
+    }
+
+    let enabled = !app.is_busy() && app.main_view.saving_proxy.is_none();
+    let mut enter = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .add_enabled(enabled, egui::Button::new("Получить FREE"))
+            .on_hover_text(
+                "Получить лицензию FREE: скопировать команду для бота и открыть Telegram-группу",
+            )
+            .clicked()
+        {
+            let command = format!("/ag+{}", crate::hwid::pc_code());
+            if !crate::utils::set_clipboard_text(&command) {
+                ui.ctx().copy_text(command);
+            }
+            crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
+            app.main_view.free_cmd_copied = true;
+            if app
+                .main_view
+                .proxy_saved
+                .as_ref()
+                .is_some_and(|(cap, _)| *cap == Cap::GroupProxy)
+            {
+                app.main_view.proxy_saved = None;
+            }
+        }
+        let field = egui::TextEdit::singleline(&mut app.group_key_input)
+            .hint_text("вставьте код из ТГ")
+            .desired_width(ui.available_width().max(100.0))
+            .margin(egui::Margin::symmetric(7, 3))
+            .background_color(colors.sunken);
+        let response = ui
+            .add_enabled(enabled, field)
+            .on_hover_text("Вставьте код из Telegram. Правый клик — вставить из буфера");
+        if response.secondary_clicked() && enabled {
+            if let Some(text) = crate::utils::clipboard_text() {
+                app.group_key_input = text.trim().to_string();
+            }
+        }
+        enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    });
+    ui.add_space(3.0);
+    let can_activate = enabled && !app.group_key_input.trim().is_empty();
+    let clicked = ui
+        .add_enabled(can_activate, egui::Button::new("Активировать лицензию"))
+        .clicked();
+    if clicked || (can_activate && enter) {
+        let text = app.group_key_input.trim().to_string();
+        app.main_view.saving_proxy = Some(Cap::GroupProxy);
+        app.main_view.proxy_saved = None;
+        app.main_view.free_cmd_copied = false;
+        app.worker.send(Cmd::SetGroupKey { text, enable: true });
+    }
+}
+
+#[cfg(windows)]
+fn paid_license_block(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    paid: bool,
+    found_paid: &[crate::paid::PaidApp],
+) {
+    let colors = theme::palette(ui);
+    let paid_active =
+        paid && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
+    license_header(ui, "PAID", paid_active);
+    ui.add_space(3.0);
+    app.paid_activation.view_compact(ui, found_paid);
+    if let Some((color, text)) = paid_status_line(app, colors, paid) {
+        ui.add_space(3.0);
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap());
+    }
+}
+
+#[cfg(windows)]
+fn paid_status_line(
+    app: &App,
+    colors: &theme::Palette,
+    paid: bool,
+) -> Option<(egui::Color32, String)> {
+    if paid {
+        if app.paid_activation.checked_once() && !app.paid_activation.eligible() {
+            Some((
+                colors.bad,
+                app.paid_activation
+                    .reason()
+                    .and_then(crate::paid::LicenseReason::user_message)
+                    .unwrap_or("Лицензия PAID неактивна или отозвана — отключите PAID")
+                    .to_string(),
+            ))
+        } else if let Some(until) = app.paid_activation.expires_at() {
+            Some((
+                colors.ok,
+                format!(
+                    "Лицензия действует до {}",
+                    crate::paid::format_moscow_expiry(until)
+                ),
+            ))
+        } else if app.paid_activation.license_started() {
+            Some((colors.ok, "Лицензия действует".to_string()))
+        } else {
+            Some((colors.ok, "Маршрутизация PAID включена".to_string()))
+        }
+    } else if app.paid_activation.eligible() {
+        let msg = if let Some(until) = app.paid_activation.expires_at() {
+            format!(
+                "Лицензия PAID выдана, не включена · до {}",
+                crate::paid::format_moscow_expiry(until)
+            )
+        } else {
+            "Лицензия PAID выдана, не включена".into()
+        };
+        Some((colors.ok, msg))
+    } else if let Some(msg) = app
+        .paid_activation
+        .reason()
+        .and_then(crate::paid::LicenseReason::user_message)
+    {
+        Some((colors.bad, msg.to_string()))
+    } else if app.paid_activation.has_device() {
+        Some((colors.muted, "Ожидается выдача PAID".to_string()))
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -392,7 +529,7 @@ fn title(app: &mut App, ui: &mut egui::Ui, text: &str) {
             elevate_button(app, ui);
         });
     });
-    ui.add_space(8.0);
+    ui.add_space(4.0);
 }
 
 fn theme_toggle(app: &mut App, ui: &mut egui::Ui) {
@@ -482,7 +619,7 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
     egui::Frame::new()
         .fill(fill)
         .corner_radius(egui::CornerRadius::same(theme::RADIUS))
-        .inner_margin(egui::Margin::same(16))
+        .inner_margin(egui::Margin::symmetric(16, 11))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -510,14 +647,44 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
             if h.tone != Tone::Ok {
                 ui.label(egui::RichText::new(&h.detail).size(13.5).color(colors.text));
             }
-            if let Some(action) = h.action {
+            let exclusion_path = status::exclusion_path(&f, &h);
+            if h.action.is_some() || exclusion_path.is_some() {
                 ui.add_space(10.0);
-                if widgets::primary(ui, action.label(), !busy).clicked() {
-                    pressed = Some(action);
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(action) = h.action {
+                        if widgets::primary(ui, action.label(), !busy).clicked() {
+                            pressed = Some(action);
+                        }
+                    }
+                    if let Some(path) = &exclusion_path {
+                        let copied = app
+                            .main_view
+                            .relay_path_copied
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(4));
+                        let label = if copied {
+                            "Путь скопирован"
+                        } else {
+                            "Скопировать путь"
+                        };
+                        if widgets::command(ui, widgets::COPY, label, false, true)
+                            .on_hover_text(format!(
+                                "Скопировать путь {path} для добавления в исключения антивируса, файрвола или VPN"
+                            ))
+                            .clicked()
+                        {
+                            if !crate::utils::set_clipboard_text(path) {
+                                ui.ctx().copy_text(path.clone());
+                            }
+                            app.main_view.relay_path_copied = Some(Instant::now());
+                        }
+                        if copied {
+                            ui.ctx().request_repaint_after(Duration::from_millis(500));
+                        }
+                    }
+                });
             }
             if super::report::ENABLED {
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 // The saved file is named on a line of its own, under the buttons.
                 // A report the size of these is pasted into a chat as a wall of
                 // text nobody reads and half of them arrive truncated, so the file
@@ -668,7 +835,7 @@ const REPORT_SHOWN_FOR: Duration = Duration::from_secs(30);
 
 fn overview(app: &mut App, ui: &mut egui::Ui) {
     status_card(app, ui);
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     if ui.available_width() >= 620.0 {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
@@ -1456,7 +1623,7 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
     };
     let color = theme::palette(ui);
     let (name, hint, value) = if own {
-        ("Адрес прокси", "адрес:порт", &mut app.own_proxy_input)
+        ("Адрес прокси", "user:password@address:port", &mut app.own_proxy_input)
     } else {
         ("Код из группы", "Код из Telegram", &mut app.group_key_input)
     };
@@ -1475,7 +1642,7 @@ fn proxy_field(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
             .add_enabled(enabled, field)
             .labelled_by(label.id)
             .on_hover_text(if own {
-                "адрес:порт или логин:пароль@адрес:порт"
+                "user:password@address:port или address:port"
             } else {
                 "Правый клик — вставить код из буфера"
             });
@@ -2708,5 +2875,338 @@ mod panel_tests {
                 "Reason card ({content_bottom}) must fit within panel ({panel_bottom})"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_left_paid_right_license_card_and_copy_feedback_fit_window() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let size = egui::vec2(940.0, 650.0);
+        let (worker, _worker_rx) = crate::ops::test_worker();
+        let status_snapshot = crate::ops::Status {
+            admin: true,
+            installs: Vec::new(),
+            client_patch: State::On,
+            watchdog: State::On,
+            dns: State::On,
+            local_proxy: State::On,
+            own_proxy: State::Off,
+            group_proxy: State::Off,
+            own_proxy_configured: false,
+            group_proxy_configured: false,
+            dns_rotation: State::On,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            relay_outdated: false,
+            relay_running: true,
+            rules: true,
+            providers: Vec::new(),
+            paid_apps: Vec::new(),
+            relay_egress: None,
+        };
+        let mut main_view = ViewState::default();
+        main_view.free_cmd_copied = true;
+        let mut app = App {
+            screen: super::super::Screen::Main,
+            paid_activation: super::super::paid_activation::PaidActivation::default(),
+            #[cfg(debug_assertions)]
+            store_test: None,
+            update: None,
+            update_rx: std::sync::mpsc::channel().1,
+            app_update: super::super::update_controls::Update::default(),
+            startup: super::super::windows_controls::Startup::default(),
+            worker,
+            events: std::sync::mpsc::channel().1,
+            status: Some(status_snapshot),
+            gate: crate::gate::View::default(),
+            gate_at: Instant::now(),
+            gate_rx: std::sync::mpsc::channel().1,
+            log: Vec::new(),
+            log_all_selected: false,
+            busy: None,
+            main_view,
+            own_proxy_input: String::new(),
+            custom_dns_input: String::new(),
+            group_key_input: String::new(),
+            providers_local: Vec::new(),
+            providers_reordering: false,
+            vpn_path_copied: None,
+            path_dialog: None,
+            path_dialog_error: None,
+            report_saved: None,
+            report_clipboard_at: None,
+            frames: 4,
+            theme: crate::settings::ThemeMode::System,
+        };
+        let mut content_bottom = 0.0f32;
+        let mut panel_bottom = 0.0f32;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |root| {
+                let colors = theme::palette(root);
+                footer_panel(colors).show(root, |ui| footer(&mut app, ui));
+                egui::Panel::left("main-nav-free-paid-test")
+                    .exact_size(172.0)
+                    .show(root, |ui| navigation(&mut app, ui));
+                egui::CentralPanel::default().show(root, |ui| {
+                    panel_bottom = ui.available_rect_before_wrap().bottom();
+                    content_bottom = egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(24, 14))
+                        .show(ui, |ui| page_content(&mut app, ui))
+                        .response
+                        .rect
+                        .bottom();
+                });
+            },
+        );
+        let text_bounds = |needle: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    let r = s.shape.visual_bounding_rect();
+                    Some((r.left(), r.top(), r.right(), r.bottom()))
+                }
+                _ => None,
+            })
+        };
+        let free_hdr_inactive = text_bounds("FREE").expect("FREE header");
+        let paid_hdr_inactive = text_bounds("PAID").expect("PAID header");
+        let free_btn = text_bounds("Получить FREE").expect("FREE button");
+        let activate_btn = text_bounds("Активировать лицензию").expect("Activate button");
+        let storefront_btn = text_bounds("Открыть Витрину").expect("Storefront button");
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        let joined = texts.join("\n");
+        assert!(!joined.contains("Лицензия AI Unlocker:"), "{joined}");
+        assert!(joined.contains("вставьте код из ТГ"), "{joined}");
+        assert!(
+            joined.contains(
+                "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу."
+            ),
+            "{joined}"
+        );
+        assert!(
+            activate_btn.1 > free_btn.3 - 2.0,
+            "Activate button {activate_btn:?} must be on row below Получить FREE {free_btn:?}"
+        );
+        assert!(
+            storefront_btn.0 > free_btn.2 && storefront_btn.0 > activate_btn.2,
+            "PAID button {storefront_btn:?} must be to the right of FREE {free_btn:?} / {activate_btn:?}"
+        );
+        assert!(
+            content_bottom <= panel_bottom,
+            "Overview with copied feedback ({content_bottom}) must fit within panel ({panel_bottom})"
+        );
+        let span_inactive = paid_hdr_inactive.0 - free_hdr_inactive.0;
+
+        app.status.as_mut().unwrap().group_proxy_configured = true;
+        app.status.as_mut().unwrap().group_proxy = State::On;
+        let out_active = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |root| {
+                let colors = theme::palette(root);
+                footer_panel(colors).show(root, |ui| footer(&mut app, ui));
+                egui::Panel::left("main-nav-free-paid-active-test")
+                    .exact_size(172.0)
+                    .show(root, |ui| navigation(&mut app, ui));
+                egui::CentralPanel::default().show(root, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(24, 14))
+                        .show(ui, |ui| page_content(&mut app, ui));
+                });
+            },
+        );
+        let active_bounds = |needle: &str| {
+            out_active.shapes.iter().find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    let r = s.shape.visual_bounding_rect();
+                    Some((r.left(), r.top(), r.right(), r.bottom()))
+                }
+                _ => None,
+            })
+        };
+        let free_hdr_active = active_bounds("FREE").expect("FREE active header");
+        let paid_hdr_active = active_bounds("PAID").expect("PAID header");
+        let active_joined: String = out_active
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        out_active.drop_without_applying_deltas();
+        assert!(!active_joined.contains("Получить FREE"), "{active_joined}");
+        assert!(
+            !active_joined.contains("вставьте код из ТГ"),
+            "{active_joined}"
+        );
+        assert!(
+            !active_joined.contains("Активировать лицензию"),
+            "{active_joined}"
+        );
+        assert!(
+            !active_joined.contains("Бессрочный код активен"),
+            "{active_joined}"
+        );
+        assert!(
+            active_joined.contains("Лицензия FREE: активна"),
+            "{active_joined}"
+        );
+        // Active FREE header adds 7 px left frame padding; column start remains 50/50 equal.
+        let span_active = paid_hdr_active.0 - (free_hdr_active.0 - 7.0);
+        assert!(
+            (span_active - span_inactive).abs() <= 2.0,
+            "FREE/PAID 50/50 split must stay equal (inactive span={span_inactive}, active span={span_active})"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn own_proxy_field_shows_full_format_hint_and_cut_off_shows_copy_path_button() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let size = egui::vec2(940.0, 650.0);
+        let (worker, _worker_rx) = crate::ops::test_worker();
+        let now = crate::gate::now_unix();
+        let status_snapshot = crate::ops::Status {
+            admin: true,
+            installs: Vec::new(),
+            client_patch: State::On,
+            watchdog: State::On,
+            dns: State::On,
+            local_proxy: State::On,
+            own_proxy: State::Off,
+            group_proxy: State::Off,
+            own_proxy_configured: false,
+            group_proxy_configured: false,
+            dns_rotation: State::On,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            relay_outdated: false,
+            relay_running: true,
+            rules: true,
+            providers: Vec::new(),
+            paid_apps: Vec::new(),
+            relay_egress: None,
+        };
+        let mut main_view = ViewState::default();
+        main_view.open(Page::Settings);
+        let mut app = App {
+            screen: super::super::Screen::Main,
+            paid_activation: super::super::paid_activation::PaidActivation::default(),
+            #[cfg(debug_assertions)]
+            store_test: None,
+            update: None,
+            update_rx: std::sync::mpsc::channel().1,
+            app_update: super::super::update_controls::Update::default(),
+            startup: super::super::windows_controls::Startup::default(),
+            worker,
+            events: std::sync::mpsc::channel().1,
+            status: Some(status_snapshot),
+            gate: crate::gate::View {
+                relay: Some(crate::gate::Report {
+                    version: 65,
+                    started_at: now - 600,
+                    reached_at: 0,
+                    free_probes_paused: false,
+                    exe: r"C:\ProgramData\AGUnlocker\ag_dns.exe".into(),
+                    ..Default::default()
+                }),
+                net_ok: Some(true),
+                ..Default::default()
+            },
+            gate_at: Instant::now(),
+            gate_rx: std::sync::mpsc::channel().1,
+            log: Vec::new(),
+            log_all_selected: false,
+            busy: None,
+            main_view,
+            own_proxy_input: String::new(),
+            custom_dns_input: String::new(),
+            group_key_input: String::new(),
+            providers_local: Vec::new(),
+            providers_reordering: false,
+            vpn_path_copied: None,
+            path_dialog: None,
+            path_dialog_error: None,
+            report_saved: None,
+            report_clipboard_at: None,
+            frames: 4,
+            theme: crate::settings::ThemeMode::System,
+        };
+        let settings_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| page_content(&mut app, ui));
+            },
+        );
+        let settings_joined: String = settings_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        settings_out.drop_without_applying_deltas();
+        assert!(
+            settings_joined.contains("user:password@address:port"),
+            "{settings_joined}"
+        );
+        assert!(
+            !settings_joined.contains("адрес:порт"),
+            "{settings_joined}"
+        );
+
+        app.main_view.open(Page::Overview);
+        let overview_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| page_content(&mut app, ui));
+            },
+        );
+        let overview_joined: String = overview_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        overview_out.drop_without_applying_deltas();
+        assert!(
+            overview_joined.contains("Антивирус или файрвол не пропускает обход"),
+            "{overview_joined}"
+        );
+        assert!(overview_joined.contains("Починить"), "{overview_joined}");
+        assert!(
+            overview_joined.contains("Скопировать путь"),
+            "{overview_joined}"
+        );
     }
 }

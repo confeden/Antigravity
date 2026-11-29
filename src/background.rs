@@ -210,6 +210,139 @@ mod windows_impl {
     const STOP_SETTLE: Duration = Duration::from_millis(300);
     const STOP_WAIT_TRIES: usize = 10;
 
+    fn decode_console_output(bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_string();
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MultiByteToWideChar(
+                code_page: u32,
+                dw_flags: u32,
+                lp_multi_byte_str: *const u8,
+                cb_multi_byte: i32,
+                lp_wide_char_str: *mut u16,
+                cch_wide_char: i32,
+            ) -> i32;
+        }
+        const CP_OEMCP: u32 = 1;
+        let Ok(cb) = i32::try_from(bytes.len()) else {
+            return String::from_utf8_lossy(bytes).into_owned();
+        };
+        let needed = unsafe {
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), cb, std::ptr::null_mut(), 0)
+        };
+        if needed <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                CP_OEMCP,
+                0,
+                bytes.as_ptr(),
+                cb,
+                wide.as_mut_ptr(),
+                needed,
+            )
+        };
+        if written <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        String::from_utf16_lossy(&wide[..written as usize])
+    }
+
+    fn output_error_text(out: &std::process::Output, fallback: &str) -> String {
+        let stderr = decode_console_output(&out.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            return stderr;
+        }
+        let stdout = decode_console_output(&out.stdout).trim().to_string();
+        if !stdout.is_empty() {
+            return stdout;
+        }
+        fallback.to_string()
+    }
+
+    fn current_user_id() -> Option<String> {
+        use windows_sys::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertSidToStringSidW(sid: PSID, string_sid: *mut *mut u16) -> i32;
+        }
+
+        struct TokenHandle(HANDLE);
+        impl Drop for TokenHandle {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0
+            && !token.is_null()
+        {
+            let _guard = TokenHandle(token);
+            let mut needed = 0u32;
+            unsafe {
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            }
+            if needed >= std::mem::size_of::<TOKEN_USER>() as u32 {
+                let mut buf = vec![0u8; needed as usize];
+                if unsafe {
+                    GetTokenInformation(
+                        token,
+                        TokenUser,
+                        buf.as_mut_ptr().cast(),
+                        needed,
+                        &mut needed,
+                    )
+                } != 0
+                {
+                    let tu = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+                    let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+                    if unsafe { ConvertSidToStringSidW(tu.User.Sid, &mut sid_ptr) } != 0
+                        && !sid_ptr.is_null()
+                    {
+                        let mut len = 0usize;
+                        while unsafe { *sid_ptr.add(len) } != 0 {
+                            len += 1;
+                        }
+                        let sid =
+                            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_ptr, len) });
+                        unsafe {
+                            LocalFree(sid_ptr as HLOCAL);
+                        }
+                        if !sid.trim().is_empty() {
+                            return Some(sid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let user = env::var("USERNAME").ok().filter(|s| !s.trim().is_empty())?;
+        let domain = env::var("USERDOMAIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Some(match domain {
+            Some(dom) => format!("{dom}\\{user}"),
+            None => user,
+        })
+    }
+
     fn ps_quote(value: &str) -> String {
         value.replace('\'', "''")
     }
@@ -223,41 +356,64 @@ mod windows_impl {
             .replace('\'', "&apos;")
     }
 
-    fn render_schtasks_xml(exe: &Path, flag: &str) -> String {
+    fn encode_utf16_le_bom(text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + text.len() * 2);
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    fn render_schtasks_xml(
+        exe: &Path,
+        flag: &str,
+        description: &str,
+        user_id: Option<&str>,
+    ) -> String {
         let exe_escaped = xml_escape(&exe.display().to_string());
         let flag_escaped = xml_escape(flag);
+        let desc_escaped = xml_escape(description);
+        let principal_inner = match user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(uid) => format!(
+                "      <UserId>{}</UserId>\r\n\
+                 \x20     <LogonType>InteractiveToken</LogonType>\r\n\
+                 \x20     <RunLevel>LeastPrivilege</RunLevel>",
+                xml_escape(uid)
+            ),
+            None => "      <RunLevel>LeastPrivilege</RunLevel>".to_string(),
+        };
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
              <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
              \x20 <RegistrationInfo>\r\n\
-             \x20\x20\x20 <Description>AI Unlocker: локальный DNS-релей</Description>\r\n\
+             \x20   <Description>{desc_escaped}</Description>\r\n\
              \x20 </RegistrationInfo>\r\n\
              \x20 <Triggers>\r\n\
-             \x20\x20\x20 <LogonTrigger>\r\n\
-             \x20\x20\x20\x20\x20 <Enabled>true</Enabled>\r\n\
-             \x20\x20\x20 </LogonTrigger>\r\n\
+             \x20   <LogonTrigger>\r\n\
+             \x20     <Enabled>true</Enabled>\r\n\
+             \x20   </LogonTrigger>\r\n\
              \x20 </Triggers>\r\n\
              \x20 <Principals>\r\n\
-             \x20\x20\x20 <Principal id=\"Author\">\r\n\
-             \x20\x20\x20\x20\x20 <LogonType>InteractiveToken</LogonType>\r\n\
-             \x20\x20\x20\x20\x20 <RunLevel>LeastPrivilege</RunLevel>\r\n\
-             \x20\x20\x20 </Principal>\r\n\
+             \x20   <Principal id=\"Author\">\r\n\
+             {principal_inner}\r\n\
+             \x20   </Principal>\r\n\
              \x20 </Principals>\r\n\
              \x20 <Settings>\r\n\
-             \x20\x20\x20 <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
-             \x20\x20\x20 <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
-             \x20\x20\x20 <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
-             \x20\x20\x20 <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
-             \x20\x20\x20 <RestartOnFailure>\r\n\
-             \x20\x20\x20\x20\x20 <Interval>PT1M</Interval>\r\n\
-             \x20\x20\x20\x20\x20 <Count>3</Count>\r\n\
-             \x20\x20\x20 </RestartOnFailure>\r\n\
+             \x20   <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+             \x20   <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+             \x20   <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+             \x20   <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+             \x20   <RestartOnFailure>\r\n\
+             \x20     <Interval>PT1M</Interval>\r\n\
+             \x20     <Count>3</Count>\r\n\
+             \x20   </RestartOnFailure>\r\n\
              \x20 </Settings>\r\n\
              \x20 <Actions Context=\"Author\">\r\n\
-             \x20\x20\x20 <Exec>\r\n\
-             \x20\x20\x20\x20\x20 <Command>{exe_escaped}</Command>\r\n\
-             \x20\x20\x20\x20\x20 <Arguments>{flag_escaped}</Arguments>\r\n\
-             \x20\x20\x20 </Exec>\r\n\
+             \x20   <Exec>\r\n\
+             \x20     <Command>{exe_escaped}</Command>\r\n\
+             \x20     <Arguments>{flag_escaped}</Arguments>\r\n\
+             \x20   </Exec>\r\n\
              \x20 </Actions>\r\n\
              </Task>\r\n"
         )
@@ -293,21 +449,50 @@ mod windows_impl {
         if out.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(if stderr.is_empty() {
-                "не удалось зарегистрировать задачу".to_string()
-            } else {
-                stderr
-            })
+            Err(output_error_text(&out, "не удалось зарегистрировать задачу"))
         }
     }
 
-    fn register_via_schtasks_xml(dst: &Path) -> Result<(), String> {
-        let xml_path = env::temp_dir().join(format!("ag_dns_task_{}.xml", std::process::id()));
-        fs::write(&xml_path, render_schtasks_xml(dst, FORWARDER_FLAG))
+    fn schtasks_run(task_name: &str) -> Result<(), String> {
+        let mut run = Command::new("schtasks");
+        run.args(["/Run", "/TN", task_name]);
+        let ran = bounded_output(no_window(&mut run), HELPER_LIMIT)
+            .ok_or_else(|| "schtasks /Run не ответил".to_string())?;
+        if ran.status.success() {
+            Ok(())
+        } else {
+            Err(output_error_text(&ran, "schtasks /Run завершился с ошибкой"))
+        }
+    }
+
+    fn schtasks_delete(task_name: &str) -> Result<(), String> {
+        let mut end = Command::new("schtasks");
+        end.args(["/End", "/TN", task_name]);
+        bounded_output(no_window(&mut end), HELPER_LIMIT);
+
+        let mut del = Command::new("schtasks");
+        del.args(["/Delete", "/TN", task_name, "/F"]);
+        let out = bounded_output(no_window(&mut del), HELPER_LIMIT)
+            .ok_or_else(|| "schtasks /Delete не ответил".to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(output_error_text(&out, "schtasks /Delete завершился с ошибкой"))
+        }
+    }
+
+    fn register_via_schtasks_xml(
+        task_name: &str,
+        dst: &Path,
+        flag: &str,
+        description: &str,
+    ) -> Result<(), String> {
+        let xml_path = env::temp_dir().join(format!("ag_task_{}.xml", std::process::id()));
+        let xml = render_schtasks_xml(dst, flag, description, current_user_id().as_deref());
+        fs::write(&xml_path, encode_utf16_le_bom(&xml))
             .map_err(|e| format!("не записать XML задачи: {e}"))?;
         let mut create = Command::new("schtasks");
-        create.args(["/Create", "/TN", TASK_NAME, "/XML"]);
+        create.args(["/Create", "/TN", task_name, "/XML"]);
         create.arg(&xml_path);
         create.arg("/F");
         let created = bounded_output(no_window(&mut create), HELPER_LIMIT);
@@ -316,33 +501,32 @@ mod windows_impl {
             return Err("schtasks /Create не ответил".to_string());
         };
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return Err(if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                "schtasks /Create завершился с ошибкой".to_string()
-            });
+            return Err(output_error_text(&out, "schtasks /Create завершился с ошибкой"));
         }
-        let mut run = Command::new("schtasks");
-        run.args(["/Run", "/TN", TASK_NAME]);
-        let ran = bounded_output(no_window(&mut run), HELPER_LIMIT)
-            .ok_or_else(|| "schtasks /Run не ответил".to_string())?;
-        if ran.status.success() {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&ran.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&ran.stdout).trim().to_string();
-            Err(if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                "schtasks /Run завершился с ошибкой".to_string()
-            })
+        schtasks_run(task_name)
+    }
+
+    fn register_via_schtasks_cli(task_name: &str, dst: &Path, flag: &str) -> Result<(), String> {
+        let tr = format!("\"{}\" {}", dst.display(), flag);
+        let mut create = Command::new("schtasks");
+        create.args([
+            "/Create",
+            "/TN",
+            task_name,
+            "/SC",
+            "ONLOGON",
+            "/TR",
+            &tr,
+            "/RL",
+            "LIMITED",
+            "/F",
+        ]);
+        let out = bounded_output(no_window(&mut create), HELPER_LIMIT)
+            .ok_or_else(|| "schtasks /Create не ответил".to_string())?;
+        if !out.status.success() {
+            return Err(output_error_text(&out, "schtasks /Create завершился с ошибкой"));
         }
+        schtasks_run(task_name)
     }
 
     fn task_result_hint(code: &str) -> &'static str {
@@ -417,8 +601,29 @@ mod windows_impl {
             ));
         }
 
-        let xml_res = register_via_schtasks_xml(&dst);
+        let xml_res = register_via_schtasks_xml(
+            TASK_NAME,
+            &dst,
+            FORWARDER_FLAG,
+            "AI Unlocker: локальный DNS-релей",
+        );
         if xml_res.is_ok() {
+            dns_forwarder::record_version();
+            if wait_for_relay(6) {
+                on_relay_started();
+                return Ok(());
+            }
+        }
+
+        if !dst.exists() {
+            return Err(format!(
+                "антивирус удалил файл службы ({}) — добавьте его в исключения",
+                dst.display()
+            ));
+        }
+
+        let cli_res = register_via_schtasks_cli(TASK_NAME, &dst, FORWARDER_FLAG);
+        if cli_res.is_ok() {
             dns_forwarder::record_version();
             if wait_for_relay(6) {
                 on_relay_started();
@@ -438,6 +643,7 @@ mod windows_impl {
             ("S4U (PowerShell)", s4u_reg),
             ("Interactive (PowerShell)", interactive_reg),
             ("schtasks /XML", xml_res),
+            ("schtasks /Create", cli_res),
         ] {
             let reason = match &result {
                 Ok(()) => "релей не подтвердил запуск, подробности в forwarder.log",
@@ -461,7 +667,7 @@ mod windows_impl {
                 return true;
             }
             if attempt + 1 < tries && attempt % 4 == 3 {
-                powershell(&format!("Start-ScheduledTask -TaskName '{}'", TASK_NAME));
+                let _ = schtasks_run(TASK_NAME);
             }
         }
         false
@@ -624,13 +830,35 @@ mod windows_impl {
             flag = WATCHDOG_FLAG,
             task = WATCHDOG_TASK_NAME
         );
-        let out = powershell(&cmd).ok_or_else(|| "не удалось запустить PowerShell".to_string())?;
-        if out.status.success() {
+        let out = powershell(&cmd);
+        if out.as_ref().is_some_and(|o| o.status.success()) {
             arm_desktop_shortcut();
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            return Ok(());
         }
+        let xml_res = register_via_schtasks_xml(
+            WATCHDOG_TASK_NAME,
+            &exe,
+            WATCHDOG_FLAG,
+            "AI Unlocker: сторож патча",
+        );
+        if xml_res.is_ok() {
+            arm_desktop_shortcut();
+            return Ok(());
+        }
+        let cli_res = register_via_schtasks_cli(WATCHDOG_TASK_NAME, &exe, WATCHDOG_FLAG);
+        if cli_res.is_ok() {
+            arm_desktop_shortcut();
+            return Ok(());
+        }
+        let ps_err = out.as_ref().map_or_else(
+            || "не удалось запустить PowerShell".to_string(),
+            |o| output_error_text(o, "не удалось зарегистрировать задачу сторожа"),
+        );
+        Err(format!(
+            "{ps_err}; schtasks /XML — {}; schtasks /Create — {}",
+            xml_res.err().unwrap_or_default(),
+            cli_res.err().unwrap_or_default(),
+        ))
     }
 
     fn arm_desktop_shortcut() {
@@ -643,14 +871,28 @@ mod windows_impl {
     /// task's own process instance, so it does not disturb the relay (which shares
     /// the exe image name). Called by both undo paths alongside the relay teardown.
     fn remove_watchdog_task() -> Result<(), String> {
+        if !task_exists(WATCHDOG_TASK_NAME) {
+            return Ok(());
+        }
+        let del = schtasks_delete(WATCHDOG_TASK_NAME);
+        if !task_exists(WATCHDOG_TASK_NAME) {
+            return Ok(());
+        }
         let script = format!(
-            "$ErrorActionPreference='Stop'; \
-             $t=Get-ScheduledTask | Where-Object {{$_.TaskName -eq '{WATCHDOG_TASK_NAME}' -and $_.TaskPath -eq '\\'}}; \
-             if ($t) {{ $t | Stop-ScheduledTask; $t | Unregister-ScheduledTask -Confirm:$false }}"
+            "Stop-ScheduledTask -TaskName '{WATCHDOG_TASK_NAME}' -ErrorAction SilentlyContinue; \
+             Unregister-ScheduledTask -TaskName '{WATCHDOG_TASK_NAME}' -Confirm:$false -ErrorAction Stop"
         );
-        let out = powershell(&script).ok_or("watchdog removal timed out")?;
-        if out.status.success() { Ok(()) } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        let out = powershell(&script);
+        if out.as_ref().is_some_and(|o| o.status.success()) || !task_exists(WATCHDOG_TASK_NAME) {
+            return Ok(());
+        }
+        let ps_err = out.as_ref().map_or_else(
+            || "watchdog removal timed out".to_string(),
+            |o| output_error_text(o, "не удалось удалить задачу сторожа"),
+        );
+        match del {
+            Err(schtasks_err) => Err(format!("{schtasks_err}; {ps_err}")),
+            Ok(()) => Err(ps_err),
         }
     }
 
@@ -667,6 +909,9 @@ mod windows_impl {
             task = WATCHDOG_TASK_NAME
         );
         powershell(&cmd);
+        if task_exists(WATCHDOG_TASK_NAME) {
+            let _ = schtasks_delete(WATCHDOG_TASK_NAME);
+        }
     }
 
     pub fn disable() -> Result<(), String> {
@@ -680,6 +925,9 @@ mod windows_impl {
             task = TASK_NAME
         );
         powershell(&cmd);
+        if task_exists(TASK_NAME) {
+            let _ = schtasks_delete(TASK_NAME);
+        }
         stop_process();
         fs::remove_file(installed_exe()).ok();
         match fs::remove_file(crate::launch_guard::shortcut_helper()) {
@@ -807,7 +1055,12 @@ mod windows_impl {
             let xml = render_schtasks_xml(
                 Path::new(r"C:\ProgramData\A&B\ag_dns.exe"),
                 "--dns-forwarder",
+                "AI Unlocker: R&D",
+                Some("S-1-5-21-123"),
             );
+            assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"));
+            assert!(xml.contains("<Description>AI Unlocker: R&amp;D</Description>"));
+            assert!(xml.contains("<UserId>S-1-5-21-123</UserId>"));
             assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
             assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
             assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
@@ -816,6 +1069,39 @@ mod windows_impl {
             assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
             assert!(xml.contains("<Command>C:\\ProgramData\\A&amp;B\\ag_dns.exe</Command>"));
             assert!(xml.contains("<Arguments>--dns-forwarder</Arguments>"));
+
+            let encoded = encode_utf16_le_bom(&xml);
+            assert!(encoded.starts_with(&[0xFF, 0xFE]));
+            let units: Vec<u16> = encoded[2..]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            assert_eq!(String::from_utf16(&units).unwrap(), xml);
+
+            let without_user = render_schtasks_xml(
+                Path::new(r"C:\ProgramData\AGUnlocker\ag_dns.exe"),
+                "--dns-forwarder",
+                "Desc",
+                None,
+            );
+            assert!(!without_user.contains("<UserId>"));
+            assert!(!without_user.contains("<LogonType>"));
+            assert!(without_user.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        }
+
+        #[test]
+        fn current_user_id_returns_windows_sid() {
+            let uid = current_user_id().expect("expected current user id");
+            assert!(uid.starts_with("S-1-"), "unexpected user id: {uid}");
+        }
+
+        #[test]
+        fn decode_console_output_handles_utf8_and_oem_bytes() {
+            assert_eq!(decode_console_output("Ошибка 1".as_bytes()), "Ошибка 1");
+            // "Ошибка" in CP866; even on a non-866 OEM codepage this must decode without panicking.
+            let oem = [0x8E, 0xE8, 0xA8, 0xA1, 0xAA, 0xA0];
+            let decoded = decode_console_output(&oem);
+            assert!(!decoded.is_empty());
         }
 
         #[test]

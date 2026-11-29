@@ -18,6 +18,14 @@ fn storefront_url_with_code(code: &str) -> String {
     format!("{STOREFRONT_BASE_URL}#code={code}")
 }
 
+fn registration_note(open_store: bool) -> &'static str {
+    if open_store {
+        "Витрина открыта в браузере."
+    } else {
+        "Устройство зарегистрировано."
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -153,7 +161,7 @@ impl PaidActivation {
     pub(super) fn progress_message(&self) -> Option<&str> {
         if let Some((action, _)) = &self.pending {
             match action {
-                Action::Register => return Some("Подготавливаем код PAID…"),
+                Action::Register => return Some("Открываем Витрину…"),
                 Action::Inspect => return Some("Проверяем открытые IDE…"),
                 Action::Apply => {
                     let enabling = self
@@ -291,10 +299,8 @@ impl PaidActivation {
                         let _ = crate::utils::set_clipboard_text(&device.code);
                         if open_store {
                             crate::utils::open_url_as_user(&storefront_url_with_code(&device.code));
-                            format!("Витрина открыта с кодом {}", device.code)
-                        } else {
-                            format!("Код PAID: {}", device.code)
                         }
+                        registration_note(open_store).to_string()
                     });
                     self.next_check = Some(now + Duration::from_secs(5));
                 }
@@ -397,7 +403,7 @@ impl PaidActivation {
             }
         });
         if let Some(msg) = self.status_message() {
-            ui.label(egui::RichText::new(msg).size(12.0).color(colors.muted));
+            ui.add(egui::Label::new(egui::RichText::new(msg).size(12.0).color(colors.muted)).wrap());
         }
     }
 
@@ -455,5 +461,33 @@ impl PaidActivation {
         } else if dialog.inner.1 || dialog.should_close() {
             self.confirm = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_status_note_does_not_expose_device_code() {
+        let code = "NH4JKVMNEK92";
+        let device: crate::paid::Device =
+            serde_json::from_str(&format!(r#"{{"code":"{code}","proof":"{}"}}"#, "0".repeat(64)))
+                .unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(ResultValue::Registered)).unwrap();
+        let mut activation = PaidActivation {
+            device: Some(device),
+            pending: Some((Action::Register, rx)),
+            open_store_after_register: false,
+            ..PaidActivation::default()
+        };
+        let ctx = egui::Context::default();
+        activation.tick(&ctx);
+        let note = activation.status_message().unwrap_or_default();
+        assert!(!note.contains(code), "note must not show device code: {note}");
+        assert_eq!(note, "Устройство зарегистрировано.");
+        assert_eq!(registration_note(true), "Витрина открыта в браузере.");
+        assert!(!registration_note(true).contains(code));
     }
 }

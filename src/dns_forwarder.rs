@@ -179,7 +179,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 59 = Write gate.json immediately on relay start before egress WMI probe, reuse warm_forever's egress probe in cache, and refresh gate.json mid-pass.
 /// 60 = Always arm Antigravity Desktop shortcut on relay enable/fast-path and watchdog loop, retry locked Desktop binary immediately upon unlock, and patch on any Start Menu launch via stamp cache.
 /// 64 = Pause FREE background probes while PAID is active and no IDE uses FREE; recognize Codex CLI daemon/helper images in serve_paid.
-pub const RELAY_VERSION: u32 = 64;
+/// 65 = Report free_probes_paused and note_reached on PAID gateway answers so active PAID never triggers a false firewall cut-off warning.
+pub const RELAY_VERSION: u32 = 65;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -645,6 +646,7 @@ fn warm_forever() {
             tunnel: net::tunnel_up(),
             vpn_exit: &exit_country,
             routes: routes::rows(|k| proxy::route_usable(k, ROUTE_PROBE_HOST)),
+            free_probes_paused: free_paused,
         });
         // One syscall, every pass: where the default route goes now. A change
         // is a VPN coming up or going down, or a different network - worth the

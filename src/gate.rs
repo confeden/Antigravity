@@ -94,6 +94,9 @@ pub struct Report {
     /// When this relay process started. With `reached_at` it tells a relay that
     /// is cut off from one that has only just started (`cut_off`).
     pub started_at: u64,
+    /// True when PAID mode is active and no IDE uses FREE, so the relay pauses
+    /// background FREE probes intentionally (must not trigger `cut_off`).
+    pub free_probes_paused: bool,
     /// The relay's own exe - the file an antivirus exception has to name.
     pub exe: String,
 }
@@ -180,7 +183,7 @@ impl Report {
     /// later publishes `reached_at`: an older one, or the Linux proxy (which
     /// writes this file only to record a blocker), is never called cut off.
     pub fn cut_off(&self) -> bool {
-        if self.started_at == 0 || self.version < 32 {
+        if self.started_at == 0 || self.version < 32 || self.free_probes_paused {
             return false;
         }
         let now = now_unix();
@@ -220,6 +223,7 @@ impl Report {
             && self.blockers == other.blockers
             && self.reached_at == other.reached_at
             && self.started_at == other.started_at
+            && self.free_probes_paused == other.free_probes_paused
             && self.exe == other.exe
     }
 }
@@ -304,6 +308,7 @@ pub struct Now<'a> {
     pub tunnel: bool,
     pub vpn_exit: &'a str,
     pub routes: Vec<crate::routes::Row>,
+    pub free_probes_paused: bool,
 }
 
 /// Called once per warm pass with what the relay is doing now.
@@ -322,6 +327,7 @@ pub fn publish(now: Now<'_>) {
             r.vpn_traffic = crate::netif::sources_use_vpn(&crate::routes::open_upstream_sources());
         }
         r.routes = now.routes;
+        r.free_probes_paused = now.free_probes_paused;
         r.version = crate::dns_forwarder::RELAY_VERSION;
         r.reached_at = crate::net::last_reached();
         if r.exe.is_empty() {
@@ -745,7 +751,9 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
             net_ok: None,
         };
         let mut view = view;
-        if view.relay.as_ref().is_some_and(Report::cut_off) {
+        if view.relay.as_ref().is_some_and(Report::cut_off)
+            && !crate::dns_forwarder::free_checks_paused()
+        {
             // A minute of it first: a machine back from sleep reads as cut off
             // until the relay's first answer lands a few seconds later, and a
             // card about the antivirus for that would be a false alarm.
@@ -1051,7 +1059,12 @@ mod tests {
             ..r.clone()
         }
         .cut_off());
-        assert!(!Report { started_at: 0, ..r }.cut_off());
+        assert!(!Report { started_at: 0, ..r.clone() }.cut_off());
+        assert!(!Report {
+            free_probes_paused: true,
+            ..r
+        }
+        .cut_off());
     }
 
     #[test]

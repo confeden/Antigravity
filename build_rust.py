@@ -1004,6 +1004,152 @@ def macho_is_signed(path):
     return False
 
 
+def write_macos_icns(ico_path, icns_path):
+    """Best-effort converts `ico_path` to a compact Apple ICNS (ic08/ic07 PNG chunks)."""
+    import io
+    import struct
+    try:
+        from PIL import Image
+    except ImportError:
+        return False
+    if not os.path.isfile(ico_path):
+        return False
+    try:
+        img = Image.open(ico_path)
+        if hasattr(img, "n_frames") and img.n_frames > 1:
+            best, best_area = 0, 0
+            for i in range(img.n_frames):
+                img.seek(i)
+                area = img.size[0] * img.size[1]
+                if area > best_area:
+                    best, best_area = i, area
+            img.seek(best)
+        rgba = img.convert("RGBA")
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+        chunks = bytearray()
+        for tag, size in ((b"ic08", 256), (b"ic07", 128)):
+            resized = rgba if rgba.size == (size, size) else rgba.resize((size, size), resample)
+            buf = io.BytesIO()
+            resized.save(buf, format="PNG", optimize=True)
+            png = buf.getvalue()
+            chunks += tag + struct.pack(">I", 8 + len(png)) + png
+        os.makedirs(os.path.dirname(icns_path), exist_ok=True)
+        with open(icns_path, "wb") as f:
+            f.write(b"icns" + struct.pack(">I", 8 + len(chunks)) + chunks)
+        return True
+    except Exception:
+        return False
+
+
+def verify_macos_app_bundle(app_dir, expected_identifier="com.confeden.ai-unlocker"):
+    """Verifies that `app_dir` is a properly sealed ad-hoc .app bundle."""
+    import hashlib
+    import plistlib
+    import struct
+
+    contents = os.path.join(app_dir, "Contents")
+    info_path = os.path.join(contents, "Info.plist")
+    res_path = os.path.join(contents, "_CodeSignature", "CodeResources")
+    exe_path = os.path.join(contents, "MacOS", "ag_unlocker")
+    for label, path in (
+        ("Contents/Info.plist", info_path),
+        ("Contents/_CodeSignature/CodeResources", res_path),
+        ("Contents/MacOS/ag_unlocker", exe_path),
+    ):
+        if not os.path.isfile(path):
+            return False, f"отсутствует {label}"
+
+    try:
+        with open(info_path, "rb") as f:
+            info_bytes = f.read()
+        with open(res_path, "rb") as f:
+            res_bytes = f.read()
+        plistlib.loads(res_bytes)
+        with open(exe_path, "rb") as f:
+            data = f.read()
+    except Exception as e:
+        return False, f"ошибка чтения файлов бандла: {e}"
+
+    if len(data) < 32:
+        return False, "Mach-O слишком короткий"
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
+    if magic != 0xFEEDFACF or 32 + sizeofcmds > len(data):
+        return False, "некорректный заголовок 64-bit Mach-O"
+
+    linkedit_end = None
+    sig_off = sig_size = None
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > 32 + sizeofcmds:
+            break
+        cmd, cmdsize = struct.unpack_from("<2I", data, off)
+        if cmdsize < 8 or off + cmdsize > 32 + sizeofcmds:
+            return False, "некорректная load command в Mach-O"
+        if cmd == 0x19 and cmdsize >= 56:
+            segname = data[off + 8:off + 24].split(b"\x00", 1)[0]
+            if segname == b"__LINKEDIT":
+                _, _, fileoff, filesize = struct.unpack_from("<4Q", data, off + 24)
+                linkedit_end = fileoff + filesize
+        elif cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
+            sig_off, sig_size = struct.unpack_from("<2I", data, off + 8)
+        off += cmdsize
+
+    if sig_off is None or sig_size is None:
+        return False, "отсутствует LC_CODE_SIGNATURE"
+    if sig_off + sig_size != len(data):
+        return False, "LC_CODE_SIGNATURE не доходит до конца файла"
+    if linkedit_end is None or linkedit_end != sig_off + sig_size:
+        return False, "__LINKEDIT не совпадает с LC_CODE_SIGNATURE"
+
+    sb = data[sig_off:sig_off + sig_size]
+    if len(sb) < 12:
+        return False, "SuperBlob подписи усечён"
+    sb_magic, sb_len, sb_cnt = struct.unpack_from(">3I", sb, 0)
+    if sb_magic != 0xFADE0CC0 or sb_len > len(sb) or 12 + sb_cnt * 8 > len(sb):
+        return False, "некорректный SuperBlob подписи"
+
+    cd_off = None
+    for i in range(sb_cnt):
+        btype, boff = struct.unpack_from(">2I", sb, 12 + i * 8)
+        if btype == 0:
+            cd_off = boff
+            break
+    if cd_off is None or cd_off + 40 > len(sb):
+        return False, "отсутствует CodeDirectory"
+
+    bmagic, blen = struct.unpack_from(">2I", sb, cd_off)
+    if bmagic != 0xFADE0C02 or cd_off + blen > len(sb) or blen < 40:
+        return False, "некорректный CodeDirectory"
+    (_, cflags, hash_off, ident_off, n_spec, _, _, hash_size, hash_type, _, _, _) = (
+        struct.unpack_from(">IIIIIIIBBBBI", sb, cd_off + 8)
+    )
+    if not (cflags & 0x0002):
+        return False, f"нет флага CS_ADHOC (flags={hex(cflags)})"
+    if cflags & 0x20000:
+        return False, f"остался флаг CS_LINKER_SIGNED (flags={hex(cflags)})"
+    if ident_off >= blen:
+        return False, "некорректный identOffset в CodeDirectory"
+    ident_slice = sb[cd_off + ident_off:cd_off + blen]
+    nul = ident_slice.find(b"\x00")
+    if nul < 0:
+        return False, "идентификатор в CodeDirectory не завершён NUL"
+    ident = ident_slice[:nul].decode("utf-8", errors="replace")
+    if ident != expected_identifier:
+        return False, f"идентификатор подписи {ident!r} вместо {expected_identifier!r}"
+    if hash_type != 2 or hash_size != 32:
+        return False, f"ожидался SHA-256 CodeDirectory (type={hash_type}, size={hash_size})"
+    if n_spec < 3 or hash_off < 3 * hash_size or cd_off + hash_off > len(sb):
+        return False, f"недостаточно special slots ({n_spec}) для Info.plist и CodeResources"
+
+    slot_1 = sb[cd_off + hash_off - 1 * 32:cd_off + hash_off]
+    slot_3 = sb[cd_off + hash_off - 3 * 32:cd_off + hash_off - 2 * 32]
+    if slot_1 != hashlib.sha256(info_bytes).digest():
+        return False, "хэш Info.plist не совпадает со special slot -1"
+    if slot_3 != hashlib.sha256(res_bytes).digest():
+        return False, "хэш CodeResources не совпадает со special slot -3"
+    return True, "ad-hoc bundle signature ok"
+
+
 def build_macos_bundle(version, output_dir):
     """Cross-builds the arm64 Mach-O in WSL and returns the installer archive or None."""
     import tarfile
@@ -1018,6 +1164,7 @@ def build_macos_bundle(version, output_dir):
             distro,
             '. "$HOME/.cargo/env" 2>/dev/null; export PATH="$HOME/.local/bin:$PATH"; '
             'command -v cargo-zigbuild >/dev/null || { echo NOZIG; exit 0; }; '
+            'command -v rcodesign >/dev/null || { echo NORCODESIGN; exit 0; }; '
             'rustup target list --installed | grep -qx %s || rustup target add %s >/dev/null 2>&1; '
             'rustup target list --installed | grep -qx %s || { echo NOTARGET; exit 0; }; '
             'S=$(ls -d %s/MacOSX*.sdk 2>/dev/null | sort -V | tail -1); '
@@ -1028,6 +1175,9 @@ def build_macos_bundle(version, output_dir):
         if "NOZIG" in out:
             print("[i] macOS-сборка пропущена: нет cargo-zigbuild в WSL "
                   "(pip3 install --user --break-system-packages ziglang && cargo install cargo-zigbuild).")
+            return None
+        if "NORCODESIGN" in out:
+            print("[i] macOS-сборка пропущена: нет rcodesign в WSL (~/.local/bin/rcodesign).")
             return None
         if "NOTARGET" in out:
             print(f"[i] macOS-сборка пропущена: не ставится цель {MACOS_TARGET} "
@@ -1075,34 +1225,69 @@ def build_macos_bundle(version, output_dir):
         bundle = os.path.join(output_dir, name)
         if os.path.exists(bundle):
             shutil.rmtree(bundle, ignore_errors=True)
-        os.makedirs(bundle, exist_ok=True)
-        copied = _wsl_run(distro, 'cp "%s" "%s/ag_unlocker"' % (binary, _win_to_wsl_path(bundle)))
+        app_dir = os.path.join(bundle, "AI Unlocker.app")
+        contents_dir = os.path.join(app_dir, "Contents")
+        macos_dir = os.path.join(contents_dir, "MacOS")
+        os.makedirs(macos_dir, exist_ok=True)
+        shipped = os.path.join(macos_dir, "ag_unlocker")
+        copied = _wsl_run(distro, 'cp "%s" "%s"' % (binary, _win_to_wsl_path(shipped)))
         if copied.returncode != 0:
             print(f"[WARNING] Mach-O не скопирован в бандл: {(copied.stdout or '').strip()}")
+            shutil.rmtree(bundle, ignore_errors=True)
             return None
-        shipped = os.path.join(bundle, "ag_unlocker")
         signed = macho_is_signed(shipped)
         if not signed:
             print("[WARNING] macOS-бинарник %s - на arm64 он не запустится; бандл не собран."
                   % ("не arm64 Mach-O" if signed is None else "без подписи (LC_CODE_SIGNATURE)"))
             shutil.rmtree(bundle, ignore_errors=True)
             return None
-        print("[INFO] macOS-бинарник подписан ad-hoc (подпись компоновщика).")
 
-        shutil.copy2(os.path.join("macos", "install.sh"), os.path.join(bundle, "Установить.command"))
+        has_icon = write_macos_icns("icon.ico", os.path.join(contents_dir, "Resources", "AppIcon.icns"))
         major, minor, patch, *build = version.replace("_", ".").split(".")
-        with open(os.path.join(bundle, "Info.plist"), "wb") as f:
-            plistlib.dump({
-                "CFBundleDisplayName": "AI Unlocker",
-                "CFBundleName": "AI Unlocker",
-                "CFBundleExecutable": "ag_unlocker",
-                "CFBundleIdentifier": "com.confeden.ai-unlocker",
-                "CFBundlePackageType": "APPL",
-                "LSMinimumSystemVersion": "13.0",
-                "CFBundleShortVersionString": f"{major}.{minor}.{patch}",
-                "CFBundleVersion": f"{major}.{minor}.{int(patch) * 100 + int((build or ['0'])[0])}",
-                "NSHighResolutionCapable": True,
-            }, f)
+        plist_data = {
+            "CFBundleDisplayName": "AI Unlocker",
+            "CFBundleName": "AI Unlocker",
+            "CFBundleExecutable": "ag_unlocker",
+            "CFBundleIdentifier": "com.confeden.ai-unlocker",
+            "CFBundlePackageType": "APPL",
+            "LSMinimumSystemVersion": "13.0",
+            "CFBundleShortVersionString": f"{major}.{minor}.{patch}",
+            "CFBundleVersion": f"{major}.{minor}.{int(patch) * 100 + int((build or ['0'])[0])}",
+            "NSHighResolutionCapable": True,
+        }
+        if has_icon:
+            plist_data["CFBundleIconFile"] = "AppIcon"
+        with open(os.path.join(contents_dir, "Info.plist"), "wb") as f:
+            plistlib.dump(plist_data, f)
+
+        app_wsl = _win_to_wsl_path(app_dir)
+        sign_cmd = (
+            'export PATH="$HOME/.local/bin:$PATH"; '
+            'TMP=$(mktemp -d) || exit 1; '
+            'trap \'rm -rf "$TMP"\' EXIT; '
+            'cp -R "%s" "$TMP/AI Unlocker.app" || exit 1; '
+            'rcodesign sign "$TMP/AI Unlocker.app" || exit 1; '
+            'mkdir -p "%s/Contents/_CodeSignature" || exit 1; '
+            'cp "$TMP/AI Unlocker.app/Contents/MacOS/ag_unlocker" "%s/Contents/MacOS/ag_unlocker" || exit 1; '
+            'cp "$TMP/AI Unlocker.app/Contents/_CodeSignature/CodeResources" "%s/Contents/_CodeSignature/CodeResources" || exit 1'
+            % (app_wsl, app_wsl, app_wsl, app_wsl)
+        )
+        resign_res = _wsl_run(distro, sign_cmd, capture=True)
+        if resign_res.returncode != 0:
+            print(f"[WARNING] Не удалось подписать AI Unlocker.app через rcodesign: {(resign_res.stdout or '').strip()}")
+            shutil.rmtree(bundle, ignore_errors=True)
+            return None
+        ok, reason = verify_macos_app_bundle(app_dir)
+        if not ok:
+            print(f"[WARNING] macOS-бандл не прошёл проверку подписи ({reason}) - бандл не собран.")
+            shutil.rmtree(bundle, ignore_errors=True)
+            return None
+        print("[INFO] AI Unlocker.app подписан ad-hoc (rcodesign, с CodeResources).")
+
+        with open(os.path.join("macos", "install.sh"), "r", encoding="utf-8") as f:
+            install_sh = f.read().replace("\r\n", "\n")
+        with open(os.path.join(bundle, "Установить.command"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(install_sh)
 
         tar_path = bundle + ".tar.gz"
         if os.path.exists(tar_path):
@@ -1111,6 +1296,8 @@ def build_macos_bundle(version, output_dir):
         def _exec_bits(tarinfo):
             if tarinfo.isdir() or os.path.basename(tarinfo.name) in ("ag_unlocker", "Установить.command"):
                 tarinfo.mode = 0o755
+            elif tarinfo.isfile():
+                tarinfo.mode = 0o644
             return tarinfo
 
         with tarfile.open(tar_path, "w:gz") as tar:
@@ -1154,7 +1341,7 @@ def main(argv=None):
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     print("[INFO] Starting build process...")
 
-    VERSION = "2.36.0.2"
+    VERSION = "2.36.0.4"
     version = VERSION
     cargo_version = ".".join(version.split("_")[0].split(".")[:3])
     print(f"[INFO] Build version: {version}")

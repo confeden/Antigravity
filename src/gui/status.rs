@@ -242,7 +242,8 @@ impl Facts {
             proxy_blocked: blocker(relay, "proxy"),
             door_blocked: blocker(relay, "door"),
             dns_blocked: blocker(relay, "dns"),
-            cut_off: relay.is_some_and(crate::gate::Report::cut_off),
+            cut_off: !crate::dns_forwarder::free_checks_paused()
+                && relay.is_some_and(crate::gate::Report::cut_off),
             net_ok: gate.net_ok,
             relay_exe: relay.map(|r| r.exe.clone()).unwrap_or_default(),
             verify: gate.verify.as_ref().map(|v| (aged(v.ago), v.url.clone())),
@@ -418,6 +419,11 @@ fn exe_or_default(exe: &str) -> String {
     } else {
         "~/.local/share/agunlocker/ag_proxy".to_string()
     }
+}
+
+pub fn exclusion_path(f: &Facts, h: &Headline) -> Option<String> {
+    let exe = exe_or_default(&f.relay_exe);
+    h.detail.contains(&exe).then_some(exe)
 }
 
 /// One blocker as a line of the report: what, where, why.
@@ -601,8 +607,8 @@ pub fn headline(f: &Facts) -> Headline {
                     detail: format!(
                         "Служба обхода уже несколько минут не может соединиться ни с одним \
                          сервером, хотя у других программ интернет есть. Так бывает, когда её \
-                         блокирует антивирус или файрвол. Добавьте в исключения антивируса и в \
-                         разрешённые программы файрвола файл {} и нажмите «Починить».",
+                         блокирует антивирус или файрвол. Добавьте в исключения антивируса, \
+                         файрвола или VPN файл {} и нажмите «Починить».",
                         exe_or_default(&f.relay_exe)
                     ),
                     action: Some(Action::Repair),
@@ -1148,6 +1154,21 @@ mod tests {
         let h = headline(&blocked);
         assert_eq!(h.title, "Антивирус или файрвол не пропускает обход");
         assert_eq!(h.action, Some(Action::Repair));
+        assert!(exclusion_path(&blocked, &h).is_some());
+        let denied = Facts {
+            dns_blocked: Some(crate::gate::Blocker {
+                what: "dns".into(),
+                addr: "127.0.0.1:53".into(),
+                cause: "denied".into(),
+                by: String::new(),
+                error: "access denied".into(),
+            }),
+            ..working()
+        };
+        let hd = headline(&denied);
+        assert!(exclusion_path(&denied, &hd).is_some());
+        let ok = working();
+        assert!(exclusion_path(&ok, &headline(&ok)).is_none());
         let offline = Facts {
             cut_off: true,
             net_ok: Some(false),

@@ -747,7 +747,10 @@ pub fn serve(
         device.code, device.proof
     );
     let reply = match request_gateway(request.as_bytes()) {
-        Ok(reply) => reply,
+        Ok(reply) => {
+            crate::net::note_reached();
+            reply
+        }
         Err(msg) => {
             let log_line = format!(
                 "PAID отказ [conn={conn_id}] host={host}:{port} stage=connect status=0 reason=gateway_unreachable — {msg}"
