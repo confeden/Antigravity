@@ -1,4 +1,5 @@
 import argparse
+import concurrent.futures
 import json
 import os
 import plistlib
@@ -8,12 +9,104 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.request
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
+BELOW_NORMAL_FLAGS = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) if os.name == "nt" else 0
+DNS_AI_ENDPOINTS_URL = "https://raw.githubusercontent.com/confeden/DNS-AI/refs/heads/main/endpoints.json"
+_PRINT_LOCK = threading.Lock()
+
+
+def _log(message="", log_list=None):
+    if log_list is not None:
+        log_list.append(message)
+        return
+    with _PRINT_LOCK:
+        print(message, flush=True)
+
+
+def read_builtin_dns_ai(resolvers_path="src/resolvers.rs"):
+    with open(resolvers_path, "r", encoding="utf-8") as f:
+        src = f.read()
+    m_serial = re.search(r"const\s+DNS_AI_BUILTIN_SERIAL\s*:\s*u64\s*=\s*(\d+)\s*;", src)
+    if not m_serial:
+        raise RuntimeError(f"DNS_AI_BUILTIN_SERIAL не найден в {resolvers_path}")
+    m_addrs = re.search(
+        r"pub\s+static\s+DNS_AI\s*:.*?addrs\s*:\s*&\[(.*?)\]",
+        src,
+        flags=re.DOTALL,
+    )
+    if not m_addrs:
+        raise RuntimeError(f"DNS_AI.addrs не найден в {resolvers_path}")
+    addrs = re.findall(r'"([^"]+)"', m_addrs.group(1))
+    return int(m_serial.group(1)), addrs
+
+
+def check_dns_ai_endpoints(resolvers_path="src/resolvers.rs", timeout=8):
+    try:
+        builtin_serial, builtin_addrs = read_builtin_dns_ai(resolvers_path)
+    except Exception as e:
+        return {"status": "error", "summary": f"ошибка чтения {resolvers_path}: {e}", "details": {}}
+
+    req = urllib.request.Request(
+        DNS_AI_ENDPOINTS_URL,
+        headers={"User-Agent": "ag-unlocker-build"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return {"status": "offline", "summary": f"сеть/таймаут ({e})", "details": {}}
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("v") != 1 or not isinstance(data.get("serial"), int):
+            raise ValueError("неожиданная схема endpoints.json")
+        remote_serial = data["serial"]
+        updated = data.get("updated")
+        remote_v4 = [str(x).strip() for x in (data.get("v4") or []) if str(x).strip()]
+        remote_v6 = [str(x).strip() for x in (data.get("v6") or []) if str(x).strip()]
+        remote_addrs = remote_v4 + remote_v6
+        retired = {str(x).strip() for x in (data.get("retired") or []) if str(x).strip()}
+    except Exception as e:
+        return {"status": "error", "summary": f"ошибка разбора endpoints.json: {e}", "details": {}}
+
+    builtin_set = set(builtin_addrs)
+    remote_set = set(remote_addrs)
+    missing = [a for a in remote_addrs if a not in builtin_set]
+    extra = [a for a in builtin_addrs if a not in remote_set]
+    retired_hit = [a for a in builtin_addrs if a in retired]
+    details = {
+        "builtin_serial": builtin_serial,
+        "remote_serial": remote_serial,
+        "updated": updated,
+        "builtin_addrs": builtin_addrs,
+        "remote_addrs": remote_addrs,
+        "missing": missing,
+        "extra": extra,
+        "retired_hit": retired_hit,
+    }
+    if builtin_serial != remote_serial or missing or extra or retired_hit:
+        return {
+            "status": "stale",
+            "summary": (
+                f"serial в коде={builtin_serial}, на GitHub={remote_serial}"
+                + (f" ({updated})" if updated else "")
+            ),
+            "details": details,
+        }
+    return {
+        "status": "ok",
+        "summary": f"serial {remote_serial}, {len(remote_addrs)} адресов" + (f" ({updated})" if updated else ""),
+        "details": details,
+    }
 
 
 def read_canary_const(name, canary_rs_path=r"src\canary.rs"):
@@ -136,8 +229,12 @@ class BuildReport:
         self.finished = False       # cargo's own build-finished {"success": true}
         self.live = {}              # profile dir -> hashes of the units used there
         self.executables = {}       # bin target name -> the uplifted executable
+        self.all_executables = set()
         self.own_packages = set()   # this repo's packages...
         self.own_stems = set()      # ...and their targets' file stems
+        self.merge_lines(lines)
+
+    def merge_lines(self, lines):
         for line in lines:
             line = line.strip()
             if not line.startswith("{"):
@@ -155,6 +252,7 @@ class BuildReport:
                     self.own_stems.add(msg["target"]["name"].replace("-", "_"))
                 if msg.get("executable"):
                     self.executables[msg["target"]["name"]] = msg["executable"]
+                    self.all_executables.add(msg["executable"])
                 for path in msg.get("filenames") or []:
                     self._note(path)
             elif reason == "build-script-executed" and msg.get("out_dir"):
@@ -178,7 +276,8 @@ def cargo_build(args, env=None):
     """check_call() for a cargo build, plus its JSON messages: progress and
     diagnostics still render on the console, the messages are read off stdout."""
     proc = subprocess.Popen(args + [CARGO_JSON], stdout=subprocess.PIPE, env=env,
-                            text=True, encoding="utf-8", errors="replace")
+                            text=True, encoding="utf-8", errors="replace",
+                            creationflags=BELOW_NORMAL_FLAGS)
     report = BuildReport(proc.stdout)
     if proc.wait() != 0:
         raise subprocess.CalledProcessError(proc.returncode, args)
@@ -264,7 +363,7 @@ def prune_release_cache(target_dir, report, whole_dir):
         # it is told apart from a previous generation's. If no file matches, every
         # file named after our own targets stays.
         own = set()
-        for exe in report.executables.values():
+        for exe in report.all_executables or report.executables.values():
             if os.path.normcase(os.path.dirname(os.path.abspath(exe))) == os.path.normcase(profile):
                 try:
                     st = os.stat(exe)
@@ -494,7 +593,7 @@ def build_windows_installer(compiler, source, version, destination):
             compiler, "/Qp", f"/DAppVersion={version.replace('_', '.')}",
             f"/DAppExecutable={os.path.abspath(source)}", f"/DBuildOutput={staging}",
             os.path.abspath("installer.iss"),
-        ])
+        ], creationflags=BELOW_NORMAL_FLAGS)
         publish_windows_exe(os.path.join(staging, "setup.exe"), destination)
 
 
@@ -529,15 +628,37 @@ def prune_old_releases(release_dir, version):
     return removed, freed
 
 
-def print_prune(label, target_dir, result):
+def print_prune(label, target_dir, result, log_list=None):
     if isinstance(result, str):
-        print(f"[i] Кэш {label}-сборки не почищен: {result}. На сборку это не влияет.")
+        _log(f"[i] Кэш {label}-сборки не почищен: {result}. На сборку это не влияет.", log_list)
         return
     freed, kept = result
     line = f"[INFO] Кэш {label}-сборки: {_mb(kept)} в {target_dir}"
     if freed:
         line += f", удалено устаревшего {_mb(freed)}"
-    print(line + ".")
+    _log(line + ".", log_list)
+
+
+def _prune_aged_tree(root_dir, keep_days):
+    """Deletes entries under `root_dir` not accessed/modified in `keep_days` days,
+    only if at least one entry shows recent activity (guard against noatime)."""
+    if not os.path.isdir(root_dir):
+        return 0
+    cutoff = time.time() - keep_days * 86400
+    entries = _entries(root_dir)
+    if not entries:
+        return 0
+    recent = False
+    stale = []
+    for entry in entries:
+        ts = _last_use(entry.path, depth=3) if entry.is_dir(follow_symlinks=False) else _stat_times(entry.path)
+        if ts >= cutoff:
+            recent = True
+        else:
+            stale.append(entry.path)
+    if not recent:
+        return 0
+    return sum(_remove(p) for p in stale)
 
 
 def prune_wsl_cache(target_dir, label):
@@ -546,6 +667,52 @@ def prune_wsl_cache(target_dir, label):
               errors="replace") as f:
         report = BuildReport(f)
     print_prune(label, target_dir, prune_release_cache(target_dir, report, whole_dir=True))
+
+
+def prune_wsl_caches(target_dir, message_files):
+    """Prunes the shared WSL cache using the union of live units from all target
+    builds (Linux + macOS), cleans temporary logs, legacy dirs and old zig cache."""
+    combined = BuildReport([])
+    for name in message_files:
+        path = os.path.join(target_dir, name)
+        if not os.path.isfile(path):
+            print_prune("WSL (Linux + macOS)", target_dir, f"не найден {name}")
+            return
+        with open(path, encoding="utf-8", errors="replace") as f:
+            part = BuildReport(f)
+        if not part.finished:
+            print_prune("WSL (Linux + macOS)", target_dir, f"сборка {name} не завершилась")
+            return
+        for profile, units in part.live.items():
+            combined.live.setdefault(profile, set()).update(units)
+        combined.executables.update(part.executables)
+        combined.all_executables.update(part.all_executables)
+        combined.own_packages.update(part.own_packages)
+        combined.own_stems.update(part.own_stems)
+    combined.finished = True
+    result = prune_release_cache(target_dir, combined, whole_dir=True)
+    print_prune("WSL (Linux + macOS)", target_dir, result)
+    if not isinstance(result, str):
+        for entry in _entries(target_dir):
+            if (entry.name.startswith("messages") and entry.name.endswith(".json")) or (
+                entry.name.startswith("build") and entry.name.endswith(".log")
+            ):
+                _remove(entry.path)
+        parent = os.path.dirname(os.path.abspath(target_dir))
+        legacy_freed = 0
+        for legacy in ("target-linux", "target-mac"):
+            legacy_path = os.path.join(parent, legacy)
+            if os.path.exists(legacy_path):
+                legacy_freed += _remove(legacy_path)
+        if legacy_freed:
+            print(f"[INFO] Удалены старые раздельные WSL-кэши: {_mb(legacy_freed)}.")
+    zig_cache = os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+        "cargo-zigbuild",
+    )
+    zig_freed = _prune_aged_tree(zig_cache, DEV_CACHE_KEEP_DAYS)
+    if zig_freed:
+        print(f"[INFO] Кэш cargo-zigbuild: удалено устаревшего {_mb(zig_freed)}.")
 
 
 def prune_linux_cache(target_dir):
@@ -604,6 +771,7 @@ def compress_exe_inplace(exe_path):
         subprocess.check_call(
             [upx, "--best", "--lzma", exe_path],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=BELOW_NORMAL_FLAGS,
         )
     except Exception as e:
         print(f"[WARNING] Не удалось сжать exe с помощью UPX: {e}")
@@ -645,6 +813,7 @@ def _wsl_run(distro, bash_cmd, capture=True):
         stderr=subprocess.STDOUT if capture else None,
         text=True, encoding="utf-8", errors="replace",
         env=dict(os.environ, WSL_UTF8="1"),
+        creationflags=BELOW_NORMAL_FLAGS,
     )
     if res.stdout:
         res.stdout = res.stdout.replace("\x00", "")  # a WSL too old for WSL_UTF8
@@ -708,23 +877,33 @@ def config_rustflags(triple):
         return list(tomllib.load(f)["target"][triple]["rustflags"])
 
 
-def check_shipped_binary(path, needles, windows):
+def find_lld_link():
+    found = shutil.which("lld-link")
+    if found and os.path.isfile(found):
+        return os.path.abspath(found)
+    default = r"C:\Program Files\LLVM\bin\lld-link.exe"
+    if os.path.isfile(default):
+        return default
+    return None
+
+
+def check_shipped_binary(path, needles, windows, log_list=None):
     """Measured, not assumed: warns when the binary still names the build
     machine, or (Windows) still needs the Visual C++ runtime DLL."""
     try:
         with open(path, "rb") as f:
             data = f.read().lower()
     except OSError as e:
-        print(f"[WARNING] {path} не прочитан для проверки: {e}")
+        _log(f"[WARNING] {path} не прочитан для проверки: {e}", log_list)
         return
     leaked = [n for n in needles if n and n.lower().encode("utf-8") in data]
     if leaked:
-        print(f"[WARNING] {os.path.basename(path)} содержит пути сборочной машины: {', '.join(leaked)}")
+        _log(f"[WARNING] {os.path.basename(path)} содержит пути сборочной машины: {', '.join(leaked)}", log_list)
     else:
-        print(f"[INFO] {os.path.basename(path)}: путей сборочной машины нет.")
+        _log(f"[INFO] {os.path.basename(path)}: путей сборочной машины нет.", log_list)
     if windows and b"vcruntime140.dll" in data:
-        print(f"[WARNING] {os.path.basename(path)} требует VCRUNTIME140.dll - "
-              f"статический CRT не применился (.cargo/config.toml).")
+        _log(f"[WARNING] {os.path.basename(path)} требует VCRUNTIME140.dll - "
+             f"статический CRT не применился (.cargo/config.toml).", log_list)
 
 
 # Oldest glibc the Linux bundle has to start on.
@@ -751,10 +930,14 @@ def check_shipped_binary(path, needles, windows):
 LINUX_GLIBC = "2.17"
 LINUX_TARGET = "x86_64-unknown-linux-gnu"
 
-# The Linux build's cache, on the WSL distro's own filesystem. It used to be
+# The shared WSL build cache, on the distro's own filesystem. It used to be
 # target-linux\ beside the sources, where every file rustc wrote crossed the 9P
 # bridge onto the Windows drive - and was deleted after every build anyway.
-LINUX_CACHE = "${XDG_CACHE_HOME:-$HOME/.cache}/ag_unlocker/target-linux"
+# Sharing one target-wsl directory between Linux and macOS lets host proc-macros
+# and build-dependencies compile once.
+WSL_CACHE = "${XDG_CACHE_HOME:-$HOME/.cache}/ag_unlocker/target-wsl"
+LINUX_CACHE = WSL_CACHE
+WSL_NICE = 'if command -v ionice >/dev/null 2>&1; then _NICE="nice -n 10 ionice -c 2 -n 7"; else _NICE="nice -n 10"; fi; '
 
 
 def _version_tuple(v):
@@ -786,28 +969,34 @@ def linux_glibc_baseline(distro, elf_wsl_path):
     return found[len("GLIBC_"):] if found.startswith("GLIBC_") else None
 
 
-def build_linux_bundle(version, output_dir):
+def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=False, log_list=None, timings=None):
     """Builds the Linux ELF in WSL and returns the installer archive or None."""
     import tarfile
 
     # Where the Linux target dir lived before LINUX_CACHE.
     shutil.rmtree("target-linux", ignore_errors=True)
+    t0 = time.monotonic()
 
     try:
-        distro = find_wsl_distro()
+        if distro is None:
+            distro = find_wsl_distro()
         if not distro:
-            print("[i] Linux-сборка пропущена: не найден WSL-дистрибутив с cargo "
-                  "(установите rustup в WSL: 'curl https://sh.rustup.rs -sSf | sh').")
+            _log("[i] Linux-сборка пропущена: не найден WSL-дистрибутив с cargo "
+                 "(установите rustup в WSL: 'curl https://sh.rustup.rs -sSf | sh').", log_list)
             return None
-        print(f"[INFO] Сборка Linux-версии в WSL ({distro})...")
+        _log(f"[INFO] Сборка Linux-версии в WSL ({distro})...", log_list)
 
         repo_wsl = _win_to_wsl_path(os.getcwd())
         probe = _wsl_run(
             distro,
             '. "$HOME/.cargo/env" 2>/dev/null; '
+            'printf "WSL_HOME=%s\\n" "$HOME"; '
             "command -v cargo-zigbuild >/dev/null && echo OK",
         )
-        has_zigbuild = bool(probe and probe.returncode == 0 and "OK" in (probe.stdout or ""))
+        probe_out = probe.stdout or ""
+        has_zigbuild = bool(probe and probe.returncode == 0 and "OK" in probe_out)
+        wsl_home_lines = [l.strip()[9:] for l in probe_out.splitlines() if l.strip().startswith("WSL_HOME=")]
+        wsl_home = wsl_home_lines[-1] if wsl_home_lines else ""
 
         if has_zigbuild:
             cargo_cmd = "cargo zigbuild --release --bin ag_unlocker --target %s.%s" % (
@@ -817,80 +1006,78 @@ def build_linux_bundle(version, output_dir):
             # Still build - the bundle is better than no bundle - but say plainly
             # what the fallback costs, because the damage is invisible in the
             # output and lands on the user's machine as a refusal to start.
-            print(f"[WARNING] cargo-zigbuild не найден в WSL - собираю нативно. Бандл "
-                  f"потребует glibc сборочной машины, а не {LINUX_GLIBC}, и не запустится "
-                  f"на дистрибутивах старше неё.")
-            print("          Поставить: pip3 install --user --break-system-packages ziglang "
-                  "&& cargo install cargo-zigbuild")
+            _log(f"[WARNING] cargo-zigbuild не найден в WSL - собираю нативно. Бандл "
+                 f"потребует glibc сборочной машины, а не {LINUX_GLIBC}, и не запустится "
+                 f"на дистрибутивах старше неё.", log_list)
+            _log("          Поставить: pip3 install --user --break-system-packages ziglang "
+                 "&& cargo install cargo-zigbuild", log_list)
             cargo_cmd = "cargo build --release --bin ag_unlocker"
             elf_in_cache = "release/ag_unlocker"
 
         # cargo's JSON messages go to a file in the cache, for the prune below to
         # read there; its console output goes to a log beside them, and only the
         # log's tail comes back here. No pipe: cargo's own exit status is the one
-        # that counts. Through `| tail -3` it used to be tail's, so a failed build
-        # was noticed only because target-linux had been wiped - over a kept cache
-        # it would have shipped the previous ELF.
-        # The paths rewritten are the distro's own ($HOME, CARGO_HOME), and the
-        # checkout as WSL sees it. \x1f-separated, so a space in a path is safe.
+        # that counts.
         remap = (
             'export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~"$\'\\x1f\''
             '"--remap-path-prefix=%s=/ag_unlocker"$\'\\x1f\''
             '"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"; '
         ) % repo_wsl
-        # The full version, build number included, as the Windows build gets it
-        # (build.rs → `update::current_version`). Without it the ELF called itself
-        # plain "2.15.0", so every Linux build - `2.15.0_1` too - showed «новая
-        # версия» for the very release it was, and the TUI title said 2.15.0.
         full_version = 'export AG_FULL_VERSION="%s"; ' % version
+        jobs_env = f'export CARGO_BUILD_JOBS={int(jobs)}; ' if jobs else ""
+        msg_file = "messages-linux.json" if defer_prune else "messages.json"
+        log_file = "build-linux.log" if defer_prune else "build.log"
         build_cmd = (
             '. "$HOME/.cargo/env"; cd "%s" || exit 1; T="%s"; mkdir -p "$T" || exit 1; '
-            + remap + full_version +
+            + WSL_NICE + remap + full_version + jobs_env +
             'echo "TARGET_DIR=$T"; '
-            '%s --target-dir "$T" %s >"$T/messages.json" 2>"$T/build.log"; rc=$?; '
-            'if [ $rc -eq 0 ]; then tail -n 3 "$T/build.log"; else tail -n 40 "$T/build.log"; fi; '
+            '$_NICE %s --target-dir "$T" %s >"$T/%s" 2>"$T/%s"; rc=$?; '
+            'if [ $rc -eq 0 ]; then tail -n 3 "$T/%s"; else tail -n 40 "$T/%s"; fi; '
             'exit $rc'
-        ) % (repo_wsl, LINUX_CACHE, cargo_cmd, CARGO_JSON)
+        ) % (repo_wsl, LINUX_CACHE, cargo_cmd, CARGO_JSON, msg_file, log_file, log_file, log_file)
         res = _wsl_run(distro, build_cmd, capture=True)
         lines = [l.rstrip() for l in (res.stdout or "").splitlines() if l.strip()]
         marker = [l.strip() for l in lines if l.strip().startswith("TARGET_DIR=")]
         target_dir = marker[0][len("TARGET_DIR="):] if marker else None
         shown = "\n".join(l for l in lines if not l.strip().startswith("TARGET_DIR="))
         if shown:
-            print(shown)
+            _log(shown, log_list)
         if res.returncode != 0 or not target_dir:
-            print("[WARNING] Linux-сборка не удалась (см. вывод выше).")
+            _log("[WARNING] Linux-сборка не удалась (см. вывод выше).", log_list)
             return None
 
         elf = "%s/%s" % (target_dir, elf_in_cache)
-        if _wsl_run(distro, 'test -f "%s"' % elf).returncode != 0:
-            print(f"[WARNING] ELF не найден по пути {elf} - Linux-бандл не собран.")
-            return None
-
-        # Report the baseline that was actually produced, and complain when it is
-        # not the one asked for - the whole point of pinning it is lost if nobody
-        # checks (that is how the GLIBC_2.39 bundle shipped).
-        baseline = linux_glibc_baseline(distro, elf)
-        if baseline is None:
-            print("[WARNING] Планка glibc не проверена. Проверьте objdump в WSL.")
-            return None
-        if _version_tuple(baseline) > _version_tuple(LINUX_GLIBC):
-            print(f"[WARNING] ELF требует glibc {baseline}, хотя собирался под "
-                  f"{LINUX_GLIBC} - планка не удержана, проверьте цель сборки.")
-            return None
-        print(f"[INFO] Linux-бандл требует glibc {baseline} и старше.")
-
         bundle = os.path.join(output_dir, f"AG_{version}_linux")
         if os.path.exists(bundle):
             shutil.rmtree(bundle, ignore_errors=True)
         os.makedirs(bundle, exist_ok=True)
 
-        # The ELF - on the distro's filesystem, so WSL copies it across - plus the
-        # launcher assets from linux/.
-        copied = _wsl_run(distro, 'cp "%s" "%s/ag_unlocker"' % (elf, _win_to_wsl_path(bundle)))
-        if copied.returncode != 0:
-            print(f"[WARNING] ELF не скопирован в бандл: {(copied.stdout or '').strip()}")
+        # Verify ELF exists, inspect its glibc baseline, and copy it in one WSL call.
+        check_and_copy = _wsl_run(
+            distro,
+            'test -f "%s" || { echo "NOELF"; exit 1; }; '
+            'GL=$(objdump -T "%s" 2>/dev/null | grep -o "GLIBC_[0-9.]*" | sort -V | tail -1); '
+            'echo "GLIBC=${GL#GLIBC_}"; '
+            'cp "%s" "%s/ag_unlocker"' % (elf, elf, elf, _win_to_wsl_path(bundle)),
+        )
+        copy_out = check_and_copy.stdout or ""
+        if "NOELF" in copy_out:
+            _log(f"[WARNING] ELF не найден по пути {elf} - Linux-бандл не собран.", log_list)
             return None
+        glibc_lines = [l.strip()[6:] for l in copy_out.splitlines() if l.strip().startswith("GLIBC=")]
+        baseline = glibc_lines[-1] if glibc_lines and glibc_lines[-1] else None
+        if baseline is None:
+            _log("[WARNING] Планка glibc не проверена. Проверьте objdump в WSL.", log_list)
+            return None
+        if _version_tuple(baseline) > _version_tuple(LINUX_GLIBC):
+            _log(f"[WARNING] ELF требует glibc {baseline}, хотя собирался под "
+                 f"{LINUX_GLIBC} - планка не удержана, проверьте цель сборки.", log_list)
+            return None
+        if check_and_copy.returncode != 0:
+            _log(f"[WARNING] ELF не скопирован в бандл: {copy_out.strip()}", log_list)
+            return None
+        _log(f"[INFO] Linux-бандл требует glibc {baseline} и старше.", log_list)
+
         for name in ("launch.sh", "install.sh", "README.md"):
             shutil.copy2(os.path.join("linux", name), os.path.join(bundle, name))
 
@@ -924,35 +1111,35 @@ def build_linux_bundle(version, output_dir):
                 tarinfo.mode = 0o755
             return tarinfo
 
-        with tarfile.open(tar_path, "w:gz") as tar:
+        with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar:
             tar.add(bundle, arcname=f"AG_{version}_linux", filter=_exec_bits)
 
-        wsl_home = _wsl_run(distro, 'printf %s "$HOME"')
-        wsl_home = ((wsl_home.stdout or "").strip().splitlines() or [""])[-1].strip() if wsl_home else ""
         check_shipped_binary(os.path.join(bundle, "ag_unlocker"),
-                             [wsl_home + "/", "/.cargo/registry"], windows=False)
+                             [wsl_home + "/", "/.cargo/registry"] if wsl_home else ["/.cargo/registry"],
+                             windows=False, log_list=log_list)
 
         elf_size = os.path.getsize(os.path.join(bundle, "ag_unlocker")) // 1024
-        print(f"[УСПЕХ] Linux-бандл: {bundle} (ELF {elf_size} КБ)")
-        print(f"        Архив для переноса на машину: {tar_path}")
+        _log(f"[УСПЕХ] Linux-бандл: {bundle} (ELF {elf_size} КБ)", log_list)
+        _log(f"        Архив для переноса на машину: {tar_path}", log_list)
 
-        # The bundle is assembled; only now is it known what the cache must keep.
-        # python3 inside the distro, where the cache's files are local.
-        pruned = _wsl_run(
-            distro,
-            'python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); '
-            'import build_rust; build_rust.prune_linux_cache(sys.argv[2])" "%s" "%s"'
-            % (repo_wsl, target_dir),
-        )
-        said = (pruned.stdout or "").strip().splitlines()
-        if pruned.returncode == 0:
-            print("\n".join(said))
-        else:
-            print("[i] Кэш Linux-сборки не почищен (нужен python3 в WSL): %s"
-                  % (said[-1] if said else "нет ответа"))
+        if not defer_prune:
+            pruned = _wsl_run(
+                distro,
+                'python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); '
+                'import build_rust; build_rust.prune_linux_cache(sys.argv[2])" "%s" "%s"'
+                % (repo_wsl, target_dir),
+            )
+            said = (pruned.stdout or "").strip().splitlines()
+            if pruned.returncode == 0:
+                _log("\n".join(said), log_list)
+            else:
+                _log("[i] Кэш Linux-сборки не почищен (нужен python3 в WSL): %s"
+                     % (said[-1] if said else "нет ответа"), log_list)
+        if timings is not None:
+            timings["linux"] = time.monotonic() - t0
         return tar_path
     except Exception as e:
-        print(f"[WARNING] Linux-сборка пропущена из-за ошибки: {e}")
+        _log(f"[WARNING] Linux-сборка пропущена из-за ошибки: {e}", log_list)
         return None
 
 
@@ -972,7 +1159,7 @@ MACOS_TARGET = "aarch64-apple-darwin"
 # cc-rs builds the C parts (ring) for the same or an older system.
 MACOS_DEPLOYMENT_TARGET = "11.0"
 MACOS_SDK_DIR = "${XDG_DATA_HOME:-$HOME/.local/share}/macos-sdk"
-MACOS_CACHE = "${XDG_CACHE_HOME:-$HOME/.cache}/ag_unlocker/target-mac"
+MACOS_CACHE = WSL_CACHE
 
 LC_CODE_SIGNATURE = 0x1D
 
@@ -1150,19 +1337,22 @@ def verify_macos_app_bundle(app_dir, expected_identifier="com.confeden.ai-unlock
     return True, "ad-hoc bundle signature ok"
 
 
-def build_macos_bundle(version, output_dir):
+def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=False, log_list=None, timings=None):
     """Cross-builds the arm64 Mach-O in WSL and returns the installer archive or None."""
     import tarfile
+    t0 = time.monotonic()
 
     try:
-        distro = find_wsl_distro()
+        if distro is None:
+            distro = find_wsl_distro()
         if not distro:
-            print("[i] macOS-сборка пропущена: не найден WSL-дистрибутив с cargo.")
+            _log("[i] macOS-сборка пропущена: не найден WSL-дистрибутив с cargo.", log_list)
             return None
         repo_wsl = _win_to_wsl_path(os.getcwd())
         probe = _wsl_run(
             distro,
             '. "$HOME/.cargo/env" 2>/dev/null; export PATH="$HOME/.local/bin:$PATH"; '
+            'echo "WSL_HOME=$HOME"; '
             'command -v cargo-zigbuild >/dev/null || { echo NOZIG; exit 0; }; '
             'command -v rcodesign >/dev/null || { echo NORCODESIGN; exit 0; }; '
             'rustup target list --installed | grep -qx %s || rustup target add %s >/dev/null 2>&1; '
@@ -1173,23 +1363,25 @@ def build_macos_bundle(version, output_dir):
         )
         out = probe.stdout or ""
         if "NOZIG" in out:
-            print("[i] macOS-сборка пропущена: нет cargo-zigbuild в WSL "
-                  "(pip3 install --user --break-system-packages ziglang && cargo install cargo-zigbuild).")
+            _log("[i] macOS-сборка пропущена: нет cargo-zigbuild в WSL "
+                 "(pip3 install --user --break-system-packages ziglang && cargo install cargo-zigbuild).", log_list)
             return None
         if "NORCODESIGN" in out:
-            print("[i] macOS-сборка пропущена: нет rcodesign в WSL (~/.local/bin/rcodesign).")
+            _log("[i] macOS-сборка пропущена: нет rcodesign в WSL (~/.local/bin/rcodesign).", log_list)
             return None
         if "NOTARGET" in out:
-            print(f"[i] macOS-сборка пропущена: не ставится цель {MACOS_TARGET} "
-                  f"(rustup target add {MACOS_TARGET}).")
+            _log(f"[i] macOS-сборка пропущена: не ставится цель {MACOS_TARGET} "
+                 f"(rustup target add {MACOS_TARGET}).", log_list)
             return None
         sdk = [l.strip()[4:] for l in out.splitlines() if l.strip().startswith("SDK=")]
         if not sdk:
-            print("[i] macOS-сборка пропущена: нет macOS SDK. Распакуйте MacOSX<ver>.sdk в "
-                  "~/.local/share/macos-sdk/ внутри WSL.")
+            _log("[i] macOS-сборка пропущена: нет macOS SDK. Распакуйте MacOSX<ver>.sdk в "
+                 "~/.local/share/macos-sdk/ внутри WSL.", log_list)
             return None
         sdk = sdk[-1]
-        print(f"[INFO] Сборка macOS-версии в WSL ({distro}, {sdk.rsplit('/', 1)[-1]})...")
+        wsl_home_lines = [l.strip()[9:] for l in out.splitlines() if l.strip().startswith("WSL_HOME=")]
+        wsl_home = wsl_home_lines[-1] if wsl_home_lines else ""
+        _log(f"[INFO] Сборка macOS-версии в WSL ({distro}, {sdk.rsplit('/', 1)[-1]})...", log_list)
 
         # Same shape as the Linux build: cargo's own exit status counts, JSON to a
         # file for the cache prune, only the log's tail comes back.
@@ -1198,26 +1390,30 @@ def build_macos_bundle(version, output_dir):
             '"--remap-path-prefix=%s=/ag_unlocker"$\'\\x1f\''
             '"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"; '
         ) % repo_wsl
+        jobs_env = f'export CARGO_BUILD_JOBS={int(jobs)}; ' if jobs else ""
+        msg_file = "messages-macos.json" if defer_prune else "messages.json"
+        log_file = "build-macos.log" if defer_prune else "build.log"
         build_cmd = (
             '. "$HOME/.cargo/env"; export PATH="$HOME/.local/bin:$PATH"; '
             'cd "%s" || exit 1; T="%s"; mkdir -p "$T" || exit 1; '
-            + remap +
+            + WSL_NICE + remap + jobs_env +
             'export AG_FULL_VERSION="%s" SDKROOT="%s" MACOSX_DEPLOYMENT_TARGET="%s"; '
             'echo "TARGET_DIR=$T"; '
-            'cargo zigbuild --release --bin ag_unlocker --target %s --target-dir "$T" %s '
-            '>"$T/messages.json" 2>"$T/build.log"; rc=$?; '
-            'if [ $rc -eq 0 ]; then tail -n 3 "$T/build.log"; else tail -n 40 "$T/build.log"; fi; '
+            '$_NICE cargo zigbuild --release --bin ag_unlocker --target %s --target-dir "$T" %s '
+            '>"$T/%s" 2>"$T/%s"; rc=$?; '
+            'if [ $rc -eq 0 ]; then tail -n 3 "$T/%s"; else tail -n 40 "$T/%s"; fi; '
             'exit $rc'
-        ) % (repo_wsl, MACOS_CACHE, version, sdk, MACOS_DEPLOYMENT_TARGET, MACOS_TARGET, CARGO_JSON)
+        ) % (repo_wsl, MACOS_CACHE, version, sdk, MACOS_DEPLOYMENT_TARGET, MACOS_TARGET, CARGO_JSON,
+             msg_file, log_file, log_file, log_file)
         res = _wsl_run(distro, build_cmd, capture=True)
         lines = [l.rstrip() for l in (res.stdout or "").splitlines() if l.strip()]
         marker = [l.strip() for l in lines if l.strip().startswith("TARGET_DIR=")]
         target_dir = marker[0][len("TARGET_DIR="):] if marker else None
         shown = "\n".join(l for l in lines if not l.strip().startswith("TARGET_DIR="))
         if shown:
-            print(shown)
+            _log(shown, log_list)
         if res.returncode != 0 or not target_dir:
-            print("[WARNING] macOS-сборка не удалась (см. вывод выше) - macOS-бандл не обновлён.")
+            _log("[WARNING] macOS-сборка не удалась (см. вывод выше) - macOS-бандл не обновлён.", log_list)
             return None
 
         binary = "%s/%s/release/ag_unlocker" % (target_dir, MACOS_TARGET)
@@ -1232,13 +1428,13 @@ def build_macos_bundle(version, output_dir):
         shipped = os.path.join(macos_dir, "ag_unlocker")
         copied = _wsl_run(distro, 'cp "%s" "%s"' % (binary, _win_to_wsl_path(shipped)))
         if copied.returncode != 0:
-            print(f"[WARNING] Mach-O не скопирован в бандл: {(copied.stdout or '').strip()}")
+            _log(f"[WARNING] Mach-O не скопирован в бандл: {(copied.stdout or '').strip()}", log_list)
             shutil.rmtree(bundle, ignore_errors=True)
             return None
         signed = macho_is_signed(shipped)
         if not signed:
-            print("[WARNING] macOS-бинарник %s - на arm64 он не запустится; бандл не собран."
-                  % ("не arm64 Mach-O" if signed is None else "без подписи (LC_CODE_SIGNATURE)"))
+            _log("[WARNING] macOS-бинарник %s - на arm64 он не запустится; бандл не собран."
+                 % ("не arm64 Mach-O" if signed is None else "без подписи (LC_CODE_SIGNATURE)"), log_list)
             shutil.rmtree(bundle, ignore_errors=True)
             return None
 
@@ -1263,10 +1459,11 @@ def build_macos_bundle(version, output_dir):
         app_wsl = _win_to_wsl_path(app_dir)
         sign_cmd = (
             'export PATH="$HOME/.local/bin:$PATH"; '
+            + WSL_NICE +
             'TMP=$(mktemp -d) || exit 1; '
             'trap \'rm -rf "$TMP"\' EXIT; '
             'cp -R "%s" "$TMP/AI Unlocker.app" || exit 1; '
-            'rcodesign sign "$TMP/AI Unlocker.app" || exit 1; '
+            '$_NICE rcodesign sign "$TMP/AI Unlocker.app" || exit 1; '
             'mkdir -p "%s/Contents/_CodeSignature" || exit 1; '
             'cp "$TMP/AI Unlocker.app/Contents/MacOS/ag_unlocker" "%s/Contents/MacOS/ag_unlocker" || exit 1; '
             'cp "$TMP/AI Unlocker.app/Contents/_CodeSignature/CodeResources" "%s/Contents/_CodeSignature/CodeResources" || exit 1'
@@ -1274,15 +1471,15 @@ def build_macos_bundle(version, output_dir):
         )
         resign_res = _wsl_run(distro, sign_cmd, capture=True)
         if resign_res.returncode != 0:
-            print(f"[WARNING] Не удалось подписать AI Unlocker.app через rcodesign: {(resign_res.stdout or '').strip()}")
+            _log(f"[WARNING] Не удалось подписать AI Unlocker.app через rcodesign: {(resign_res.stdout or '').strip()}", log_list)
             shutil.rmtree(bundle, ignore_errors=True)
             return None
         ok, reason = verify_macos_app_bundle(app_dir)
         if not ok:
-            print(f"[WARNING] macOS-бандл не прошёл проверку подписи ({reason}) - бандл не собран.")
+            _log(f"[WARNING] macOS-бандл не прошёл проверку подписи ({reason}) - бандл не собран.", log_list)
             shutil.rmtree(bundle, ignore_errors=True)
             return None
-        print("[INFO] AI Unlocker.app подписан ad-hoc (rcodesign, с CodeResources).")
+        _log("[INFO] AI Unlocker.app подписан ad-hoc (rcodesign, с CodeResources).", log_list)
 
         with open(os.path.join("macos", "install.sh"), "r", encoding="utf-8") as f:
             install_sh = f.read().replace("\r\n", "\n")
@@ -1300,31 +1497,64 @@ def build_macos_bundle(version, output_dir):
                 tarinfo.mode = 0o644
             return tarinfo
 
-        with tarfile.open(tar_path, "w:gz") as tar:
+        with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar:
             tar.add(bundle, arcname=name, filter=_exec_bits)
 
-        wsl_home = _wsl_run(distro, 'printf %s "$HOME"')
-        wsl_home = ((wsl_home.stdout or "").strip().splitlines() or [""])[-1].strip() if wsl_home else ""
-        check_shipped_binary(shipped, [wsl_home + "/", "/.cargo/registry"], windows=False)
-        print(f"[УСПЕХ] macOS-бандл: {bundle} (Mach-O {os.path.getsize(shipped) // 1024} КБ)")
-        print(f"        Архив для переноса на Mac: {tar_path}")
+        check_shipped_binary(shipped,
+                             [wsl_home + "/", "/.cargo/registry"] if wsl_home else ["/.cargo/registry"],
+                             windows=False, log_list=log_list)
+        _log(f"[УСПЕХ] macOS-бандл: {bundle} (Mach-O {os.path.getsize(shipped) // 1024} КБ)", log_list)
+        _log(f"        Архив для переноса на Mac: {tar_path}", log_list)
 
-        pruned = _wsl_run(
-            distro,
-            'python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); '
-            'import build_rust; build_rust.prune_wsl_cache(sys.argv[2], sys.argv[3])" "%s" "%s" macOS'
-            % (repo_wsl, target_dir),
-        )
-        said = (pruned.stdout or "").strip().splitlines()
-        if pruned.returncode == 0:
-            print("\n".join(said))
-        else:
-            print("[i] Кэш macOS-сборки не почищен (нужен python3 в WSL): %s"
-                  % (said[-1] if said else "нет ответа"))
+        if not defer_prune:
+            pruned = _wsl_run(
+                distro,
+                'python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); '
+                'import build_rust; build_rust.prune_wsl_cache(sys.argv[2], sys.argv[3])" "%s" "%s" macOS'
+                % (repo_wsl, target_dir),
+            )
+            said = (pruned.stdout or "").strip().splitlines()
+            if pruned.returncode == 0:
+                _log("\n".join(said), log_list)
+            else:
+                _log("[i] Кэш macOS-сборки не почищен (нужен python3 в WSL): %s"
+                     % (said[-1] if said else "нет ответа"), log_list)
+        if timings is not None:
+            timings["macos"] = time.monotonic() - t0
         return tar_path
     except Exception as e:
-        print(f"[WARNING] macOS-сборка пропущена из-за ошибки: {e}")
+        _log(f"[WARNING] macOS-сборка пропущена из-за ошибки: {e}", log_list)
         return None
+
+
+def _report_dns_ai_check(result, allow_stale, require_fresh):
+    status = result.get("status")
+    summary = result.get("summary", "")
+    details = result.get("details") or {}
+    if status == "ok":
+        print(f"[INFO] DNS-AI endpoints.json актуален ({summary}).")
+        return
+    if status in ("offline", "error"):
+        print(f"[WARNING] Не удалось сверить DNS-AI endpoints.json: {summary} (сборка продолжена).")
+        return
+    print(f"[WARNING] DNS-AI адреса в src/resolvers.rs расходятся с endpoints.json ({summary}):")
+    if details.get("missing"):
+        print(f"          Добавить из GitHub: {', '.join(details['missing'])}")
+    if details.get("extra"):
+        print(f"          Лишние в коде: {', '.join(details['extra'])}")
+    if details.get("retired_hit"):
+        print(f"          Устаревшие (retired): {', '.join(details['retired_hit'])}")
+    if require_fresh and not allow_stale:
+        raise RuntimeError(
+            "DNS-AI адреса в src/resolvers.rs устарели относительно endpoints.json. "
+            "Обновите src/resolvers.rs или запустите с --allow-stale-dns-ai."
+        )
+
+
+def _cleanup_orphaned_staging(target_dir):
+    for entry in _entries(target_dir):
+        if entry.is_dir(follow_symlinks=False) and entry.name.startswith("ag-packages-"):
+            _remove(entry.path)
 
 
 def main(argv=None):
@@ -1335,16 +1565,32 @@ def main(argv=None):
         action="store_true",
         help="Локальная тестовая сборка в release/ для ярлыка build_rust Portable.lnk.",
     )
+    parser.add_argument(
+        "--allow-stale-dns-ai",
+        action="store_true",
+        help="Разрешить публикацию релиза, даже если адреса DNS-AI расходятся с endpoints.json.",
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=None,
+        help="Ограничение параллельных заданий rustc на платформу (по умолчанию авто).",
+    )
     args = parser.parse_args(argv)
 
     # Set correct working directory to where this script is located
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    t_total_start = time.monotonic()
     print("[INFO] Starting build process...")
 
-    VERSION = "2.36.0.5"
+    VERSION = "2.36.0.6"
     version = VERSION
     cargo_version = ".".join(version.split("_")[0].split(".")[:3])
     print(f"[INFO] Build version: {version}")
+
+    dns_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    dns_future = dns_pool.submit(check_dns_ai_endpoints)
 
     try:
         # 1. Sync the version in Cargo.toml so env!("CARGO_PKG_VERSION") matches this build.
@@ -1356,54 +1602,124 @@ def main(argv=None):
             with open("Cargo.toml", 'w', encoding='utf-8') as f:
                 f.write(synced)
 
-        # 2. Build the main binary for the requested profile.
+        # 2. Build setup.
         print("[INFO] Быстрая тестовая компиляция..." if args.portable
-              else "[INFO] Запуск компиляции (Release mode)...")
+              else "[INFO] Запуск параллельной компиляции (Release mode, BelowNormal)...")
         installer_compiler = None if args.portable else find_iscc()
         cargo_env = os.environ.copy()
         cargo_env["AG_FULL_VERSION"] = version
         home = os.path.expanduser("~")
         cargo_home = os.environ.get("CARGO_HOME") or os.path.join(home, ".cargo")
         cargo_env.pop("RUSTFLAGS", None)
-        cargo_env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+        win_flags = (
             config_rustflags("x86_64-pc-windows-msvc")
-            + remap_prefix_flags(home, os.getcwd(), cargo_home))
+            + remap_prefix_flags(home, os.getcwd(), cargo_home)
+        )
+        lld_link = None if args.portable else find_lld_link()
+        if lld_link:
+            win_flags.extend(["-C", f"linker={lld_link}"])
+        cargo_env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(win_flags)
+
+        cpu_count = os.cpu_count() or 8
+        if args.portable:
+            win_jobs = args.jobs or max(2, cpu_count - 2)
+        else:
+            parallel_jobs = args.jobs or max(2, min(4, (cpu_count - 2) // 2))
+            win_jobs = parallel_jobs
+        cargo_env["CARGO_BUILD_JOBS"] = str(win_jobs)
+
         # Named explicitly so that a CARGO_TARGET_DIR in the environment is ignored:
         # the prune below deletes every unit this build did not use, which in a
-        # directory shared with other projects would be all of theirs. In the repo,
-        # not on a faster system drive: measured, the same cold build ran within 3%
-        # on the owner's HDD and NVMe - rustc is CPU-bound once the OS caches files.
+        # directory shared with other projects would be all of theirs.
         target_dir = os.path.abspath("target")
-        command = ["cargo", "build", "--bin", "ag_unlocker", "--target-dir", target_dir]
-        if not args.portable:
-            command.append("--release")
-        build = cargo_build(command, env=cargo_env)
-        built_exe = build.executables.get("ag_unlocker")
-        if not built_exe or not os.path.isfile(built_exe):
-            raise RuntimeError("cargo не сообщил, где собранный exe")
-
         release_dir = os.path.abspath("release")
         os.makedirs(release_dir, exist_ok=True)
+        _cleanup_orphaned_staging(target_dir)
+
         if args.portable:
+            command = ["cargo", "build", "--bin", "ag_unlocker", "--target-dir", target_dir]
+            build = cargo_build(command, env=cargo_env)
+            built_exe = build.executables.get("ag_unlocker")
+            if not built_exe or not os.path.isfile(built_exe):
+                raise RuntimeError("cargo не сообщил, где собранный exe")
+            _report_dns_ai_check(dns_future.result(), args.allow_stale_dns_ai, require_fresh=False)
             portable_path = os.path.join(release_dir, f"AG_{version}_portable.exe")
             publish_windows_exe(built_exe, portable_path)
             print(f"Переносимая сборка Windows: {portable_path}")
             return 0
 
+        distro = find_wsl_distro()
+        timings = {}
+        wsl_logs = []
         out_path = os.path.join(release_dir, installer_filename(version))
-        check_shipped_binary(built_exe, [home + "\\", "\\.cargo\\registry"], windows=True)
+
         with tempfile.TemporaryDirectory(prefix="ag-packages-", dir=target_dir) as staging:
-            payload = built_exe
-            if UPX_ENABLED:
-                payload = os.path.join(staging, "ag_unlocker.exe")
-                shutil.copy2(built_exe, payload)
-                compress_exe_inplace(payload)
-            windows_package = os.path.join(staging, installer_filename(version))
-            build_windows_installer(installer_compiler, payload, version, windows_package)
-            linux_package = build_linux_bundle(version, staging)
-            macos_package = build_macos_bundle(version, staging)
+            def run_windows():
+                t0 = time.monotonic()
+                command = ["cargo", "build", "--bin", "ag_unlocker", "--target-dir", target_dir, "--release"]
+                build_res = cargo_build(command, env=cargo_env)
+                built_exe = build_res.executables.get("ag_unlocker")
+                if not built_exe or not os.path.isfile(built_exe):
+                    raise RuntimeError("cargo не сообщил, где собранный exe")
+                check_shipped_binary(built_exe, [home + "\\", "\\.cargo\\registry"], windows=True)
+                payload = built_exe
+                if UPX_ENABLED:
+                    payload = os.path.join(staging, "ag_unlocker.exe")
+                    shutil.copy2(built_exe, payload)
+                    compress_exe_inplace(payload)
+                win_pkg = os.path.join(staging, installer_filename(version))
+                build_windows_installer(installer_compiler, payload, version, win_pkg)
+                timings["windows"] = time.monotonic() - t0
+                return build_res, win_pkg
+
+            def run_wsl():
+                if not distro:
+                    _log("[i] Linux/macOS-сборки пропущены: не найден WSL-дистрибутив с cargo.", wsl_logs)
+                    return None, None
+                linux_pkg = build_linux_bundle(
+                    version, staging, distro=distro, jobs=parallel_jobs,
+                    defer_prune=True, log_list=wsl_logs, timings=timings,
+                )
+                macos_pkg = build_macos_bundle(
+                    version, staging, distro=distro, jobs=parallel_jobs,
+                    defer_prune=True, log_list=wsl_logs, timings=timings,
+                )
+                return linux_pkg, macos_pkg
+
+            if distro:
+                print(f"[INFO] WSL ({distro}, Linux -> macOS) запущен параллельно с Windows "
+                      f"(CARGO_BUILD_JOBS={parallel_jobs} на ветку, BelowNormal)...")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                win_future = pool.submit(run_windows)
+                wsl_future = pool.submit(run_wsl)
+                build, windows_package = win_future.result()
+                linux_package, macos_package = wsl_future.result()
+
+            if wsl_logs:
+                print()
+                print("\n".join(wsl_logs))
+
+            if distro and linux_package and macos_package:
+                repo_wsl = _win_to_wsl_path(os.getcwd())
+                pruned = _wsl_run(
+                    distro,
+                    'T="%s"; python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); '
+                    'import build_rust; build_rust.prune_wsl_caches(sys.argv[2], '
+                    '[\'messages-linux.json\', \'messages-macos.json\'])" "%s" "$T"'
+                    % (WSL_CACHE, repo_wsl),
+                )
+                said = (pruned.stdout or "").strip().splitlines()
+                if pruned.returncode == 0 and said:
+                    print("\n".join(said))
+                elif pruned.returncode != 0:
+                    print("[i] Кэш WSL-сборки не почищен (нужен python3 в WSL): %s"
+                          % (said[-1] if said else "нет ответа"))
+
             if not linux_package or not macos_package:
                 raise RuntimeError("Нужны установщики для Windows, Linux и macOS. Проверьте вывод WSL.")
+
+            _report_dns_ai_check(dns_future.result(), args.allow_stale_dns_ai, require_fresh=True)
+
             for package in (windows_package, linux_package, macos_package):
                 destination = os.path.join(release_dir, os.path.basename(package))
                 publish_windows_exe(package, destination)
@@ -1411,9 +1727,6 @@ def main(argv=None):
 
         # Provenance record. Written after compression so the hash is of the file
         # that actually ships.
-        # Row keyed by the full shipped version (e.g. 2.8.1.1); the token is
-        # derived from cargo_version (2.8.1) to match the value baked into the
-        # binary, since a 4th version digit doesn't change the canary salt.
         token = release_token(cargo_version)
         ledger = record_canary(version, token, out_path)
         print(f"\n[i] Канарейка релиза: {token}")
@@ -1432,6 +1745,17 @@ def main(argv=None):
             print(f"[INFO] target\\ (cargo test, rust-analyzer): удалено {_mb(freed)} того, "
                   f"что не использовалось {DEV_CACHE_KEEP_DAYS} дней.")
 
+        total_elapsed = time.monotonic() - t_total_start
+        parts = []
+        if "windows" in timings:
+            parts.append(f"Windows {timings['windows']:.1f}с")
+        if "linux" in timings:
+            parts.append(f"Linux {timings['linux']:.1f}с")
+        if "macos" in timings:
+            parts.append(f"macOS {timings['macos']:.1f}с")
+        parts.append(f"всего {total_elapsed:.1f}с")
+        print(f"[INFO] Время сборки: {' | '.join(parts)}")
+
         return 0
 
     except subprocess.CalledProcessError as e:
@@ -1441,6 +1765,8 @@ def main(argv=None):
     except Exception as e:
         print(f"\n[ОШИБКА] Непредвиденная ошибка сборки: {e}")
         return 1
+    finally:
+        dns_pool.shutdown(wait=False)
 
 if __name__ == "__main__":
     sys.exit(main())

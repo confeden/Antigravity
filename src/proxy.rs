@@ -1329,6 +1329,7 @@ fn serve_gate(client: TcpStream, host: &str, port: u16) {
     let started = Instant::now();
     let mut client = client;
     let mut tried_direct = false;
+    let mut tried: Vec<&'static str> = Vec::new();
     for kind in routes::order(|k| route_usable(k, host)) {
         if started.elapsed() >= GATE_OPEN_BUDGET {
             break;
@@ -1349,6 +1350,7 @@ fn serve_gate(client: TcpStream, host: &str, port: u16) {
             // Failed before any `200`: not the gate, just a route that would not
             // open. Out of the way of the next few connections.
             Err(returned) => {
+                tried.push(kind.label());
                 routes::stumble(kind);
                 returned
             }
@@ -1369,7 +1371,22 @@ fn serve_gate(client: TcpStream, host: &str, port: u16) {
             }
             return;
         }
+        tried.push("напрямую (резерв)");
     }
+    let tried_text = if tried.is_empty() {
+        "нет доступных маршрутов".to_string()
+    } else {
+        tried.join(", ")
+    };
+    let vpn_state = match vpn_exit() {
+        Some(true) => "ok",
+        Some(false) => "blocked",
+        None => "unknown",
+    };
+    crate::dns_forwarder::log_proxy(&format!(
+        "gate {host}: 502 — ни один маршрут не открылся (пробовали: {tried_text}; tunnel={}, vpn_exit={vpn_state})",
+        crate::net::tunnel_up()
+    ));
     client.write_all(RESP_BAD_GATEWAY).ok();
 }
 

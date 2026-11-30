@@ -88,12 +88,14 @@ pub fn detect() -> Option<Egress> {
 $phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
   Where-Object {$_.Status -eq 'Up'} | ForEach-Object {$_.ifIndex}); \
 $def=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue); \
+$split=@(Get-NetRoute -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -PolicyStore ActiveStore -ErrorAction SilentlyContinue | \
+  Where-Object {$phys -notcontains $_.ifIndex}); \
 $mine=@($def | Where-Object {$phys -contains $_.ifIndex -and $_.NextHop -ne '0.0.0.0'}); \
 if ($mine.Count -eq 0) { 'none' } else { \
   $best=$mine | Sort-Object {[int]$_.RouteMetric + \
     [int](Get-NetIPInterface -InterfaceIndex $_.ifIndex -AddressFamily IPv4 \
       -ErrorAction SilentlyContinue).InterfaceMetric} | Select-Object -First 1; \
-  $vpn=@($def | Where-Object {$phys -notcontains $_.ifIndex}).Count -gt 0; \
+  $vpn=(@($def | Where-Object {$phys -notcontains $_.ifIndex}).Count -gt 0) -or ($split.Count -gt 0); \
   '{0}|{1}|{2}' -f $best.ifIndex,$best.NextHop,$vpn }";
 
     let out = powershell(SCRIPT)?;

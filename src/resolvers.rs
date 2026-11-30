@@ -408,6 +408,8 @@ pub const PROVIDERS: &[Provider] = &[
 /// (spb3; public `:443/:853` closed). Its IPv6 pair (`2a00:b700:5::3:62`,
 /// `2a12:5940:d4ef::2`) is listed too; `doh.rs` benches failing addresses (30 s,
 /// doubling to 15 min) so lines without IPv6 pay once per bench.
+/// 2026-11-30 (`endpoints.json` serial 10): replaced retired `194.87.196.13`
+/// / `2a00:b700:5::3:62` with `46.29.165.153` / `2a00:b700:3::1:96`.
 /// At runtime, when `DNS_AI` is enabled and used, `maybe_refresh_dns_ai_endpoints`
 /// refreshes this address list from `DNS_AI_ENDPOINTS_URL` on startup and every
 /// 24 hours.
@@ -415,16 +417,16 @@ pub static DNS_AI: crate::doh::Endpoint = crate::doh::Endpoint {
     host: "dns.dns-ai.ru",
     path: "/dns-query",
     addrs: &[
-        "194.87.196.13",
         "45.15.184.29",
-        "2a00:b700:5::3:62",
+        "46.29.165.153",
         "2a12:5940:d4ef::2",
+        "2a00:b700:3::1:96",
     ],
 };
 
 const DNS_AI_ENDPOINTS_URL: &str =
     "https://github.com/confeden/DNS-AI/raw/refs/heads/main/endpoints.json";
-const DNS_AI_BUILTIN_SERIAL: u64 = 9;
+const DNS_AI_BUILTIN_SERIAL: u64 = 10;
 const DNS_AI_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const DNS_AI_RETRY_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const DNS_AI_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -2497,11 +2499,17 @@ pub fn dns_proxy_candidates(name: &str, if_index: u32) -> Vec<Ipv4Addr> {
 /// user's VPN when one holds it, so the edge is the one that tunnel's exit is
 /// served from. What the `Vpn` route connects to.
 ///
+/// When the default route returns nothing usable (e.g. a TUN `hijack-dns`
+/// returning FakeIP `198.18/15`, loopback, or dropping raw UDP:53) and a
+/// physical ISP interface is pinned, falls back to asking the reference
+/// resolvers via that physical interface and logs the reason.
+///
 /// Cached for a minute: it is asked once per gate connection on that route, and
 /// Google's edge for a name does not move on that scale.
 pub fn genuine_a(name: &str) -> Vec<Ipv4Addr> {
     const TTL: Duration = Duration::from_secs(60);
     const BUDGET: Duration = Duration::from_secs(2);
+    const PIN_FALLBACK_BUDGET: Duration = Duration::from_secs(1);
     static CACHE: Mutex<Option<HashMap<String, (Vec<Ipv4Addr>, Instant)>>> = Mutex::new(None);
 
     let key = name.trim_end_matches('.').to_ascii_lowercase();
@@ -2514,21 +2522,60 @@ pub fn genuine_a(name: &str) -> Vec<Ipv4Addr> {
     }
     let query = dns_client::build_query(&key, 0x7A7A);
     let mut out: Vec<Ipv4Addr> = Vec::new();
+    let mut rejected: Vec<Ipv4Addr> = Vec::new();
+    let mut last_err: Option<String> = None;
     for server in REFERENCE_V4 {
         let Ok(ip) = server.parse::<Ipv4Addr>() else {
             continue;
         };
-        if let Ok(reply) = dns_client::query_raw_via(&query, ip, 0, BUDGET) {
-            out = dns_client::answer_addrs(&reply)
-                .into_iter()
-                .filter_map(|a| match a {
-                    IpAddr::V4(v4) if is_public_v4(v4) => Some(v4),
-                    _ => None,
-                })
-                .collect();
-            if !out.is_empty() {
-                break;
+        match dns_client::query_raw_via(&query, ip, 0, BUDGET) {
+            Ok(reply) => {
+                let addrs = dns_client::answer_addrs(&reply);
+                let (public, non_public) = split_genuine_v4(&addrs);
+                if !public.is_empty() {
+                    out = public;
+                    break;
+                }
+                for bad in non_public {
+                    if !rejected.contains(&bad) {
+                        rejected.push(bad);
+                    }
+                }
             }
+            Err(why) => last_err = Some(why),
+        }
+    }
+    if out.is_empty() {
+        let why = describe_genuine_miss(&rejected, last_err.as_deref());
+        let pin = crate::net::pin_interface();
+        if pin != 0 {
+            for server in REFERENCE_V4 {
+                let Ok(ip) = server.parse::<Ipv4Addr>() else {
+                    continue;
+                };
+                if let Ok(reply) = dns_client::query_raw_via(&query, ip, pin, PIN_FALLBACK_BUDGET) {
+                    let addrs = dns_client::answer_addrs(&reply);
+                    let (public, _) = split_genuine_v4(&addrs);
+                    if !public.is_empty() {
+                        out = public;
+                        break;
+                    }
+                }
+            }
+            if out.is_empty() {
+                crate::dns_forwarder::log_proxy(&format!(
+                    "DNS genuine {key}: не разрешается по умолчанию ({why}) и через if{pin}"
+                ));
+            } else {
+                crate::dns_forwarder::log_proxy(&format!(
+                    "DNS genuine {key}: по умолчанию пусто ({why}) — получено через if{pin} ({} IP)",
+                    out.len()
+                ));
+            }
+        } else {
+            crate::dns_forwarder::log_proxy(&format!(
+                "DNS genuine {key}: не разрешается ({why})"
+            ));
         }
     }
     if !out.is_empty() {
@@ -2539,6 +2586,43 @@ pub fn genuine_a(name: &str) -> Vec<Ipv4Addr> {
         }
     }
     out
+}
+
+fn split_genuine_v4(addrs: &[IpAddr]) -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let mut public = Vec::new();
+    let mut non_public = Vec::new();
+    for a in addrs {
+        if let IpAddr::V4(v4) = *a {
+            if is_public_v4(v4) {
+                public.push(v4);
+            } else {
+                non_public.push(v4);
+            }
+        }
+    }
+    (public, non_public)
+}
+
+fn describe_genuine_miss(rejected: &[Ipv4Addr], last_err: Option<&str>) -> String {
+    if !rejected.is_empty() {
+        let list: Vec<String> = rejected.iter().take(4).map(ToString::to_string).collect();
+        let joined = list.join(", ");
+        if rejected.iter().any(|ip| {
+            let o = ip.octets();
+            o[0] == 198 && (18..20).contains(&o[1])
+        }) {
+            return format!("FakeIP/непубличный ответ [{joined}]");
+        }
+        if rejected.iter().any(Ipv4Addr::is_loopback) {
+            return format!("loopback [{joined}]");
+        }
+        return format!("непубличный ответ [{joined}]");
+    }
+    last_err
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("пустой ответ")
+        .to_string()
 }
 
 /// An address Google could actually be at. Not the DPI's stubs, and not the
@@ -3558,10 +3642,12 @@ mod tests {
 
     #[test]
     fn dns_ai_defaults_use_current_endpoints_without_retired_nodes() {
-        assert!(DNS_AI.addrs.contains(&"194.87.196.13"));
         assert!(DNS_AI.addrs.contains(&"45.15.184.29"));
-        assert!(DNS_AI.addrs.contains(&"2a00:b700:5::3:62"));
+        assert!(DNS_AI.addrs.contains(&"46.29.165.153"));
         assert!(DNS_AI.addrs.contains(&"2a12:5940:d4ef::2"));
+        assert!(DNS_AI.addrs.contains(&"2a00:b700:3::1:96"));
+        assert!(!DNS_AI.addrs.contains(&"194.87.196.13"));
+        assert!(!DNS_AI.addrs.contains(&"2a00:b700:5::3:62"));
         assert!(!DNS_AI.addrs.contains(&"45.151.102.219"));
         assert!(!DNS_AI.addrs.contains(&"2a12:5940:d4ef::219"));
         assert!(!DNS_AI.addrs.contains(&"185.251.90.181"));
@@ -3571,31 +3657,31 @@ mod tests {
     fn parse_dns_ai_endpoints_validates_schema_serial_and_public_ips() {
         let good = br#"{
             "v": 1,
-            "serial": 9,
-            "updated": "2026-11-27",
-            "v4": ["194.87.196.13", "127.0.0.1", "45.15.184.29", "192.168.1.1"],
-            "v6": ["2a00:b700:5::3:62", "::1", "2a12:5940:d4ef::2"]
+            "serial": 10,
+            "updated": "2026-11-30",
+            "v4": ["45.15.184.29", "127.0.0.1", "46.29.165.153", "192.168.1.1"],
+            "v6": ["2a12:5940:d4ef::2", "::1", "2a00:b700:3::1:96"]
         }"#;
         let (serial, updated, addrs) = parse_dns_ai_endpoints(good).unwrap();
-        assert_eq!(serial, 9);
-        assert_eq!(updated.as_deref(), Some("2026-11-27"));
+        assert_eq!(serial, 10);
+        assert_eq!(updated.as_deref(), Some("2026-11-30"));
         assert_eq!(
             addrs,
             vec![
-                "194.87.196.13".parse::<IpAddr>().unwrap(),
                 "45.15.184.29".parse::<IpAddr>().unwrap(),
-                "2a00:b700:5::3:62".parse::<IpAddr>().unwrap(),
+                "46.29.165.153".parse::<IpAddr>().unwrap(),
                 "2a12:5940:d4ef::2".parse::<IpAddr>().unwrap(),
+                "2a00:b700:3::1:96".parse::<IpAddr>().unwrap(),
             ]
         );
 
-        let stale = br#"{"v":1,"serial":8,"v4":["194.87.196.13"],"v6":[]}"#;
+        let stale = br#"{"v":1,"serial":9,"v4":["45.15.184.29"],"v6":[]}"#;
         assert!(parse_dns_ai_endpoints(stale).is_err());
 
-        let wrong_schema = br#"{"v":2,"serial":10,"v4":["194.87.196.13"],"v6":[]}"#;
+        let wrong_schema = br#"{"v":2,"serial":11,"v4":["45.15.184.29"],"v6":[]}"#;
         assert!(parse_dns_ai_endpoints(wrong_schema).is_err());
 
-        let no_public_v4 = br#"{"v":1,"serial":10,"v4":["10.0.0.1"],"v6":["2a12:5940:d4ef::2"]}"#;
+        let no_public_v4 = br#"{"v":1,"serial":11,"v4":["10.0.0.1"],"v6":["2a12:5940:d4ef::2"]}"#;
         assert!(parse_dns_ai_endpoints(no_public_v4).is_err());
     }
 
@@ -3622,5 +3708,47 @@ mod tests {
         assert!(parse_allowed_github_url("https://evil.example/endpoints.json").is_err());
         assert!(parse_allowed_github_url("https://github.com:8443/a/b").is_err());
         assert!(parse_allowed_github_url("https://user@github.com/a/b").is_err());
+    }
+
+    #[test]
+    fn genuine_v4_splits_public_from_fakeip_loopback_and_stubs() {
+        let addrs = [
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            v4("198.18.0.1"),
+            v4("127.65.71.1"),
+            v4("8.6.112.0"),
+            v4("142.250.150.95"),
+        ];
+        let (public, non_public) = split_genuine_v4(&addrs);
+        assert_eq!(public, vec![Ipv4Addr::new(142, 250, 150, 95)]);
+        assert_eq!(
+            non_public,
+            vec![
+                Ipv4Addr::new(198, 18, 0, 1),
+                Ipv4Addr::new(127, 65, 71, 1),
+                Ipv4Addr::new(8, 6, 112, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn genuine_miss_describes_fakeip_loopback_stub_and_error() {
+        assert_eq!(
+            describe_genuine_miss(&[Ipv4Addr::new(198, 18, 0, 15)], None),
+            "FakeIP/непубличный ответ [198.18.0.15]"
+        );
+        assert_eq!(
+            describe_genuine_miss(&[Ipv4Addr::new(127, 65, 71, 1)], None),
+            "loopback [127.65.71.1]"
+        );
+        assert_eq!(
+            describe_genuine_miss(&[Ipv4Addr::new(8, 6, 112, 0)], None),
+            "непубличный ответ [8.6.112.0]"
+        );
+        assert_eq!(
+            describe_genuine_miss(&[], Some("резолвер не ответил")),
+            "резолвер не ответил"
+        );
+        assert_eq!(describe_genuine_miss(&[], None), "пустой ответ");
     }
 }

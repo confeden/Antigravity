@@ -180,7 +180,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 60 = Always arm Antigravity Desktop shortcut on relay enable/fast-path and watchdog loop, retry locked Desktop binary immediately upon unlock, and patch on any Start Menu launch via stamp cache.
 /// 64 = Pause FREE background probes while PAID is active and no IDE uses FREE; recognize Codex CLI daemon/helper images in serve_paid.
 /// 65 = Report free_probes_paused and note_reached on PAID gateway answers so active PAID never triggers a false firewall cut-off warning.
-pub const RELAY_VERSION: u32 = 65;
+/// 66 = Updated DNS-AI default endpoints to serial 10, detect TUN split default routes (0.0.0.0/1 + 128.0.0.0/1), fall back genuine_a to ISP interface on hijack-dns/FakeIP, and log loopback/gate/egress diagnostics.
+pub const RELAY_VERSION: u32 = 66;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -617,7 +618,7 @@ fn warm_forever() {
     let mut since_vpn = VPN_CHECK_EVERY;
     let mut since_exit_check = Duration::ZERO;
     let mut last_best: Option<u32> = None;
-    let mut last_logged_egress: Option<u32> = None;
+    let mut last_logged_egress: Option<(u32, Option<u32>, bool)> = None;
     let mut was_free_paused = false;
     loop {
         let free_paused = free_checks_paused();
@@ -677,11 +678,13 @@ fn warm_forever() {
             let eg = egress::detect();
             cache_egress(eg.as_ref());
             let eg_idx = eg.as_ref().map_or(0, |e| e.if_index);
-            if last_logged_egress != Some(eg_idx) {
-                log(&format!("egress: if{}", eg_idx));
-                last_logged_egress = Some(eg_idx);
-            }
             let tunnel = eg.as_ref().is_some_and(|e| e.vpn_active);
+            let egress_state = (eg_idx, best, tunnel);
+            if last_logged_egress != Some(egress_state) {
+                let best_text = best.map_or_else(|| "none".to_string(), |b| format!("if{b}"));
+                log(&format!("egress: if{eg_idx}, best: {best_text}, vpn: {tunnel}"));
+                last_logged_egress = Some(egress_state);
+            }
             let was = net::tunnel_up();
             net::set_pin_interface(match &eg {
                 Some(e) if tunnel => e.if_index,

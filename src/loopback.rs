@@ -179,38 +179,62 @@ const ROUTE_BUDGET: Duration = Duration::from_secs(30);
 fn hop(client: TcpStream, host: &'static str) {
     if OPENING.fetch_add(1, Ordering::SeqCst) >= MAX_OPENING {
         OPENING.fetch_sub(1, Ordering::SeqCst);
+        crate::dns_forwarder::log_proxy(&format!(
+            "loopback {host}: превышен лимит подключений ({MAX_OPENING}) — возможна петля маршрутизации"
+        ));
         return;
     }
     let up = open_hop(host);
     OPENING.fetch_sub(1, Ordering::SeqCst);
-    if let Some(up) = up {
-        crate::proxy::splice(client, up);
+    match up {
+        Ok(up) => crate::proxy::splice(client, up),
+        Err(why) => {
+            crate::dns_forwarder::log_proxy(&format!(
+                "loopback {host}: соединение сброшено ({why})"
+            ));
+        }
     }
 }
 
-/// Asks the local proxy for a tunnel to `host`; `None` when it refused.
-fn open_hop(host: &'static str) -> Option<TcpStream> {
-    let mut up =
-        TcpStream::connect_timeout(&crate::proxy::listen_addr(), Duration::from_secs(3)).ok()?;
+/// Asks the local proxy for a tunnel to `host`; `Err` when it refused.
+fn open_hop(host: &'static str) -> Result<TcpStream, String> {
+    let proxy_addr = crate::proxy::listen_addr();
+    let mut up = TcpStream::connect_timeout(&proxy_addr, Duration::from_secs(3))
+        .map_err(|e| format!("нет связи с локальным прокси {proxy_addr}: {e}"))?;
     up.set_read_timeout(Some(ROUTE_BUDGET)).ok();
     up.write_all(
         format!("CONNECT {host}:{PORT} HTTP/1.1\r\nHost: {host}:{PORT}\r\n\r\n").as_bytes(),
     )
-    .ok()?;
+    .map_err(|e| format!("ошибка записи: {e}"))?;
     let mut head = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
         if head.len() > 4096 {
-            return None;
+            return Err("слишком длинный ответ".to_string());
         }
         match up.read(&mut byte) {
-            Ok(1) => head.push(byte[0]),
-            _ => return None,
+            Ok(0) => return Err("локальный прокси закрыл соединение".to_string()),
+            Ok(_) => head.push(byte[0]),
+            Err(e) => return Err(format!("ошибка чтения: {e}")),
         }
     }
     // Every route refused: closing the client's connection is the answer. It
     // retries, and its next connection is offered to the table again.
-    status_is_200(&head).then_some(up)
+    if status_is_200(&head) {
+        Ok(up)
+    } else {
+        Err(format!("прокси ответил: {}", status_line(&head)))
+    }
+}
+
+fn status_line(head: &[u8]) -> String {
+    let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
+    let text = String::from_utf8_lossy(line).trim().to_string();
+    if text.is_empty() {
+        "пустой статус".to_string()
+    } else {
+        text
+    }
 }
 
 fn status_is_200(head: &[u8]) -> bool {
@@ -259,5 +283,14 @@ mod tests {
             assert_eq!(answer_for("daily-cloudcode-pa.googleapis.com"), None);
         }
         assert_eq!(answer_for("example.com"), None);
+    }
+
+    #[test]
+    fn status_line_trims_first_header_line() {
+        assert_eq!(
+            status_line(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"),
+            "HTTP/1.1 502 Bad Gateway"
+        );
+        assert_eq!(status_line(b"\r\n"), "пустой статус");
     }
 }
