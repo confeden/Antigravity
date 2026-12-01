@@ -1002,7 +1002,7 @@ pub(crate) fn tls_pump_report(
 }
 
 pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpStream> {
-    if crate::paid::enabled() || !available() {
+    if !crate::settings::group_proxy_enabled() || crate::paid::enabled() || !available() {
         return Err(client);
     }
 
@@ -1010,9 +1010,15 @@ pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpSt
         let route = group_route();
         // The chosen server, then — if it fails — the next choice once.
         for _ in 0..2 {
+            if !crate::settings::group_proxy_enabled() {
+                return Err(client);
+            }
             let (idx, server) = pick_server(&key);
             match open_agu2(&key, &server, false, host) {
                 Ok((tls, sock, leftover)) => {
+                    if !crate::settings::group_proxy_enabled() {
+                        return Err(client);
+                    }
                     let _active = ActiveGuard::new();
                     if client.write_all(crate::proxy::RESP_ESTABLISHED).is_err() {
                         return Ok(());
@@ -1027,7 +1033,15 @@ pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpSt
                         host
                     ));
 
-                    tls_pump(client, tls, sock, leftover, || true);
+                    let mut check_at = Instant::now();
+                    tls_pump(client, tls, sock, leftover, || {
+                        let now = Instant::now();
+                        if now < check_at {
+                            return true;
+                        }
+                        check_at = now + Duration::from_millis(250);
+                        crate::settings::group_proxy_enabled()
+                    });
                     return Ok(());
                 }
                 Err(why) => {

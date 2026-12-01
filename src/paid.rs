@@ -15,6 +15,9 @@ const RELAY: &str = "ru1.relay-aiu.nova-app.eu";
 const ROUTES: [(&str, u16); 4] = [(PRIMARY, 443), (PRIMARY, 8443), (RELAY, 443), (RELAY, 8443)];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
+// The gateway can retry each of two Store calls (2 * 4 s + 250 ms per
+// call), and the destination dial between them can take another 5 s.
+const TUNNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 static CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -245,7 +248,7 @@ impl Device {
         )
         .into_bytes();
         request.extend(body);
-        let mut reply = request_gateway(&request)?;
+        let mut reply = request_gateway(&request, IO_TIMEOUT)?;
         let length = reply.length.ok_or("Шлюз не указал размер ответа")?;
         if length > 8192 {
             return Err("Слишком большой ответ шлюза".into());
@@ -541,7 +544,7 @@ fn first_reachable<T>(mut attempt: impl FnMut(&str, u16) -> io::Result<T>) -> Re
     Err(format!("Нет связи с сервером PAID: {}", errors.join(", ")))
 }
 
-fn request_gateway(request: &[u8]) -> Result<Reply, String> {
+fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
     let mut previous_host = "";
     let mut addresses = Vec::new();
     first_reachable(|host, port| {
@@ -556,7 +559,12 @@ fn request_gateway(request: &[u8]) -> Result<Reply, String> {
         }
         let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
         for &ip in &addresses {
-            match request_at(SocketAddr::new(ip, port), &format!("{host}:{port}"), request) {
+            match request_at(
+                SocketAddr::new(ip, port),
+                &format!("{host}:{port}"),
+                request,
+                reply_timeout,
+            ) {
                 Ok(reply) => return Ok(reply),
                 Err(error) => last = error,
             }
@@ -565,7 +573,12 @@ fn request_gateway(request: &[u8]) -> Result<Reply, String> {
     })
 }
 
-fn request_at(addr: SocketAddr, route_label: &str, request: &[u8]) -> io::Result<Reply> {
+fn request_at(
+    addr: SocketAddr,
+    route_label: &str,
+    request: &[u8],
+    reply_timeout: Duration,
+) -> io::Result<Reply> {
     #[cfg(windows)]
     let socket = {
         let isp = crate::dns_forwarder::isp_interface();
@@ -579,7 +592,7 @@ fn request_at(addr: SocketAddr, route_label: &str, request: &[u8]) -> io::Result
     };
     #[cfg(not(windows))]
     let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    request_on_socket(socket, route_label, request, tls_config())
+    request_on_socket(socket, route_label, request, tls_config(), reply_timeout)
 }
 
 #[cfg(test)]
@@ -590,7 +603,7 @@ fn request_with_config(
     config: Arc<ClientConfig>,
 ) -> io::Result<Reply> {
     let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    request_on_socket(socket, route_label, request, config)
+    request_on_socket(socket, route_label, request, config, TUNNEL_REPLY_TIMEOUT)
 }
 
 fn request_on_socket(
@@ -598,13 +611,14 @@ fn request_on_socket(
     route_label: &str,
     request: &[u8],
     config: Arc<ClientConfig>,
+    reply_timeout: Duration,
 ) -> io::Result<Reply> {
     socket.set_read_timeout(Some(CONNECT_TIMEOUT))?;
     socket.set_write_timeout(Some(CONNECT_TIMEOUT))?;
     let name = rustls::pki_types::ServerName::try_from(PRIMARY).map_err(io::Error::other)?;
     let mut tls = ClientConnection::new(config, name).map_err(io::Error::other)?;
     tls.complete_io(&mut socket)?;
-    socket.set_read_timeout(Some(IO_TIMEOUT))?;
+    socket.set_read_timeout(Some(reply_timeout))?;
     socket.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut stream = rustls::Stream::new(&mut tls, &mut socket);
     stream.write_all(request)?;
@@ -612,12 +626,15 @@ fn request_on_socket(
     let mut header = Vec::new();
     let mut byte = [0];
     while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
-        stream.read_exact(&mut byte)?;
+        stream.read_exact(&mut byte).map_err(|err| {
+            io::Error::new(err.kind(), format!("Ожидание ответа шлюза PAID: {err}"))
+        })?;
         header.push(byte[0]);
     }
     if !header.ends_with(b"\r\n\r\n") {
         return Err(io::Error::other("Слишком большой заголовок шлюза"));
     }
+    socket.set_read_timeout(Some(IO_TIMEOUT))?;
     let text = std::str::from_utf8(&header).map_err(io::Error::other)?;
     let mut lines = text.lines();
     let status = lines
@@ -746,7 +763,7 @@ pub fn serve(
         Proxy-Authorization: Device {}.{}\r\n\r\n",
         device.code, device.proof
     );
-    let reply = match request_gateway(request.as_bytes()) {
+    let reply = match request_gateway(request.as_bytes(), TUNNEL_REPLY_TIMEOUT) {
         Ok(reply) => {
             crate::net::note_reached();
             reply
@@ -1216,7 +1233,7 @@ mod tests {
         let fake_code = "DEVSECRET999";
         let fake_proof = "PROOFSECRET999";
 
-        // 1. Pre-CONNECT 503 with JSON diagnostic body and X-AIU-Conn-Id
+        // 1. A Store retry can return a structured 503 after the usual I/O timeout.
         let gw = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw1");
         let gw_addr = gw.local_addr().expect("gw1 addr");
         let srv_cfg = server_cfg.clone();
@@ -1234,6 +1251,7 @@ mod tests {
                     }
                     req_buf.extend_from_slice(&tmp[..n]);
                 }
+                std::thread::sleep(IO_TIMEOUT + Duration::from_millis(250));
                 let body = r#"{"error":"Store unavailable","stage":"pre_connect_status","reason":"store_timeout","conn_id":"gwref503"}"#;
                 let resp = format!(
                     "HTTP/1.1 503 Service Unavailable\r\nX-AIU-Conn-Id: gwref503\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",

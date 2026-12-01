@@ -181,7 +181,9 @@ pub const LISTEN_PORT: u16 = 53;
 /// 64 = Pause FREE background probes while PAID is active and no IDE uses FREE; recognize Codex CLI daemon/helper images in serve_paid.
 /// 65 = Report free_probes_paused and note_reached on PAID gateway answers so active PAID never triggers a false firewall cut-off warning.
 /// 66 = Updated DNS-AI default endpoints to serial 10, detect TUN split default routes (0.0.0.0/1 + 128.0.0.0/1), fall back genuine_a to ISP interface on hijack-dns/FakeIP, and log loopback/gate/egress diagnostics.
-pub const RELAY_VERSION: u32 = 66;
+/// 67 = Allow a PAID CONNECT reply to arrive after the gateway's Store retries and destination dial.
+/// 68 = Stop existing group proxy tunnels when FREE is switched off.
+pub const RELAY_VERSION: u32 = 68;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

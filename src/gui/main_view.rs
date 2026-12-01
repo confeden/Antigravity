@@ -278,7 +278,6 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
     let group = app.status.as_ref().map(|status| status.group_proxy.clone());
     let saved = proxy_configured(app, Cap::GroupProxy);
     let free_rejected = saved && matches!(group.as_ref(), Some(State::Partial(_)));
-    let free_active = saved && !free_rejected;
     #[cfg(windows)]
     let found_paid: Vec<crate::paid::PaidApp> = app
         .status
@@ -318,7 +317,7 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                                 |ui| {
                                     ui.set_min_width(left_w);
                                     ui.set_max_width(left_w);
-                                    free_license_block(app, ui, free_active, free_rejected);
+                                    free_license_block(app, ui, saved, group.as_ref());
                                 },
                             )
                             .response
@@ -351,9 +350,9 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
             #[cfg(not(windows))]
             let _ = paid;
             #[cfg(not(windows))]
-            free_license_block(app, ui, free_active, free_rejected);
+            free_license_block(app, ui, saved, group.as_ref());
 
-            if !free_active {
+            if !saved || free_rejected {
                 let free_msg = match &app.main_view.proxy_saved {
                     Some((Cap::GroupProxy, Err(error))) => Some((colors.bad, error.as_str())),
                     _ if app.main_view.free_cmd_copied => Some((
@@ -418,17 +417,41 @@ fn maybe_auto_activate_free_from_text(app: &mut App, text: &str) -> bool {
 fn free_license_block(
     app: &mut App,
     ui: &mut egui::Ui,
-    free_active: bool,
-    free_rejected: bool,
+    saved: bool,
+    state: Option<&State>,
 ) {
     let colors = theme::palette(ui);
+    let free_active = saved && matches!(state, Some(State::On));
+    let free_rejected = saved && matches!(state, Some(State::Partial(_)));
+    let enabled = !app.is_busy() && app.main_view.saving_proxy.is_none();
     license_header(ui, "FREE", free_active);
     ui.add_space(3.0);
-    if free_active {
+    if saved && !free_rejected {
         app.main_view.free_cmd_copied = false;
         app.main_view.free_manual_activate = false;
         app.main_view.free_last_auto_key = None;
-        ui.colored_label(colors.ok, "Лицензия FREE: активна");
+        let (status, color) = if free_active {
+            ("Лицензия FREE: активна", colors.ok)
+        } else if let Some(State::OffNote(note) | State::Blocked(note)) = state {
+            (note.as_str(), colors.muted)
+        } else {
+            ("Лицензия FREE: отключена", colors.muted)
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(ui.spacing().interact_size.y);
+            if matches!(state, Some(State::On | State::Off)) {
+                let action = if free_active {
+                    "Отключить FREE"
+                } else {
+                    "Включить FREE"
+                };
+                if ui.add_enabled(enabled, egui::Button::new(action)).clicked() {
+                    app.worker.send(Cmd::Set(Cap::GroupProxy, !free_active));
+                }
+            }
+        });
+        ui.add_space(3.0);
+        ui.add(egui::Label::new(egui::RichText::new(status).size(14.0).color(color)).wrap());
         return;
     }
 
@@ -437,7 +460,6 @@ fn free_license_block(
         ui.add_space(2.0);
     }
 
-    let enabled = !app.is_busy() && app.main_view.saving_proxy.is_none();
     #[cfg(not(test))]
     if !app.main_view.free_manual_activate && enabled {
         if app
@@ -459,8 +481,7 @@ fn free_license_block(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if !app.main_view.free_cmd_copied {
-            if ui
-                .add_enabled(enabled, egui::Button::new("Получить FREE"))
+            if get_free_button(ui, enabled && app.main_view.saving_proxy.is_none())
                 .on_hover_text("Скопировать команду для бота в буфер обмена")
                 .clicked()
             {
@@ -530,6 +551,30 @@ fn free_license_block(
     }
 }
 
+fn get_free_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    if !enabled {
+        return ui.add_enabled(enabled, egui::Button::new("Получить FREE"));
+    }
+    let time = ui.input(|input| input.time);
+    let pulse = ((time * std::f64::consts::TAU / 3.2).sin() * 0.5 + 0.5) as f32;
+    let glow = |alpha| egui::Color32::from_rgba_unmultiplied(39, 245, 178, alpha);
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new("Получить FREE").color(egui::Color32::WHITE))
+            .fill(egui::Color32::from_rgb(18, 92, 74))
+            .stroke(egui::Stroke::new(1.0, glow((150.0 + 75.0 * pulse) as u8))),
+    );
+    if ui.is_rect_visible(response.rect) {
+        ui.painter().rect_stroke(
+            response.rect.expand(1.0),
+            egui::CornerRadius::same(5),
+            egui::Stroke::new(2.0, glow((28.0 + 46.0 * pulse) as u8)),
+            egui::StrokeKind::Outside,
+        );
+        ui.ctx().request_repaint_after(Duration::from_millis(65));
+    }
+    response
+}
+
 #[cfg(windows)]
 fn paid_license_block(
     app: &mut App,
@@ -545,7 +590,11 @@ fn paid_license_block(
     app.paid_activation.view_compact(ui, found_paid);
     if let Some((color, text)) = paid_status_line(app, colors, paid) {
         ui.add_space(3.0);
-        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap());
+        let font_size = if color == colors.bad { 12.0 } else { 14.0 };
+        ui.add(egui::Label::new(egui::RichText::new(text).size(font_size).color(color)).wrap());
+    }
+    if let Some(msg) = app.paid_activation.status_message() {
+        ui.add(egui::Label::new(egui::RichText::new(msg).size(14.0).color(colors.muted)).wrap());
     }
 }
 
@@ -569,14 +618,17 @@ fn paid_status_line(
             Some((
                 colors.ok,
                 format!(
-                    "Лицензия действует до {}",
+                    "Лицензия PAID действует до {}",
                     crate::paid::format_moscow_expiry(until)
                 ),
             ))
         } else if app.paid_activation.license_started() {
-            Some((colors.ok, "Лицензия действует".to_string()))
+            Some((colors.muted, "Уточняем срок действия лицензии PAID".to_string()))
         } else {
-            Some((colors.ok, "Маршрутизация PAID включена".to_string()))
+            Some((
+                colors.muted,
+                "Срок действия PAID появится после первого подключения".to_string(),
+            ))
         }
     } else if app.paid_activation.eligible() {
         let msg = if let Some(until) = app.paid_activation.expires_at() {
@@ -2899,6 +2951,27 @@ mod panel_tests {
                 _ => None,
             })
             .collect();
+        let find_text = |prefix: &str| {
+            out.shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing label {prefix}"))
+        };
+        let free_status = find_text("Лицензия FREE: активна");
+        let paid_status = find_text("Лицензия PAID выдана");
+        let free_action = find_text("Отключить FREE");
+        assert!((free_status.pos.y - paid_status.pos.y).abs() <= 1.0);
+        assert_eq!(
+            free_status.galley.job.sections[0].format.font_id,
+            paid_status.galley.job.sections[0].format.font_id,
+        );
+        assert!(free_action.pos.y < free_status.pos.y);
+        assert!((free_action.pos.x - free_status.pos.x).abs() <= 10.0);
         out.drop_without_applying_deltas();
         let joined = texts.join("\n");
         assert!(
@@ -2910,8 +2983,34 @@ mod panel_tests {
         assert!(!joined.contains("Скопировать код PAID"), "{joined}");
         assert!(!joined.contains("Код FREE"), "{joined}");
         assert!(joined.contains("МСК"), "{joined}");
+        assert!(joined.contains("Отключить FREE"), "{joined}");
 
         app.status.as_mut().unwrap().group_proxy = State::Off;
+        let out_disabled = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |root| {
+                let colors = theme::palette(root);
+                let (_, text) = paid_status_line(&app, colors, true).expect("PAID expiry");
+                assert!(text.starts_with("Лицензия PAID действует до "), "{text}");
+                assert!(text.ends_with("МСК"), "{text}");
+                egui::CentralPanel::default().show(root, |ui| license(&mut app, ui));
+            },
+        );
+        let labels: Vec<_> = out_disabled
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"Включить FREE"), "{labels:?}");
+        assert!(!labels.contains(&"Получить FREE"), "{labels:?}");
+        out_disabled.drop_without_applying_deltas();
+
         app.status.as_mut().unwrap().group_proxy_configured = false;
         let out_no_free = ctx.run_ui(
             egui::RawInput {

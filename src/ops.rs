@@ -1487,7 +1487,15 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
                 ctx.log(Level::Warn, "Добавьте код для прокси из группы.");
                 return;
             }
-            ctx.settings.group_proxy = on;
+            if ctx.settings.group_proxy != on {
+                let mut settings = ctx.settings.clone();
+                settings.group_proxy = on;
+                if !settings.save() {
+                    ctx.log(Level::Err, "Не удалось сохранить состояние FREE.");
+                    return;
+                }
+                ctx.settings = settings;
+            }
             ctx.log(
                 Level::Ok,
                 if on {

@@ -1,6 +1,6 @@
 [package]
 name = "ag_unlocker"
-version = "2.36.0"
+version = "2.37.0"
 edition = "2021"
 description = "AI Unlocker"
 authors = ["Brent t.me/nova_txt"]
@@ -68,13 +68,10 @@ getrandom = "0.2"
 
 [profile.release]
 opt-level = "z"
-# LTO on since 2.12.2_1. It was off for build speed while the exe was ~1 MB and
-# UPX made the on-disk size somebody else's problem; the GUI took the binary to
-# ~12.5 MB and UPX is off for good (D1-D2, antivirus), so the tradeoff flipped.
-# It costs build time only: link-time optimisation happens in the linker, and the
-# file that comes out starts no slower than the one that went in - which is the
-# whole reason it is the size lever to reach for first, ahead of any packer.
-lto = "fat"
+# LTO on since 2.12.2_1. Switched from "fat" to "thin" on 2026-11-30 (warm
+# parallel 3-OS build 271.9s -> 115.0s, 2.36x faster; installer sizes +5.3% Win,
+# +8.2% Linux, +20.7% macOS). See D23 in kb/build-and-canary.md.
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true

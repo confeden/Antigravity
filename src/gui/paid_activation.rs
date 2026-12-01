@@ -9,7 +9,7 @@ use crate::paid::PaidApp;
 
 const STOREFRONT_BASE_URL: &str = "https://nova.gratis/store/";
 const STATUS_CHECK_EVERY: Duration = Duration::from_secs(240 * 60);
-const AWAITING_ISSUE_CHECK_EVERY: Duration = Duration::from_secs(10);
+const AWAITING_ISSUE_CHECK_EVERY: Duration = Duration::from_secs(3);
 const AWAITING_ISSUE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const POST_ENABLE_TIMER_CHECK_DELAY: Duration = Duration::from_secs(15);
 const FOCUS_RECHECK_COOLDOWN: Duration = Duration::from_secs(5);
@@ -121,6 +121,20 @@ impl PaidActivation {
 
     pub(super) fn expires_at(&self) -> Option<u64> {
         self.license.expires_at
+    }
+
+    fn waiting_for_expiry(&self) -> bool {
+        self.license.expires_at.is_none()
+            && (!self.checked_once || self.license.eligible)
+            && crate::paid::enabled()
+    }
+
+    fn status_check_interval(&self) -> Duration {
+        if self.waiting_for_expiry() {
+            POST_ENABLE_TIMER_CHECK_DELAY
+        } else {
+            STATUS_CHECK_EVERY
+        }
     }
 
     pub(super) fn reason(&self) -> Option<crate::paid::LicenseReason> {
@@ -285,7 +299,7 @@ impl PaidActivation {
                     }
                     if license.eligible {
                         self.awaiting_issue_until = None;
-                        self.next_check = Some(now + STATUS_CHECK_EVERY);
+                        self.next_check = Some(now + self.status_check_interval());
                     } else if self.awaiting_issue_until.is_some_and(|until| until > now) {
                         self.next_check = Some(now + AWAITING_ISSUE_CHECK_EVERY);
                     } else {
@@ -302,7 +316,7 @@ impl PaidActivation {
                         }
                         registration_note(open_store).to_string()
                     });
-                    self.next_check = Some(now + Duration::from_secs(5));
+                    self.next_check = Some(now + Duration::from_secs(2));
                 }
                 Ok(ResultValue::Inspected(running)) => {
                     if running.is_empty() {
@@ -318,13 +332,13 @@ impl PaidActivation {
                     self.pending_transition = None;
                     self.note = None;
                     self.applied = true;
-                    if crate::paid::enabled() && self.license.expires_at.is_none() {
+                    if self.waiting_for_expiry() {
                         self.next_check = Some(now + POST_ENABLE_TIMER_CHECK_DELAY);
                     }
                 }
                 Err(error) if matches!(action, Action::Check) => {
                     self.last_check = Some(now);
-                    self.next_check = Some(now + STATUS_CHECK_EVERY);
+                    self.next_check = Some(now + self.status_check_interval());
                     crate::dns_forwarder::log_proxy(&format!(
                         "Проверка срока лицензии PAID не удалась: {error}"
                     ));
@@ -349,18 +363,22 @@ impl PaidActivation {
         let focused = ctx.input(|input| input.focused);
         let regained = focused && !self.was_focused;
         self.was_focused = focused;
+        let now = Instant::now();
+        let awaiting = self.awaiting_issue_until.is_some_and(|until| until > now);
         if self.device.is_some()
             && self.pending.is_none()
             && self.confirm.is_none()
-            && focused
+            && (focused || awaiting || self.waiting_for_expiry())
         {
-            let now = Instant::now();
-            if (regained
-                && self
-                    .last_check
-                    .is_none_or(|t| now.duration_since(t) >= FOCUS_RECHECK_COOLDOWN))
-                || self.next_check.is_none_or(|until| until <= now)
-            {
+            let should_check = if regained && awaiting {
+                true
+            } else if regained {
+                self.last_check
+                    .is_none_or(|t| now.duration_since(t) >= FOCUS_RECHECK_COOLDOWN)
+            } else {
+                self.next_check.is_none_or(|until| until <= now)
+            };
+            if should_check {
                 self.launch(Action::Check, ctx);
             } else if let Some(next) = self.next_check {
                 ctx.request_repaint_after(next.saturating_duration_since(now));
@@ -375,7 +393,6 @@ impl PaidActivation {
     ) {
         let selected = crate::paid::enabled();
         let idle = !self.busy();
-        let colors = super::theme::palette(ui);
         ui.horizontal_wrapped(|ui| {
             if selected {
                 if ui
@@ -386,7 +403,13 @@ impl PaidActivation {
                 }
             } else if self.license.eligible
                 && ui
-                    .add_enabled(idle, egui::Button::new("Включить PAID"))
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(
+                            egui::RichText::new("Включить PAID").color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(28, 106, 63)),
+                    )
                     .clicked()
             {
                 if found_paid_apps.is_empty() {
@@ -394,6 +417,13 @@ impl PaidActivation {
                 } else {
                     self.request_apps(found_paid_apps.to_vec(), ui.ctx());
                 }
+            } else if !self.license.eligible
+                && self.license.reason.is_none()
+                && ui
+                    .add_enabled(idle, egui::Button::new("Авторизовать устройство"))
+                    .clicked()
+            {
+                self.open_storefront(ui.ctx());
             }
             if ui
                 .add_enabled(idle, egui::Button::new("Открыть Витрину"))
@@ -402,9 +432,6 @@ impl PaidActivation {
                 self.open_storefront(ui.ctx());
             }
         });
-        if let Some(msg) = self.status_message() {
-            ui.add(egui::Label::new(egui::RichText::new(msg).size(12.0).color(colors.muted)).wrap());
-        }
     }
 
     pub(super) fn dialog(&mut self, ctx: &egui::Context) {
