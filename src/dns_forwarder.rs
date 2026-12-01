@@ -183,7 +183,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 66 = Updated DNS-AI default endpoints to serial 10, detect TUN split default routes (0.0.0.0/1 + 128.0.0.0/1), fall back genuine_a to ISP interface on hijack-dns/FakeIP, and log loopback/gate/egress diagnostics.
 /// 67 = Allow a PAID CONNECT reply to arrive after the gateway's Store retries and destination dial.
 /// 68 = Stop existing group proxy tunnels when FREE is switched off.
-pub const RELAY_VERSION: u32 = 68;
+/// 69 = Multi-node PAID failover, RU1 load-ranked directory, and sticky route pinning.
+pub const RELAY_VERSION: u32 = 69;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
