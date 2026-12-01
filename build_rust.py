@@ -1584,7 +1584,7 @@ def main(argv=None):
     t_total_start = time.monotonic()
     print("[INFO] Starting build process...")
 
-    VERSION = "2.37.0.1"
+    VERSION = "2.37.0.2"
     version = VERSION
     cargo_version = ".".join(version.split("_")[0].split(".")[:3])
     print(f"[INFO] Build version: {version}")

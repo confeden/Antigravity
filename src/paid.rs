@@ -65,7 +65,7 @@ impl LicenseReason {
     pub fn user_message(self) -> Option<&'static str> {
         match self {
             Self::DeviceLimit => Some(
-                "Превышено число устройств по вашей лицензии. Вы можете расширить лицензию, чтобы использовать PAID на дополнительном устройстве",
+                "Все места заняты другими устройствами. Активировать этот ПК (отключится самое раннее) или расширить число устройств можно в любое время в Витрине.",
             ),
             Self::Expired => Some(
                 "Срок действия вашей лицензии PAID закончился. Вы можете продлить её действие на любое число устройств.",
@@ -1578,8 +1578,11 @@ mod tests {
             403,
             Some(&lim),
         );
-        assert!(line_lim.contains("Превышено число устройств по вашей лицензии"), "{line_lim}");
-        assert!(fail_lim.summary.contains("Вы можете расширить лицензию"));
+        assert!(
+            line_lim.contains("Все места заняты другими устройствами"),
+            "{line_lim}"
+        );
+        assert!(fail_lim.summary.contains("расширить число устройств можно в любое время в Витрине"));
 
         let exp = serde_json::json!({"reason": "expired", "conn_id": "exp1"});
         let (line_exp, fail_exp) = classify_gateway_refusal(
