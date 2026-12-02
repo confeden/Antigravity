@@ -796,7 +796,18 @@ fn paid_license_block(
     let colors = theme::palette(ui);
     let paid_active =
         paid && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
-    license_header(ui, "PAID", paid_active);
+    if !paid && !app.paid_activation.eligible() {
+        ui.horizontal(|ui| {
+            license_header(ui, "PAID", paid_active);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Подключить по коду").clicked() {
+                    app.main_view.open(Page::Settings);
+                }
+            });
+        });
+    } else {
+        license_header(ui, "PAID", paid_active);
+    }
     ui.add_space(3.0);
     app.paid_activation.view_compact(ui, found_paid);
     if let Some((color, text)) = paid_status_line(app, colors, paid) {
@@ -1956,6 +1967,19 @@ fn providers_list(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn settings(app: &mut App, ui: &mut egui::Ui) {
+    #[cfg(windows)]
+    {
+        let color = theme::palette(ui);
+        section_title(ui, "Подключить устройство к действующей лицензии");
+        ui.label(
+            egui::RichText::new("Введите 8-значный код, созданный владельцем лицензии в Витрине")
+                .size(12.5)
+                .color(color.muted),
+        );
+        app.paid_activation.view_connect_pin(ui);
+        ui.add_space(4.0);
+        ui.separator();
+    }
     proxy_heading(app, ui, Cap::OwnProxy);
     proxy_field(app, ui, Cap::OwnProxy);
     ui.add_space(4.0);

@@ -24,6 +24,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 // The gateway can retry Store calls (2 * 4 s + 250 ms) plus semaphore wait.
 const API_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const STOREFRONT_CONNECT_HOST: &str = "nova.gratis";
+const STOREFRONT_CONNECT_PATH: &str = "/store/api/device/connect";
 // The gateway can retry each of two Store calls (2 * 4 s + 250 ms per
 // call), and the destination dial between them can take another 5 s.
 const TUNNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
@@ -282,6 +284,162 @@ impl Device {
                 .unwrap_or("Шлюз отклонил запрос")
                 .into())
         }
+    }
+
+    pub fn connect_with_pin(&self, raw_pin: &str) -> Result<License, String> {
+        let pin = normalize_connect_pin(raw_pin)?;
+        let addrs: Vec<SocketAddr> = (STOREFRONT_CONNECT_HOST, 443)
+            .to_socket_addrs()
+            .map_err(|err| format!("Не удалось найти {STOREFRONT_CONNECT_HOST}: {err}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("Не удалось найти {STOREFRONT_CONNECT_HOST}"));
+        }
+        let mut last_err = String::from("Не удалось подключиться к Витрине");
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(err) => last_err = format!("Ошибка подключения к Витрине: {err}"),
+            }
+        }
+        let stream = connected.ok_or(last_err)?;
+        stream
+            .set_read_timeout(Some(API_REPLY_TIMEOUT))
+            .map_err(|err| err.to_string())?;
+        stream
+            .set_write_timeout(Some(API_REPLY_TIMEOUT))
+            .map_err(|err| err.to_string())?;
+
+        let server_name = rustls::pki_types::ServerName::try_from(STOREFRONT_CONNECT_HOST)
+            .map_err(|err| err.to_string())?;
+        let conn = ClientConnection::new(tls_config(), server_name).map_err(|err| err.to_string())?;
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "pin": pin,
+            "code": self.code,
+            "proof": self.proof,
+        }))
+        .map_err(|err| err.to_string())?;
+        let req = format!(
+            "POST {STOREFRONT_CONNECT_PATH} HTTP/1.1\r\nHost: {STOREFRONT_CONNECT_HOST}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        tls.write_all(req.as_bytes())
+            .and_then(|()| tls.write_all(&body))
+            .and_then(|()| tls.flush())
+            .map_err(|err| format!("Ошибка отправки запроса в Витрину: {err}"))?;
+
+        let mut raw = Vec::with_capacity(4096);
+        let mut buf = [0u8; 2048];
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len() + n > 16 * 1024 {
+                        return Err("Слишком большой ответ Витрины".into());
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    ) && !raw.is_empty() =>
+                {
+                    break;
+                }
+                Err(err) => return Err(format!("Ошибка чтения ответа Витрины: {err}")),
+            }
+        }
+        parse_connect_http_response(&raw)
+    }
+}
+
+pub fn normalize_connect_pin(raw: &str) -> Result<String, String> {
+    let digits: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(digits)
+    } else {
+        Err("Введите 8-значный цифровой код".into())
+    }
+}
+
+fn decode_chunked_body(mut src: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = src.windows(2).position(|w| w == b"\r\n") else {
+            return Err("Некорректный chunked-ответ Витрины".into());
+        };
+        let len_line = std::str::from_utf8(&src[..pos])
+            .map_err(|_| "Некорректный chunked-ответ Витрины".to_string())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(len_line, 16)
+            .map_err(|_| "Некорректный chunked-ответ Витрины".to_string())?;
+        src = &src[pos + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if src.len() < size + 2 {
+            return Err("Неполный ответ Витрины".into());
+        }
+        out.extend_from_slice(&src[..size]);
+        src = &src[size + 2..];
+    }
+}
+
+fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("Витрина вернула неполный HTTP-ответ".into());
+    };
+    let head = std::str::from_utf8(&raw[..split])
+        .map_err(|_| "Некорректный заголовок ответа Витрины".to_string())?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or("Витрина вернула неизвестный статус")?;
+    let chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let raw_body = &raw[split + 4..];
+    let body = if chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    let data: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| format!("Витрина вернула некорректный ответ ({status})"))?;
+    if status == 200 {
+        Ok(License {
+            eligible: data["eligible"]
+                .as_bool()
+                .ok_or("Витрина вернула неизвестный статус")?,
+            started: data["started"].as_bool().unwrap_or(false),
+            expires_at: data["expires_at"].as_u64(),
+            reason: None,
+        })
+    } else {
+        Err(data["error"]
+            .as_str()
+            .unwrap_or("Не удалось подключить устройство")
+            .into())
     }
 }
 
@@ -2162,5 +2320,39 @@ mod tests {
         assert!(is_logged_paid_ai_host("chatgpt.com"));
         assert!(!is_logged_paid_ai_host("play.googleapis.com"));
         assert!(!is_logged_paid_ai_host("evil-gemini.google.com"));
+    }
+
+    #[test]
+    fn normalize_connect_pin_accepts_digits_with_spaces_or_dashes() {
+        assert_eq!(normalize_connect_pin("1234-5678").unwrap(), "12345678");
+        assert_eq!(normalize_connect_pin(" 1234 5678 ").unwrap(), "12345678");
+        assert!(normalize_connect_pin("1234567").is_err());
+        assert!(normalize_connect_pin("1234abcd").is_err());
+    }
+
+    #[test]
+    fn parse_connect_http_response_handles_plain_chunked_and_error() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"eligible\":true,\"started\":false,\"expires_at\":1770000000}";
+        let lic = parse_connect_http_response(plain).expect("plain 200");
+        assert!(lic.eligible);
+        assert!(!lic.started);
+        assert_eq!(lic.expires_at, Some(1770000000));
+
+        let body = b"{\"eligible\":true,\"started\":true,\"expires_at\":1770000123}";
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        );
+        let lic2 = parse_connect_http_response(chunked.as_bytes()).expect("chunked 200");
+        assert!(lic2.eligible);
+        assert!(lic2.started);
+        assert_eq!(lic2.expires_at, Some(1770000123));
+
+        let err_resp = b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n{\"error\":\"Too fast\"}";
+        assert_eq!(
+            parse_connect_http_response(err_resp).unwrap_err(),
+            "Too fast"
+        );
     }
 }

@@ -35,6 +35,7 @@ fn now_unix() -> u64 {
 #[derive(Clone, Copy)]
 enum Action {
     Register,
+    ConnectPin,
     Check,
     Inspect,
     Apply,
@@ -49,6 +50,7 @@ struct Transition {
 
 enum ResultValue {
     Registered,
+    Connected(crate::paid::Device, crate::paid::License),
     License(crate::paid::License),
     Inspected(Vec<&'static str>),
     Applied,
@@ -67,6 +69,8 @@ pub(super) struct PaidActivation {
     checked_once: bool,
     awaiting_issue_until: Option<Instant>,
     open_store_after_register: bool,
+    pin_input: String,
+    pending_pin: Option<String>,
     note: Option<String>,
     pending_logs: Vec<String>,
     applied: bool,
@@ -176,6 +180,7 @@ impl PaidActivation {
         if let Some((action, _)) = &self.pending {
             match action {
                 Action::Register => return Some("Открываем Витрину…"),
+                Action::ConnectPin => return Some("Подключаем устройство к лицензии…"),
                 Action::Inspect => return Some("Проверяем открытые IDE…"),
                 Action::Apply => {
                     let enabling = self
@@ -231,8 +236,31 @@ impl PaidActivation {
         self.launch(Action::Inspect, ctx);
     }
 
+    pub(super) fn connect_with_pin(&mut self, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        let pin = match crate::paid::normalize_connect_pin(&self.pin_input) {
+            Ok(pin) => pin,
+            Err(err) => {
+                self.note = Some(err);
+                return;
+            }
+        };
+        match crate::paid::Device::load_or_create() {
+            Ok(device) => {
+                self.device = Some(device);
+                self.note = None;
+                self.pending_pin = Some(pin);
+                self.launch(Action::ConnectPin, ctx);
+            }
+            Err(error) => self.note = Some(error),
+        }
+    }
+
     fn launch(&mut self, action: Action, ctx: &egui::Context) {
         let device = self.device.clone();
+        let pin = self.pending_pin.take();
         let inspect_apps = self
             .pending_transition
             .as_ref()
@@ -256,6 +284,12 @@ impl PaidActivation {
                     Action::Register => device
                         .ok_or("Сначала получите код устройства".to_string())
                         .and_then(|device| device.register().map(|()| ResultValue::Registered)),
+                    Action::ConnectPin => match (device, pin) {
+                        (Some(device), Some(pin)) => device
+                            .connect_with_pin(&pin)
+                            .map(|license| ResultValue::Connected(device, license)),
+                        _ => Err("Не удалось подготовить подключение".into()),
+                    },
                     Action::Check => device
                         .ok_or("Сначала получите код устройства".to_string())
                         .and_then(|device| device.check().map(ResultValue::License)),
@@ -317,6 +351,24 @@ impl PaidActivation {
                         registration_note(open_store).to_string()
                     });
                     self.next_check = Some(now + Duration::from_secs(2));
+                }
+                Ok(ResultValue::Connected(device, license)) => {
+                    let _ = crate::paid::save_license_cache(&crate::paid::LicenseCache {
+                        device_code: device.code.clone(),
+                        checked_at: now_unix(),
+                        eligible: license.eligible,
+                        started: license.started,
+                        expires_at: license.expires_at,
+                        reason: license.reason,
+                    });
+                    self.device = Some(device);
+                    self.license = license;
+                    self.checked_once = true;
+                    self.last_check = Some(now);
+                    self.awaiting_issue_until = None;
+                    self.next_check = Some(now + self.status_check_interval());
+                    self.pin_input.clear();
+                    self.note = Some("Устройство подключено к лицензии PAID.".into());
                 }
                 Ok(ResultValue::Inspected(running)) => {
                     if running.is_empty() {
@@ -437,6 +489,39 @@ impl PaidActivation {
                 self.open_storefront(ui.ctx());
             }
         });
+    }
+
+    pub(super) fn view_connect_pin(&mut self, ui: &mut egui::Ui) {
+        let idle = !self.busy();
+        let mut submitted = false;
+        ui.horizontal(|ui| {
+            let available = (ui.available_width() - 128.0).max(80.0);
+            let field = egui::TextEdit::singleline(&mut self.pin_input)
+                .hint_text("1234-5678")
+                .desired_width(available)
+                .margin(egui::Margin::symmetric(9, 7));
+            let response = ui.add_enabled(idle, field);
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submitted = true;
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Подключить"))
+                .clicked()
+            {
+                submitted = true;
+            }
+        });
+        if submitted {
+            self.connect_with_pin(ui.ctx());
+        }
+        if let Some(msg) = self.progress_message().or_else(|| self.status_message()) {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(msg)
+                    .size(12.5)
+                    .color(crate::gui::theme::palette(ui).muted),
+            );
+        }
     }
 
     pub(super) fn dialog(&mut self, ctx: &egui::Context) {
