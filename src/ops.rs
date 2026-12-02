@@ -216,6 +216,7 @@ pub struct Status {
     pub rules: bool,
     pub providers: Vec<ProviderRow>,
     pub paid_apps: Vec<crate::paid::PaidAppStatus>,
+    pub paid_restart_needed: Vec<String>,
     /// Where **our own** service's connections leave. `None` when there was
     /// nothing to read, or no tunnel to read it against.
     ///
@@ -285,6 +286,7 @@ pub enum Event {
     /// dims the switches in between so a second click cannot queue a race.
     Busy(Option<String>),
     ProxySaved(Cap, Result<(), String>),
+    PaidRestartNeeded(Vec<String>),
     Deactivated,
 }
 
@@ -318,11 +320,16 @@ pub enum Cmd {
     DeepRefresh,
     /// Re-read system state cheaply without re-scanning full Language Server binaries.
     RefreshSystem,
+    /// Re-read running PAID processes to check whether any still need restart.
+    RefreshPaidRestart,
     Set(Cap, bool),
     AddPath(PathBuf),
+    #[allow(dead_code)]
     ForgetPath(PathBuf),
     /// The «Пропатчить» button of one install row.
     PatchInstall(PathBuf),
+    /// The «Отменить патч» hover button of one install row.
+    UnpatchInstall(PathBuf),
     SetOwnProxy { text: String, enable: bool },
     SetCustomDns(String),
     SetGroupKey { text: String, enable: bool },
@@ -438,7 +445,9 @@ enum Scan {
 
 impl Ctx {
     fn log(&self, level: Level, msg: impl Into<String>) {
-        let _ = self.events.send(Event::Log(level, msg.into()));
+        let msg = msg.into();
+        crate::portable_log::write("ops", &msg);
+        let _ = self.events.send(Event::Log(level, msg));
         (self.wake)();
     }
     fn busy(&self, what: Option<&str>) {
@@ -549,6 +558,17 @@ fn run_worker(
             Cmd::RefreshSystem => {
                 push_status(&mut ctx, Scan::System);
             }
+            Cmd::RefreshPaidRestart => {
+                #[cfg(windows)]
+                let list = crate::paid_windows::paid_apps_needing_restart()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                #[cfg(not(windows))]
+                let list = Vec::new();
+                let _ = ctx.events.send(Event::PaidRestartNeeded(list));
+                (ctx.wake)();
+            }
             Cmd::Set(cap, on) => {
                 ctx.busy(Some(cap.title()));
                 apply(&mut ctx, cap, on);
@@ -588,6 +608,12 @@ fn run_worker(
                 if !patch_found(&mut ctx, vec![(label, p)]) {
                     ctx.log(Level::Warn, format!("{}: патч не записан, см. выше", label));
                 }
+                push_status(&mut ctx, Scan::Deep);
+                ctx.busy(None);
+            }
+            Cmd::UnpatchInstall(p) => {
+                ctx.busy(Some("Снятие патча"));
+                unpatch_single_install(&mut ctx, &p);
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
@@ -1046,6 +1072,13 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     let paid_apps = crate::paid_windows::discover_apps(&installs);
     #[cfg(not(windows))]
     let paid_apps = Vec::new();
+    #[cfg(windows)]
+    let paid_restart_needed = crate::paid_windows::paid_apps_needing_restart()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    #[cfg(not(windows))]
+    let paid_restart_needed = Vec::new();
 
     Status {
         admin,
@@ -1074,6 +1107,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         relay_egress: ctx.relay_egress,
         providers: Vec::new(),
         paid_apps,
+        paid_restart_needed,
         installs,
     }
     .with_settings_switches(&ctx.settings)
@@ -1946,6 +1980,70 @@ fn disable_client_patch(ctx: &mut Ctx) {
     }
 }
 
+fn unpatch_single_install(ctx: &mut Ctx, inst: &Path) {
+    let where_ = crate::utils::mask_path(&inst.display().to_string());
+    ctx.log(Level::Step, format!("Снятие патча: {}", where_));
+
+    // Keep the watchdog from immediately re-patching this install (I20).
+    ctx.settings.patch_declined = true;
+    ctx.settings.save();
+
+    let want_relay = ctx.settings.dns;
+    background::disable_watchdog();
+    if let Err(e) = background::disable() {
+        ctx.log(Level::Warn, format!("Служба DNS не остановлена: {}", e));
+    }
+
+    patch_binary::kill_affected_processes();
+
+    let patched_here = patch_binary::inspect_install(inst)
+        .files
+        .iter()
+        .any(|(_, st)| *st == patch_binary::FileState::Patched);
+    let done = if patched_here && crate::elevate::needs_root(inst) {
+        ctx.log(
+            Level::Info,
+            format!("{} — установка принадлежит root, запрашиваю пароль", where_),
+        );
+        match crate::elevate::unpatch_as_root(inst) {
+            Ok(d) => d,
+            Err(e) => {
+                ctx.log(Level::Err, format!("{} — {}", where_, e));
+                if want_relay {
+                    if let Err(err) = background::ensure_running() {
+                        ctx.log(Level::Warn, format!("Служба DNS не перезапущена: {}", err));
+                    }
+                }
+                return;
+            }
+        }
+    } else {
+        crate::elevate::revert_files(inst)
+    };
+    for e in &done.errors {
+        ctx.log(Level::Err, format!("{} — {}", where_, e));
+    }
+    for w in &done.warnings {
+        ctx.log(Level::Warn, format!("{} — {}", where_, w));
+    }
+    if let Err(e) = endpoint::remove_ide(inst) {
+        ctx.log(Level::Warn, format!("Оверрайд эндпоинта не снят: {}", e));
+    }
+    ctx.log(
+        Level::Ok,
+        format!("{} — возвращено файлов: {}", where_, done.files),
+    );
+
+    if want_relay {
+        if let Err(e) = background::ensure_running() {
+            ctx.log(
+                Level::Warn,
+                format!("Служба DNS не перезапущена: {}", e),
+            );
+        }
+    }
+}
+
 // --- watchdog --------------------------------------------------------------
 
 fn set_watchdog(ctx: &mut Ctx, on: bool) {
@@ -2762,6 +2860,7 @@ mod tests {
             rules: false,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
             relay_egress: None,
         }
     }

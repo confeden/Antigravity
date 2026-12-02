@@ -224,6 +224,10 @@ pub fn discover_apps(installs: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> 
                     Some(pkg) => (true, Some(pkg)),
                     None => (false, None),
                 },
+                PaidApp::GeminiDesktop => match find_gemini_desktop() {
+                    Some(path) => (true, Some(path.display().to_string())),
+                    None => (false, None),
+                },
             };
             PaidAppStatus {
                 app,
@@ -233,6 +237,125 @@ pub fn discover_apps(installs: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> 
             }
         })
         .collect()
+}
+
+const GEMINI_BOOTSTRAP: &str = include_str!("paid_gemini_bootstrap.js");
+const GEMINI_BOOTSTRAP_START: &str = "/* AI Unlocker paid Gemini proxy */";
+const GEMINI_BOOTSTRAP_END: &str = "/* End AI Unlocker paid Gemini proxy */";
+const ELECTRON_FUSES_SENTINEL: &[u8] = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX";
+
+fn find_gemini_desktop() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let exe = PathBuf::from(local).join(r"Google\Gemini\Gemini.exe");
+    exe.is_file().then_some(exe)
+}
+
+fn gemini_install_dirs() -> Vec<PathBuf> {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let root = PathBuf::from(local).join(r"Google\Gemini");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("app-"))
+                && p.join("Gemini.exe").is_file()
+                && p.join(r"resources\app.asar").is_file()
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn set_electron_asar_integrity_fuse_in_bytes(data: &mut [u8], enabled: bool) -> Result<bool, String> {
+    let pos = data
+        .windows(ELECTRON_FUSES_SENTINEL.len())
+        .position(|w| w == ELECTRON_FUSES_SENTINEL)
+        .ok_or_else(|| "В Gemini.exe не найден блок Electron fuses".to_string())?;
+    let len_idx = pos + ELECTRON_FUSES_SENTINEL.len() + 1;
+    let fuses_len = *data
+        .get(len_idx)
+        .ok_or_else(|| "Повреждён заголовок Electron fuses в Gemini.exe".to_string())?
+        as usize;
+    if fuses_len <= 4 {
+        return Err("Недостаточно флагов Electron fuses в Gemini.exe".into());
+    }
+    let fuse4_idx = pos + ELECTRON_FUSES_SENTINEL.len() + 2 + 4;
+    let slot = data
+        .get_mut(fuse4_idx)
+        .ok_or_else(|| "Индекс fuse #4 выходит за пределы Gemini.exe".to_string())?;
+    let target = if enabled { b'1' } else { b'0' };
+    if *slot == target {
+        return Ok(false);
+    }
+    *slot = target;
+    Ok(true)
+}
+
+fn set_electron_asar_integrity_fuse(exe: &Path, enabled: bool) -> Result<(), String> {
+    let mut data = fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    if !set_electron_asar_integrity_fuse_in_bytes(&mut data, enabled)? {
+        return Ok(());
+    }
+    let tmp = exe.with_extension("exe.tmp");
+    fs::write(&tmp, &data).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, exe).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", exe.display())
+    })
+}
+
+fn patch_gemini_main_bytes(bytes: &[u8], enable: bool) -> Result<Vec<u8>, String> {
+    let source = std::str::from_utf8(bytes)
+        .map_err(|_| "src/main.js внутри Gemini app.asar не является UTF-8".to_string())?;
+    let stripped = if source.starts_with(GEMINI_BOOTSTRAP_START) {
+        let (_, after) = source
+            .split_once(GEMINI_BOOTSTRAP_END)
+            .ok_or_else(|| "Не удалось разобрать заголовок AI Unlocker в Gemini app.asar".to_string())?;
+        after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or(after)
+    } else {
+        source
+    };
+    if !enable {
+        return Ok(stripped.as_bytes().to_vec());
+    }
+    Ok(format!("{GEMINI_BOOTSTRAP}{stripped}").into_bytes())
+}
+
+fn configure_gemini_desktop(enable: bool) -> Result<(), String> {
+    let dirs = gemini_install_dirs();
+    if dirs.is_empty() {
+        if enable {
+            return Err("Не найден каталог установки Gemini (app-*)".into());
+        }
+        return Ok(());
+    }
+    for dir in dirs {
+        let exe = dir.join("Gemini.exe");
+        let asar = dir.join(r"resources\app.asar");
+        if enable {
+            set_electron_asar_integrity_fuse(&exe, false)?;
+            crate::asar::rewrite_asar_entry(&asar, "src/main.js", |raw| {
+                patch_gemini_main_bytes(raw, true)
+            })?;
+        } else {
+            let _ = crate::asar::rewrite_asar_entry(&asar, "src/main.js", |raw| {
+                patch_gemini_main_bytes(raw, false)
+            });
+            let _ = set_electron_asar_integrity_fuse(&exe, true);
+        }
+    }
+    Ok(())
 }
 
 fn find_claude_code() -> Option<PathBuf> {
@@ -610,6 +733,7 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
                 push_name("ChatGPT.exe");
                 push_name("codex.exe");
             }
+            PaidApp::GeminiDesktop => push_name("Gemini.exe"),
         }
     }
     let filter = names
@@ -666,6 +790,11 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
                     "if ($procs | Where-Object {{ $_.Name -ieq 'ChatGPT.exe' -or ($_.Name -ieq 'codex.exe' -and $_.ExecutablePath -like '*\\WindowsApps\\*') }}) {{ Write-Output {id} }}"
                 )
             }
+            PaidApp::GeminiDesktop => {
+                format!(
+                    "if ($procs | Where-Object {{ $_.Name -ieq 'Gemini.exe' }}) {{ Write-Output {id} }}"
+                )
+            }
         };
         checks.push(check);
     }
@@ -707,6 +836,144 @@ pub fn running_for(apps: &[PaidApp]) -> Result<Vec<&'static str>, String> {
         }
     }
     Ok(labels)
+}
+
+fn is_standalone_codex_cli_exe_in(path: &Path, local_appdata: Option<&Path>) -> bool {
+    let Some(expected) = local_appdata.map(|l| l.join(r"Programs\OpenAI\Codex\bin\codex.exe")) else {
+        return false;
+    };
+    strip_extended_prefix(path) == strip_extended_prefix(&expected)
+}
+
+fn is_standalone_claude_code_exe(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("claude.exe") {
+        return false;
+    }
+    let norm = strip_extended_prefix(path).to_ascii_lowercase();
+    !norm.contains("\\windowsapps\\")
+        && !norm.contains("\\anthropicclaude\\")
+        && !norm.contains("\\appdata\\roaming\\claude\\")
+}
+
+fn is_desktop_language_server(image: &Path) -> bool {
+    let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(parent) = image.parent() else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    name.starts_with("language_server")
+        && name.ends_with(".exe")
+        && parent.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n.eq_ignore_ascii_case("resources"))
+}
+
+fn env_points_to_port(value: Option<&str>, port: u16) -> bool {
+    let Some(val) = value else {
+        return false;
+    };
+    let expected = crate::proxy::url_at(port);
+    val.trim().trim_end_matches('/').eq_ignore_ascii_case(&expected)
+}
+
+fn apps_needing_restart_from(
+    active: &[PaidApp],
+    procs: &[(String, Option<PathBuf>, Vec<u16>)],
+    paid_port: u16,
+    free_port: u16,
+    local_appdata: Option<&Path>,
+) -> Vec<&'static str> {
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut need: Vec<&'static str> = Vec::new();
+    let mut mark = |app: PaidApp, image: &str, path_str: &str| {
+        let label = app.label();
+        if !need.contains(&label) {
+            crate::portable_log::write(
+                "paid-restart",
+                &format!("needs_restart app={label} image={image} path={path_str}"),
+            );
+            need.push(label);
+        }
+    };
+
+    for (image, path, block) in procs {
+        let path_str = path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let ag_proxy = crate::stale_env::block_var_value(block, crate::endpoint::PROXY_ENV_VAR);
+        let https_proxy =
+            crate::stale_env::block_var_value(block, crate::endpoint::LEGACY_PROXY_ENV_VAR);
+
+        if active.contains(&PaidApp::AntigravityDesktop)
+            && path.as_deref().is_some_and(is_desktop_language_server)
+            && !env_points_to_port(ag_proxy.as_deref(), paid_port)
+            && !env_points_to_port(ag_proxy.as_deref(), free_port)
+        {
+            mark(PaidApp::AntigravityDesktop, image, &path_str);
+        }
+
+        if active.contains(&PaidApp::AntigravityCli)
+            && image.eq_ignore_ascii_case("agy.exe")
+            && !env_points_to_port(ag_proxy.as_deref(), paid_port)
+            && !env_points_to_port(ag_proxy.as_deref(), free_port)
+        {
+            mark(PaidApp::AntigravityCli, image, &path_str);
+        }
+
+        if active.contains(&PaidApp::AntigravityVscode)
+            && image.to_ascii_lowercase().starts_with("language_server")
+            && (path_str.contains("\\.vscode\\") || path_str.contains("\\microsoft vs code\\"))
+            && !env_points_to_port(ag_proxy.as_deref(), paid_port)
+        {
+            mark(PaidApp::AntigravityVscode, image, &path_str);
+        }
+
+        if active.contains(&PaidApp::ClaudeCode)
+            && path.as_deref().is_some_and(is_standalone_claude_code_exe)
+            && !env_points_to_port(https_proxy.as_deref(), paid_port)
+        {
+            mark(PaidApp::ClaudeCode, image, &path_str);
+        }
+
+        if active.contains(&PaidApp::CodexCli)
+            && path
+                .as_deref()
+                .is_some_and(|p| is_standalone_codex_cli_exe_in(p, local_appdata))
+            && !env_points_to_port(https_proxy.as_deref(), paid_port)
+        {
+            mark(PaidApp::CodexCli, image, &path_str);
+        }
+    }
+    need
+}
+
+pub fn paid_apps_needing_restart() -> Vec<&'static str> {
+    let active = crate::paid::active_apps();
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let procs: Vec<(String, Option<PathBuf>, Vec<u16>)> = crate::stale_env::running_processes_with_env()
+        .into_iter()
+        .map(|(_, image, path, block)| (image, path, block))
+        .collect();
+    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    apps_needing_restart_from(
+        &active,
+        &procs,
+        crate::proxy::paid_port(),
+        crate::proxy::port(),
+        local_appdata.as_deref(),
+    )
 }
 
 fn require_admin() -> Result<(), String> {
@@ -1030,6 +1297,7 @@ pub fn kill_switch_configured(apps: &[PaidApp]) -> bool {
 
 struct StrictTargets {
     programs: Vec<PathBuf>,
+    desktop_programs: Vec<PathBuf>,
     packages: Vec<&'static str>,
     ides: Vec<Ide>,
     ide_programs: Vec<PathBuf>,
@@ -1040,6 +1308,7 @@ impl StrictTargets {
     fn find(apps: &[PaidApp]) -> Result<Self, String> {
         let mut targets = Self {
             programs: Vec::new(),
+            desktop_programs: Vec::new(),
             packages: Vec::new(),
             ides: Vec::new(),
             ide_programs: Vec::new(),
@@ -1091,6 +1360,9 @@ impl StrictTargets {
                 if programs.is_empty() {
                     return Err(format!("Не найдены сетевые компоненты {label} для защиты PAID"));
                 }
+                if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityCli) {
+                    targets.desktop_programs.extend(programs.iter().cloned());
+                }
                 targets.programs.extend(programs);
             }
         }
@@ -1113,7 +1385,14 @@ impl StrictTargets {
                 .ok_or("Для PAID нужна нативная установка Codex CLI для Windows.")?;
             targets.programs.extend(codex_cli_targets());
         }
+        if apps.contains(&PaidApp::GeminiDesktop) {
+            let exe = find_gemini_desktop()
+                .ok_or("Приложение Gemini не найдено в %LOCALAPPDATA%\\Google\\Gemini")?;
+            let root = exe.parent().ok_or("Не найден каталог Gemini")?;
+            collect_programs(root, &mut targets.programs).map_err(|error| error.to_string())?;
+        }
         targets.programs = dedup_paths_canonical(targets.programs);
+        targets.desktop_programs = dedup_paths_canonical(targets.desktop_programs);
         Ok(targets)
     }
 
@@ -1129,6 +1408,13 @@ impl StrictTargets {
         } else {
             None
         };
+        let free_port = crate::proxy::port();
+        let desktop_extra = (!self.desktop_programs.is_empty() && free_port != port).then_some(
+            crate::paid_firewall::DesktopExtraProxy {
+                port: free_port,
+                programs: &self.desktop_programs,
+            },
+        );
         let state = PolicyState {
             schema: POLICY_SCHEMA,
             port,
@@ -1144,7 +1430,7 @@ impl StrictTargets {
         };
         crate::patch_ide::write_atomic(&marker, "pending").map_err(|error| error.to_string())?;
         if let Err(error) = crate::paid_firewall::install(
-            &self.programs, &self.packages, &crate::background::installed_exe(), port, ipc,
+            &self.programs, &self.packages, &crate::background::installed_exe(), port, ipc, desktop_extra,
         ) {
             let restore = match previous {
                 Some(text) => crate::patch_ide::write_atomic(&marker, &text)
@@ -1216,7 +1502,65 @@ fn configure_app_proxies(
     if previous.contains(&PaidApp::CodexCli) != codex_cli || (refresh && codex_cli) {
         configure_codex_cli(codex_cli)?;
     }
+    let gemini_desktop = apps.contains(&PaidApp::GeminiDesktop);
+    if previous.contains(&PaidApp::GeminiDesktop) != gemini_desktop || (refresh && gemini_desktop) {
+        configure_gemini_desktop(gemini_desktop)?;
+    }
     Ok(())
+}
+
+fn ensure_antigravity_patched_in(
+    apps: &[PaidApp],
+    installs: &[PathBuf],
+) -> Result<(), String> {
+    for (app, label) in [
+        (PaidApp::AntigravityDesktop, "Antigravity 2.0"),
+        (PaidApp::AntigravityCli, "Antigravity CLI"),
+        (PaidApp::AntigravityVscode, "Antigravity для VS Code"),
+    ] {
+        if !apps.contains(&app) {
+            continue;
+        }
+        for inst in installs.iter().filter(|path| crate::install_label(path) == label) {
+            let before = crate::patch_binary::inspect_install(inst);
+            let unpatched = before
+                .files
+                .iter()
+                .any(|(_, state)| *state == crate::patch_binary::FileState::Unpatched);
+            if !unpatched {
+                continue;
+            }
+            let msg = format!(
+                "{label}: найден непропатченный компонент ({}), применяю патч перед PAID",
+                inst.display()
+            );
+            crate::portable_log::write("paid", &msg);
+            crate::dns_forwarder::log_proxy(&msg);
+            let summary = crate::patch_binary::patch_all_binaries(inst);
+            let after = crate::patch_binary::inspect_install(inst);
+            if after
+                .files
+                .iter()
+                .any(|(_, state)| *state == crate::patch_binary::FileState::Unpatched)
+            {
+                let detail = summary
+                    .last_error
+                    .as_deref()
+                    .map(|err| format!(" ({err})"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Не удалось автоматически пропатчить {label} перед включением PAID{detail}. Закройте {label} и повторите попытку."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_antigravity_patched(apps: &[PaidApp]) -> Result<(), String> {
+    let mut installs = crate::discover_installs_fast();
+    installs.extend(crate::settings::manual_paths());
+    ensure_antigravity_patched_in(apps, &installs)
 }
 
 pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
@@ -1273,6 +1617,15 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     {
         return Err("Закройте Antigravity IDE перед настройкой защиты PAID.".into());
     }
+    let had_gemini = previous.contains(&PaidApp::GeminiDesktop);
+    let want_gemini = desired.contains(&PaidApp::GeminiDesktop);
+    if had_gemini != want_gemini && !running_for(&[PaidApp::GeminiDesktop])?.is_empty() {
+        return Err(if want_gemini {
+            "Закройте приложение Gemini перед настройкой защиты PAID.".into()
+        } else {
+            "Закройте приложение Gemini перед отключением PAID.".into()
+        });
+    }
 
     let was_ag = previous.iter().any(|app| app.is_antigravity());
     let want_ag = desired.iter().any(|app| app.is_antigravity());
@@ -1290,6 +1643,7 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     } else {
         crate::proxy::paid_port()
     };
+    ensure_antigravity_patched(&desired)?;
     if let Some((scope, apps)) = &hold {
         scope.install(apps, port)?;
     } else if let Some(scope) = next.as_ref().filter(|_| !removes) {
@@ -1395,6 +1749,7 @@ pub fn clean() -> Result<(), String> {
     if crate::paid::is_app_active(PaidApp::CodexCli) {
         configure_codex_cli(false)?;
     }
+    configure_gemini_desktop(false)?;
     claude_proxy_policy("remove", "")?;
     crate::paid_ide_hub::restore()?;
     clear_kill_switch()?;
@@ -1816,6 +2171,242 @@ public static class Program {{
         assert!(remove_bootstrap(&entry, &crlf_content).unwrap());
         assert_eq!(fs::read_to_string(&entry).unwrap(), body);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apps_needing_restart_from_detects_missing_or_wrong_proxy_env() {
+        let make_block = |entries: &[&str]| -> Vec<u16> {
+            let mut out = Vec::new();
+            for e in entries {
+                out.extend(e.encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        let ag_exe = PathBuf::from(r"C:\Apps\Antigravity\Antigravity.exe");
+        let ls_path = PathBuf::from(r"C:\Apps\Antigravity\resources\bin\language_server.exe");
+        let agy_path = PathBuf::from(r"C:\Users\U\.gemini\bin\agy.exe");
+
+        // Electron Antigravity.exe without AG_LS_PROXY does NOT trigger restart;
+        // Desktop with FREE port 53129 does NOT need restart; language_server.exe with no AG_LS_PROXY DOES.
+        let procs_free = vec![
+            (
+                "Antigravity.exe".into(),
+                Some(ag_exe),
+                make_block(&["PATH=C:\\Windows"]),
+            ),
+            (
+                "language_server.exe".into(),
+                Some(ls_path.clone()),
+                make_block(&["AG_LS_PROXY=http://127.0.0.1:53129"]),
+            ),
+        ];
+        let local = PathBuf::from(r"C:\Users\U\AppData\Local");
+        assert!(apps_needing_restart_from(
+            &[PaidApp::AntigravityDesktop],
+            &procs_free,
+            53130,
+            53129,
+            Some(&local),
+        )
+        .is_empty());
+
+        let procs_free_cli = vec![(
+            "agy.exe".into(),
+            Some(agy_path.clone()),
+            make_block(&["AG_LS_PROXY=http://127.0.0.1:53129"]),
+        )];
+        assert!(apps_needing_restart_from(
+            &[PaidApp::AntigravityCli],
+            &procs_free_cli,
+            53130,
+            53129,
+            Some(&local),
+        )
+        .is_empty());
+
+        let procs_missing = vec![
+            (
+                "language_server.exe".into(),
+                Some(ls_path),
+                make_block(&["PATH=C:\\Windows"]),
+            ),
+            (
+                "agy.exe".into(),
+                Some(agy_path),
+                make_block(&["PATH=C:\\Windows"]),
+            ),
+        ];
+        assert_eq!(
+            apps_needing_restart_from(
+                &[PaidApp::AntigravityDesktop, PaidApp::AntigravityCli],
+                &procs_missing,
+                53130,
+                53129,
+                Some(&local),
+            ),
+            vec!["Antigravity 2.0", "Antigravity CLI"]
+        );
+
+        let codex_daemon = PathBuf::from(
+            r"C:\Users\U\.codex\packages\app-server-daemon\releases\0.173.0\bin\codex.exe",
+        );
+        let codex_temp = PathBuf::from(
+            r"C:\Users\U\AppData\Local\Temp\unlocker-codex-network-4gym4ll7\Local\Programs\OpenAI\Codex\bin\codex.exe",
+        );
+        let codex_cli = local.join(r"Programs\OpenAI\Codex\bin\codex.exe");
+        let procs_daemon_and_temp = vec![
+            (
+                "codex.exe".into(),
+                Some(codex_daemon),
+                make_block(&["PATH=C:\\Windows"]),
+            ),
+            (
+                "codex.exe".into(),
+                Some(codex_temp),
+                make_block(&["PATH=C:\\Windows"]),
+            ),
+        ];
+        assert!(apps_needing_restart_from(
+            &[PaidApp::CodexCli],
+            &procs_daemon_and_temp,
+            53130,
+            53129,
+            Some(&local),
+        )
+        .is_empty());
+
+        let procs_codex_no_proxy = vec![(
+            "codex.exe".into(),
+            Some(codex_cli.clone()),
+            make_block(&["PATH=C:\\Windows"]),
+        )];
+        assert_eq!(
+            apps_needing_restart_from(
+                &[PaidApp::CodexCli],
+                &procs_codex_no_proxy,
+                53130,
+                53129,
+                Some(&local),
+            ),
+            vec!["Codex CLI"]
+        );
+
+        let procs_codex_ok = vec![(
+            "codex.exe".into(),
+            Some(codex_cli),
+            make_block(&["HTTPS_PROXY=http://127.0.0.1:53130"]),
+        )];
+        assert!(apps_needing_restart_from(
+            &[PaidApp::CodexCli],
+            &procs_codex_ok,
+            53130,
+            53129,
+            Some(&local),
+        )
+        .is_empty());
+
+        let claude_desktop_msix = PathBuf::from(
+            r"C:\Program Files\WindowsApps\Claude_5.11492.5.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+        );
+        let claude_desktop_squirrel =
+            PathBuf::from(r"C:\Users\Test\AppData\Local\AnthropicClaude\app-0.7\claude.exe");
+        let claude_code_cli = PathBuf::from(r"C:\Users\Test\.local\bin\claude.exe");
+
+        let procs_claude_desktop = vec![
+            (
+                "claude.exe".into(),
+                Some(claude_desktop_msix),
+                make_block(&["PATH=C:\\Windows"]),
+            ),
+            (
+                "claude.exe".into(),
+                Some(claude_desktop_squirrel),
+                make_block(&["PATH=C:\\Windows"]),
+            ),
+        ];
+        assert!(apps_needing_restart_from(
+            &[PaidApp::ClaudeCode],
+            &procs_claude_desktop,
+            53130,
+            53129,
+            Some(&local),
+        )
+        .is_empty());
+
+        let procs_claude_code_no_proxy = vec![(
+            "claude.exe".into(),
+            Some(claude_code_cli.clone()),
+            make_block(&["PATH=C:\\Windows"]),
+        )];
+        assert_eq!(
+            apps_needing_restart_from(
+                &[PaidApp::ClaudeCode],
+                &procs_claude_code_no_proxy,
+                53130,
+                53129,
+                Some(&local),
+            ),
+            vec!["Claude Code"]
+        );
+
+        let procs_claude_code_ok = vec![(
+            "claude.exe".into(),
+            Some(claude_code_cli),
+            make_block(&["HTTPS_PROXY=http://127.0.0.1:53130"]),
+        )];
+        assert!(apps_needing_restart_from(
+            &[PaidApp::ClaudeCode],
+            &procs_claude_code_ok,
+            53130,
+            53129,
+            Some(&local),
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn electron_asar_integrity_fuse_flips_cleanly() {
+        let mut buf = b"prefix".to_vec();
+        buf.extend_from_slice(ELECTRON_FUSES_SENTINEL);
+        buf.push(1); // version
+        buf.push(8); // count
+        buf.extend_from_slice(b"01001100");
+        buf.extend_from_slice(b"suffix");
+
+        assert!(set_electron_asar_integrity_fuse_in_bytes(&mut buf, false).unwrap());
+        assert!(!set_electron_asar_integrity_fuse_in_bytes(&mut buf, false).unwrap());
+        let pos = buf.windows(ELECTRON_FUSES_SENTINEL.len()).position(|w| w == ELECTRON_FUSES_SENTINEL).unwrap();
+        assert_eq!(&buf[pos + ELECTRON_FUSES_SENTINEL.len() + 2..pos + ELECTRON_FUSES_SENTINEL.len() + 10], b"01000100");
+
+        assert!(set_electron_asar_integrity_fuse_in_bytes(&mut buf, true).unwrap());
+        assert_eq!(&buf[pos + ELECTRON_FUSES_SENTINEL.len() + 2..pos + ELECTRON_FUSES_SENTINEL.len() + 10], b"01001100");
+    }
+
+    #[test]
+    fn ensure_antigravity_patched_in_patches_unpatched_cli_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "unlocker-paid-autopatch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let agy = dir.join("agy.exe");
+        fs::write(
+            &agy,
+            b"padding..ineligible..https_proxy..HTTPS_PROXY..padding",
+        )
+        .unwrap();
+        ensure_antigravity_patched_in(&[PaidApp::AntigravityCli], &[dir.clone()]).unwrap();
+        let patched = fs::read(&agy).unwrap();
+        assert!(
+            patched
+                .windows(crate::endpoint::PROXY_ENV_VAR.len())
+                .any(|w| w == crate::endpoint::PROXY_ENV_VAR.as_bytes()),
+            "expected AG_LS_PROXY in patched binary"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

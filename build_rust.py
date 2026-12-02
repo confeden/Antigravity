@@ -517,9 +517,26 @@ def prune_dev_cache(target_dir, release_profile):
     return freed
 
 
+PREVIOUS_EXE_RE = re.compile(
+    r"^\.(?:AG_|AI_Unlocker_setup-).+\.exe\.ag-build-[a-z0-9_]+\.previous$"
+)
+
+
+def cleanup_previous_exes(directory):
+    """Best-effort cleanup of stale .previous binaries from prior locked builds."""
+    removed = freed = 0
+    for entry in _entries(directory):
+        if PREVIOUS_EXE_RE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+            freed += _remove(entry.path)
+            if not os.path.exists(entry.path):
+                removed += 1
+    return removed, freed
+
+
 def publish_windows_exe(source, destination):
     """Publish the new image without stopping a running copy of the old one."""
     directory, filename = os.path.split(destination)
+    cleanup_previous_exes(directory)
     # Stage directly inside `directory` rather than `TemporaryDirectory`: on Python 3.12+
     # on Windows a temp dir gets a non-inherited 0700 DACL that `os.replace` preserves,
     # stripping Authenticated Users / Users when built elevated.
@@ -609,10 +626,9 @@ def prune_old_releases(release_dir, version):
     Returns (entries removed, bytes freed)."""
     output = re.compile(r"^AG_(.+?)(_portable\.exe|\.exe|_(?:linux|macos)\.tar\.gz|_linux|_macos)$")
     installer = re.compile(r"^AI_Unlocker_setup-(.+?)(\.exe)$")
-    previous_exe = re.compile(r"^\.(?:AG_|AI_Unlocker_setup-).+\.exe\.ag-build-[a-z0-9_]+\.previous$")
     removed = freed = 0
     for entry in _entries(release_dir):
-        if previous_exe.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+        if PREVIOUS_EXE_RE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
             freed += _remove(entry.path)
             if not os.path.exists(entry.path):
                 removed += 1
@@ -1557,6 +1573,61 @@ def _cleanup_orphaned_staging(target_dir):
             _remove(entry.path)
 
 
+def sync_tariffs_to_vitrina():
+    import html as _html
+    tariffs_path = os.path.abspath("tariffs.json")
+    vitrina_html = os.path.normpath(os.path.join(os.getcwd(), "..", "Nova.gratis", "site", "store", "index.html"))
+    if not os.path.isfile(tariffs_path) or not os.path.isfile(vitrina_html):
+        return
+    with open(tariffs_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    def render_inline_links(text):
+        parts = []
+        pos = 0
+        for m in re.finditer(r"\[([^\]]+)\]\((https://[^)]+)\)", text):
+            parts.append(_html.escape(text[pos:m.start()]))
+            parts.append(
+                f'<a href="{_html.escape(m.group(2))}" target="_blank" rel="noopener noreferrer">'
+                f'{_html.escape(m.group(1))}</a>'
+            )
+            pos = m.end()
+        parts.append(_html.escape(text[pos:]))
+        return "".join(parts)
+
+    def render_section(sec):
+        items = "\n".join(f"            <li>{render_inline_links(p)}</li>" for p in sec["points"])
+        note_html = ""
+        note = sec.get("support_note")
+        if note:
+            note_html = (
+                f'\n          <p class="muted">{_html.escape(note["prefix"])}'
+                f'<a href="{_html.escape(note["url"])}" target="_blank" rel="noopener noreferrer">'
+                f'{_html.escape(note["link_text"])}</a>{_html.escape(note["suffix"])}</p>'
+            )
+        return (
+            f'          <p><strong>{_html.escape(sec["title"])}</strong> — {_html.escape(sec["subtitle"])}</p>\n'
+            f"          <ul>\n{items}\n          </ul>{note_html}"
+        )
+
+    inner = "\n".join([
+        f'          <p>{render_inline_links(data["intro"])}</p>',
+        render_section(data["free"]),
+        render_section(data["paid"]),
+        f'          <p class="muted">{render_inline_links(data["outro"])}</p>',
+    ])
+    replacement = f"<!-- TARIFFS:START -->\n{inner}\n          <!-- TARIFFS:END -->"
+    with open(vitrina_html, "r", encoding="utf-8") as f:
+        src = f.read()
+    updated = re.sub(r"<!-- TARIFFS:START -->.*?<!-- TARIFFS:END -->", replacement, src, flags=re.DOTALL)
+    if updated != src:
+        with open(vitrina_html, "w", encoding="utf-8", newline="\n") as f:
+            f.write(updated)
+        print("[INFO] Тарифы FREE/PAID синхронизированы с Витриной")
+    else:
+        print("[INFO] Тарифы FREE/PAID в Витрине уже актуальны")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Сборка AI Unlocker")
     parser.add_argument(
@@ -1583,8 +1654,9 @@ def main(argv=None):
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     t_total_start = time.monotonic()
     print("[INFO] Starting build process...")
+    sync_tariffs_to_vitrina()
 
-    VERSION = "2.37.0.3"
+    VERSION = "2.37.0.4"
     version = VERSION
     cargo_version = ".".join(version.split("_")[0].split(".")[:3])
     print(f"[INFO] Build version: {version}")

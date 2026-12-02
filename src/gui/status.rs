@@ -151,6 +151,8 @@ pub struct Facts {
     pub free_active: bool,
     /// Whether Antigravity is currently routed via PAID.
     pub paid_antigravity: bool,
+    /// Running PAID apps that were started without the PAID proxy env var.
+    pub paid_restart_needed: Vec<String>,
 }
 
 /// One 401 can be a token refreshed a moment late; a credential Google stopped
@@ -267,6 +269,7 @@ impl Facts {
             unauthorized: gate.unauthorized.map(|u| (aged(u.ago), u.count)),
             free_active: matches!(s.group_proxy, crate::ops::State::On),
             paid_antigravity,
+            paid_restart_needed: s.paid_restart_needed.clone(),
         }
     }
 }
@@ -643,6 +646,16 @@ pub fn headline(f: &Facts) -> Headline {
             }
             None => {}
         }
+    }
+
+    if !f.paid_restart_needed.is_empty() {
+        let apps = f.paid_restart_needed.join(", ");
+        return Headline {
+            tone: Tone::Action,
+            title: format!("Требуется перезапуск {apps}"),
+            detail: format!("Требуется перезапуск {apps} для активации режима PAID."),
+            action: None,
+        };
     }
 
     if let Some(ago) = f
@@ -1427,6 +1440,7 @@ mod tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
             relay_egress: None,
         };
         s.installs.push(crate::ops::InstallRow {
@@ -1614,6 +1628,7 @@ mod tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
             relay_egress: None,
         };
         let now = crate::gate::now_unix();
@@ -1651,5 +1666,29 @@ mod tests {
             s.group_proxy = inactive;
             assert!(!Facts::read(&s, &view, Duration::ZERO).free_active);
         }
+    }
+
+    #[test]
+    fn paid_restart_needed_asks_user_to_restart_specific_apps() {
+        let f1 = Facts {
+            paid_restart_needed: vec!["Antigravity 2.0".into()],
+            ..working()
+        };
+        let h1 = headline(&f1);
+        assert_eq!(h1.tone, Tone::Action);
+        assert_eq!(h1.title, "Требуется перезапуск Antigravity 2.0");
+        assert!(h1.detail.contains("Требуется перезапуск Antigravity 2.0 для активации режима PAID"));
+
+        let f2 = Facts {
+            paid_restart_needed: vec!["Antigravity 2.0".into(), "Codex CLI".into()],
+            ..working()
+        };
+        let h2 = headline(&f2);
+        assert_eq!(h2.tone, Tone::Action);
+        assert_eq!(h2.title, "Требуется перезапуск Antigravity 2.0, Codex CLI");
+        assert!(h2.detail.contains("Antigravity 2.0, Codex CLI"));
+
+        let f_clear = working();
+        assert_eq!(headline(&f_clear).tone, Tone::Wait);
     }
 }

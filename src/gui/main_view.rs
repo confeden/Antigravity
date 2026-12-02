@@ -12,17 +12,25 @@ enum Page {
     #[default]
     Overview,
     Integration,
+    Tariffs,
     Settings,
     Log,
 }
 
 impl Page {
-    const ALL: [Self; 4] = [Self::Overview, Self::Integration, Self::Settings, Self::Log];
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Integration,
+        Self::Tariffs,
+        Self::Settings,
+        Self::Log,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Overview => "Обзор",
             Self::Integration => "Интеграция",
+            Self::Tariffs => "FREE или PAID?",
             Self::Settings => "Настройки",
             Self::Log => "Журнал",
         }
@@ -32,6 +40,7 @@ impl Page {
         match self {
             Self::Overview => widgets::OVERVIEW,
             Self::Integration => widgets::INTEGRATION,
+            Self::Tariffs => widgets::ROUTE,
             Self::Settings => widgets::SETTINGS,
             Self::Log => widgets::LOG,
         }
@@ -212,7 +221,7 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
         if ui
             .link(widgets::text_icon(
-                "Поддержать",
+                "Благодарности",
                 widgets::HEART,
                 colors.accent_text,
             ))
@@ -248,12 +257,214 @@ fn page_content(app: &mut App, ui: &mut egui::Ui) {
             title(app, ui, Page::Integration.label());
             integration(app, ui);
         }
+        Page::Tariffs => {
+            title(app, ui, Page::Tariffs.label());
+            tariffs_page(ui);
+        }
         Page::Settings => {
             title(app, ui, Page::Settings.label());
             settings(app, ui);
         }
         Page::Log => journal(app, ui),
     }
+}
+
+const TARIFFS_JSON: &str = include_str!("../../tariffs.json");
+
+#[derive(serde::Deserialize)]
+struct TariffLink {
+    prefix: String,
+    link_text: String,
+    suffix: String,
+    url: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TariffSection {
+    title: String,
+    subtitle: String,
+    points: Vec<String>,
+    #[serde(default)]
+    support_note: Option<TariffLink>,
+}
+
+#[derive(serde::Deserialize)]
+struct TariffsDoc {
+    title: String,
+    intro: String,
+    free: TariffSection,
+    paid: TariffSection,
+    outro: String,
+}
+
+fn tariffs_doc() -> &'static TariffsDoc {
+    static DOC: std::sync::OnceLock<TariffsDoc> = std::sync::OnceLock::new();
+    DOC.get_or_init(|| serde_json::from_str(TARIFFS_JSON).expect("valid tariffs.json"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InlineSegment<'a> {
+    Plain(&'a str),
+    Link { label: &'a str, url: &'a str },
+}
+
+fn parse_inline_links(text: &str) -> Vec<InlineSegment<'_>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        if let Some(mid) = rest[open + 1..].find("](") {
+            let label_end = open + 1 + mid;
+            let url_start = label_end + 2;
+            if let Some(close) = rest[url_start..].find(')') {
+                let url_end = url_start + close;
+                let url = &rest[url_start..url_end];
+                if url.starts_with("https://") {
+                    if open > 0 {
+                        out.push(InlineSegment::Plain(&rest[..open]));
+                    }
+                    out.push(InlineSegment::Link {
+                        label: &rest[open + 1..label_end],
+                        url,
+                    });
+                    rest = &rest[url_end + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push(InlineSegment::Plain(&rest[..open + 1]));
+        rest = &rest[open + 1..];
+    }
+    if !rest.is_empty() {
+        out.push(InlineSegment::Plain(rest));
+    }
+    out
+}
+
+fn split_word_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b' ' {
+            end += 1;
+        }
+        while end < bytes.len() && bytes[end] == b' ' {
+            end += 1;
+        }
+        tokens.push(&text[start..end]);
+        start = end;
+    }
+    tokens
+}
+
+fn render_inline_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32) {
+    let segments = parse_inline_links(text);
+    if segments.iter().all(|s| matches!(s, InlineSegment::Plain(_))) {
+        ui.add(egui::Label::new(egui::RichText::new(text).size(size).color(color)).wrap());
+        return;
+    }
+    let colors = theme::palette(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        for seg in segments {
+            match seg {
+                InlineSegment::Plain(s) => {
+                    for token in split_word_tokens(s) {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(token).size(size).color(color))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                }
+                InlineSegment::Link { label, url } => {
+                    let resp = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(label)
+                                    .size(size)
+                                    .color(colors.accent_text)
+                                    .underline(),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        crate::utils::open_url_as_user(url);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool) {
+    let colors = theme::palette(ui);
+    let fill = if highlight { colors.soft } else { colors.card };
+    let title_color = if highlight { colors.accent_text } else { colors.text };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, colors.line))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&section.title)
+                            .size(15.5)
+                            .strong()
+                            .color(title_color),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&section.subtitle)
+                            .size(13.0)
+                            .color(colors.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                for point in &section.points {
+                    let bullet = format!("• {point}");
+                    render_inline_text(ui, &bullet, 13.5, colors.text);
+                    ui.add_space(6.0);
+                }
+                if let Some(note) = &section.support_note {
+                    ui.add_space(4.0);
+                    let combined = format!(
+                        "{}[{}]({}){}",
+                        note.prefix, note.link_text, note.url, note.suffix
+                    );
+                    render_inline_text(ui, &combined, 13.5, colors.text);
+                }
+            });
+        });
+}
+
+fn tariffs_page(ui: &mut egui::Ui) {
+    let doc = tariffs_doc();
+    let colors = theme::palette(ui);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&doc.intro).size(13.5).color(colors.text)).wrap());
+                ui.add_space(12.0);
+                ui.columns(2, |cols| {
+                    tariff_card(&mut cols[0], &doc.free, false);
+                    tariff_card(&mut cols[1], &doc.paid, true);
+                });
+                ui.add_space(12.0);
+                ui.add(egui::Label::new(egui::RichText::new(&doc.outro).size(13.5).color(colors.muted)).wrap());
+                ui.add_space(8.0);
+            });
+        });
 }
 
 fn license_header(ui: &mut egui::Ui, label: &str, active: bool) {
@@ -788,9 +999,8 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                         }
                     });
                     if let Some(route) = f.route.as_deref().filter(|r| !r.is_empty()) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            route_badge_box(ui, route, colors);
-                        });
+                        ui.add_space(16.0);
+                        route_badge_box(ui, route, colors);
                     }
                 } else {
                     ui.label(egui::RichText::new(&h.title).size(22.0).strong());
@@ -936,41 +1146,23 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn route_badge_box(ui: &mut egui::Ui, route: &str, colors: &theme::Palette) -> egui::Rect {
-    let title = egui::RichText::new("Маршрут").size(11.5).color(colors.muted);
-    let value = egui::RichText::new(route).size(13.5).strong();
-    let title_galley = egui::WidgetText::from(title).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Small,
-    );
-    let value_galley = egui::WidgetText::from(value).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Body,
-    );
-    let title_size = title_galley.size();
-    let value_size = value_galley.size();
-    let inner_w = title_size.x.max(value_size.x);
-    let line_gap = 2.0;
-    let inner_h = title_size.y + line_gap + value_size.y;
+fn route_badge_box(
+    ui: &mut egui::Ui,
+    route: &str,
+    colors: &theme::Palette,
+) -> egui::Rect {
+    let target_w = ui.available_width().max(220.0);
     egui::Frame::new()
         .fill(colors.bg)
         .stroke(egui::Stroke::new(1.0, colors.line))
         .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
-        .inner_margin(egui::Margin::symmetric(12, 6))
+        .inner_margin(egui::Margin::symmetric(14, 6))
         .show(ui, |ui| {
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(inner_w, inner_h), egui::Sense::hover());
-            let painter = ui.painter();
-            painter.galley(rect.min, title_galley, colors.muted);
-            painter.galley(
-                egui::pos2(rect.left(), rect.top() + title_size.y + line_gap),
-                value_galley,
-                colors.text,
-            );
+            ui.set_min_width((target_w - 28.0).max(180.0));
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("Активный маршрут").size(11.5).color(colors.muted));
+                ui.label(egui::RichText::new(route).size(14.5).strong().color(colors.text));
+            });
         })
         .response
         .rect
@@ -1161,6 +1353,17 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     paid_group_section(
         &mut app.main_view,
         ui,
+        "Gemini",
+        crate::paid::PaidGroup::Gemini,
+        &paid_apps,
+        idle,
+        paid_eligible,
+        &mut toggle_app,
+    );
+    ui.add_space(12.0);
+    paid_group_section(
+        &mut app.main_view,
+        ui,
         "Claude",
         crate::paid::PaidGroup::Claude,
         &paid_apps,
@@ -1305,26 +1508,49 @@ fn integration_row(
                 );
             }
             if let Some(path) = &row.path {
-                if row.manual
-                    && ui
-                        .add_enabled(enabled, egui::Button::new("Отключить"))
-                        .clicked()
-                {
-                    app.worker.send(Cmd::ForgetPath(path.clone()));
-                }
                 if row.patched == Some(false)
                     && widgets::command(ui, widgets::REPAIR, "Пропатчить", false, enabled).clicked()
                 {
                     app.worker.send(Cmd::PatchInstall(path.clone()));
                 }
             }
-            let (icon, text, color) = match (&row.path, row.patched) {
-                (None, _) => ("", "Не найден", colors.muted),
-                (Some(_), Some(true)) => (widgets::CHECK, "Патч применён", colors.ok),
-                (Some(_), Some(false)) => ("", "Без патча", colors.muted),
-                (Some(_), None) => ("", "Патч не проверен", colors.muted),
-            };
-            ui.label(widgets::icon_text(icon, text, color));
+            match (&row.path, row.patched) {
+                (Some(path), Some(true)) => {
+                    let (slot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(128.0, 26.0), egui::Sense::hover());
+                    let hovered = enabled && ui.rect_contains_pointer(slot_rect);
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(slot_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| {
+                            if hovered {
+                                if ui
+                                    .add_enabled(enabled, egui::Button::new("Отменить патч"))
+                                    .clicked()
+                                {
+                                    app.worker.send(Cmd::UnpatchInstall(path.clone()));
+                                }
+                            } else {
+                                ui.label(widgets::icon_text(
+                                    widgets::CHECK,
+                                    "Патч применён",
+                                    colors.ok,
+                                ));
+                            }
+                        },
+                    );
+                }
+                (None, _) => {
+                    ui.label(widgets::icon_text("", "Не найден", colors.muted));
+                }
+                (Some(_), Some(false)) => {
+                    ui.label(widgets::icon_text("", "Без патча", colors.muted));
+                }
+                (Some(_), None) => {
+                    ui.label(widgets::icon_text("", "Патч не проверен", colors.muted));
+                }
+            }
         });
     });
 }
@@ -1358,14 +1584,19 @@ fn route_switch(
     } else {
         colors.muted
     }));
-    let ordinary = if app.supports_free() { "FREE" } else { "Обычный" };
-    let label = format!("Маршрут {} — {ordinary} / PAID", app.label());
-    let response = widgets::switch(ui, paid, enabled, &label).on_hover_text(tip);
-    ui.label(egui::RichText::new(ordinary).size(11.5).color(if *paid {
-        colors.muted
+    let label = if app.supports_free() {
+        format!("Маршрут {} — FREE / PAID", app.label())
     } else {
-        colors.text
-    }));
+        format!("Маршрут {} — PAID", app.label())
+    };
+    let response = widgets::switch(ui, paid, enabled, &label).on_hover_text(tip);
+    if app.supports_free() {
+        ui.label(egui::RichText::new("FREE").size(11.5).color(if *paid {
+            colors.muted
+        } else {
+            colors.text
+        }));
+    }
     response
 }
 
@@ -2631,16 +2862,12 @@ mod panel_tests {
                                 })
                                 .response
                                 .rect;
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    badge_rect = route_badge_box(ui, "прокси из группы", colors);
-                                },
-                            );
+                            ui.add_space(16.0);
+                            badge_rect = route_badge_box(ui, "прокси из группы", colors);
                         });
                     });
                 assert!(
-                    badge_rect.left() > headline_rect.right() + 40.0,
+                    badge_rect.left() > headline_rect.right() + 10.0,
                     "route badge {:?} should sit separately from headline {:?}",
                     badge_rect,
                     headline_rect
@@ -2648,6 +2875,11 @@ mod panel_tests {
                 assert!(
                     badge_rect.right() >= row_right - 24.0,
                     "route badge {:?} should hug the right edge ({row_right})",
+                    badge_rect
+                );
+                assert!(
+                    badge_rect.width() >= 220.0,
+                    "route badge {:?} should use available width",
                     badge_rect
                 );
             });
@@ -2681,6 +2913,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
             relay_egress: None,
         };
         let mut app = App {
@@ -2720,6 +2953,7 @@ mod panel_tests {
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
         };
@@ -2779,6 +3013,7 @@ mod panel_tests {
             rules: false,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
             relay_egress: None,
         };
         let mut app = App {
@@ -2816,6 +3051,7 @@ mod panel_tests {
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
         };
@@ -2886,6 +3122,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
             relay_egress: None,
         };
         let mut paid_activation = super::super::paid_activation::PaidActivation::default();
@@ -2924,6 +3161,7 @@ mod panel_tests {
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
         };
@@ -3120,6 +3358,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
             relay_egress: None,
         };
         let main_view = ViewState::default();
@@ -3152,6 +3391,7 @@ mod panel_tests {
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
         };
@@ -3348,6 +3588,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
             relay_egress: None,
         };
         let mut main_view = ViewState::default();
@@ -3392,6 +3633,7 @@ mod panel_tests {
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
         };
@@ -3487,6 +3729,7 @@ mod panel_tests {
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
         };
@@ -3531,5 +3774,110 @@ mod panel_tests {
         app.main_view.proxy_saved(Cap::GroupProxy, Ok(()));
         assert!(!app.main_view.free_manual_activate);
         assert!(!app.main_view.free_cmd_copied);
+    }
+
+    #[test]
+    fn tariffs_json_parses_and_avoids_forbidden_word() {
+        assert!(!TARIFFS_JSON
+            .to_lowercase()
+            .split(|c: char| !c.is_alphabetic())
+            .any(|w| w.starts_with("платн")));
+        let doc = tariffs_doc();
+        assert!(!doc.title.is_empty());
+        assert!(!doc.intro.is_empty());
+        assert!(!doc.free.points.is_empty());
+        assert!(!doc.paid.points.is_empty());
+        assert_eq!(
+            doc.free.support_note.as_ref().map(|n| n.link_text.as_str()),
+            Some("Благодарностей")
+        );
+        assert!(TARIFFS_JSON.contains("https://t.me/nova_txt/582434/584142"));
+        assert!(!doc.outro.is_empty());
+
+        let segs = parse_inline_links("Текст [ссылка](https://example.com) конец.");
+        assert_eq!(
+            segs,
+            vec![
+                InlineSegment::Plain("Текст "),
+                InlineSegment::Link {
+                    label: "ссылка",
+                    url: "https://example.com",
+                },
+                InlineSegment::Plain(" конец."),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ide_row_patched_hides_disable_and_shows_applied_status() {
+        let (worker, _rx) = crate::ops::test_worker();
+        let mut app = App {
+            screen: super::super::Screen::Main,
+            paid_activation: super::super::paid_activation::PaidActivation::default(),
+            #[cfg(debug_assertions)]
+            store_test: None,
+            update: None,
+            update_rx: std::sync::mpsc::channel().1,
+            app_update: super::super::update_controls::Update::default(),
+            startup: super::super::windows_controls::Startup::default(),
+            worker,
+            events: std::sync::mpsc::channel().1,
+            status: None,
+            gate: crate::gate::View::default(),
+            gate_at: std::time::Instant::now(),
+            gate_rx: std::sync::mpsc::channel().1,
+            log: Vec::new(),
+            log_all_selected: false,
+            busy: None,
+            main_view: ViewState::default(),
+            own_proxy_input: String::new(),
+            custom_dns_input: String::new(),
+            group_key_input: String::new(),
+            providers_local: Vec::new(),
+            providers_reordering: false,
+            vpn_path_copied: None,
+            path_dialog: None,
+            path_dialog_error: None,
+            report_saved: None,
+            report_clipboard_at: None,
+            last_paid_restart_check: None,
+            frames: 4,
+            theme: crate::settings::ThemeMode::System,
+        };
+        let row = InstallRow {
+            label: "Antigravity IDE",
+            path: Some(std::path::PathBuf::from(r"C:\Program Files\Antigravity")),
+            patched: Some(true),
+            manual: true,
+        };
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let mut toggle = None;
+                    integration_row(&mut app, ui, &row, None, true, false, &mut toggle);
+                });
+            },
+        );
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|t| t.contains("Патч применён")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Отключить"), "{texts:?}");
     }
 }

@@ -60,6 +60,7 @@ mod paid_ide_hub;
 mod paid_windows;
 mod patch_binary;
 mod patch_ide;
+mod portable_log;
 mod portcheck;
 mod proxy;
 mod resolvers;

@@ -25,6 +25,7 @@ pub(super) fn product_image(group: crate::paid::PaidGroup) -> egui::ColorImage {
         PaidGroup::Antigravity => include_bytes!("../../assets/antigravity_48.rgba"),
         PaidGroup::Claude => include_bytes!("../../assets/claude_48.rgba"),
         PaidGroup::Codex => include_bytes!("../../assets/chatgpt_48.rgba"),
+        PaidGroup::Gemini => include_bytes!("../../assets/gemini_48.rgba"),
     };
     egui::ColorImage::from_rgba_unmultiplied([PRODUCT_SIZE, PRODUCT_SIZE], pixels)
 }
@@ -66,7 +67,12 @@ mod tests {
     #[test]
     fn the_product_icons_are_visible() {
         use crate::paid::PaidGroup;
-        for group in [PaidGroup::Antigravity, PaidGroup::Claude, PaidGroup::Codex] {
+        for group in [
+            PaidGroup::Antigravity,
+            PaidGroup::Claude,
+            PaidGroup::Codex,
+            PaidGroup::Gemini,
+        ] {
             let image = product_image(group);
             assert!(image.pixels.iter().any(|pixel| pixel.a() != 0), "{group:?}");
         }

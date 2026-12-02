@@ -19,20 +19,26 @@ pub struct Holder {
     pub path: Option<std::path::PathBuf>,
 }
 
-/// Whether a Windows environment block (`NAME=VALUE\0…\0\0`, UTF-16) has an
-/// entry called `name`. Names compare case-insensitively, as Windows does.
-pub fn block_has_var(block: &[u16], name: &str) -> bool {
+/// Value of `name` in a Windows environment block (`NAME=VALUE\0…\0\0`, UTF-16).
+pub fn block_var_value(block: &[u16], name: &str) -> Option<String> {
     let want: Vec<u16> = name.encode_utf16().chain([u16::from(b'=')]).collect();
     block
         .split(|&c| c == 0)
         .take_while(|entry| !entry.is_empty())
-        .any(|entry| {
-            entry.len() >= want.len()
+        .find_map(|entry| {
+            (entry.len() >= want.len()
                 && entry[..want.len()]
                     .iter()
                     .zip(&want)
-                    .all(|(&a, &b)| fold(a) == fold(b))
+                    .all(|(&a, &b)| fold(a) == fold(b)))
+            .then(|| String::from_utf16_lossy(&entry[want.len()..]))
         })
+}
+
+/// Whether a Windows environment block (`NAME=VALUE\0…\0\0`, UTF-16) has an
+/// entry called `name`. Names compare case-insensitively, as Windows does.
+pub fn block_has_var(block: &[u16], name: &str) -> bool {
+    block_var_value(block, name).is_some()
 }
 
 fn fold(c: u16) -> u16 {
@@ -59,6 +65,19 @@ pub fn holders(name: &str) -> Vec<Holder> {
                 name: image,
                 path,
             })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+pub fn running_processes_with_env() -> Vec<(u32, String, Option<std::path::PathBuf>, Vec<u16>)> {
+    let own = std::process::id();
+    win::processes()
+        .into_iter()
+        .filter(|(pid, _)| *pid != own && *pid != 0)
+        .filter_map(|(pid, image)| {
+            let (block, path) = win::environment_of(pid)?;
+            Some((pid, image, path, block))
         })
         .collect()
 }
@@ -259,6 +278,11 @@ mod tests {
     fn finds_the_variable_in_any_case() {
         let b = block(&["PATH=C:\\x", "ag_ls_proxy=http://127.0.0.1:53129"]);
         assert!(block_has_var(&b, "AG_LS_PROXY"));
+        assert_eq!(
+            block_var_value(&b, "AG_LS_PROXY").as_deref(),
+            Some("http://127.0.0.1:53129")
+        );
+        assert_eq!(block_var_value(&b, "MISSING"), None);
     }
 
     #[test]

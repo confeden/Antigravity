@@ -1269,6 +1269,62 @@ fn try_builtin_exit(client: TcpStream, _host: &str, _port: u16) -> Result<(), Tc
     Err(client)
 }
 
+#[cfg(windows)]
+fn detect_paid_app(client: &TcpStream) -> Option<crate::paid::PaidApp> {
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, CodexCli};
+    crate::portcheck::client_image(client).and_then(|image| {
+        if is_desktop_proxy_client(&image) {
+            Some(AntigravityDesktop)
+        } else if is_antigravity_cli_client(&image) {
+            Some(AntigravityCli)
+        } else if crate::paid_windows::is_codex_cli_image(&image) {
+            Some(CodexCli)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn detect_paid_app(_client: &TcpStream) -> Option<crate::paid::PaidApp> {
+    None
+}
+
+fn should_route_free_port_to_paid(
+    app: Option<crate::paid::PaidApp>,
+    active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
+    app.filter(|a| active.contains(a))
+}
+
+fn forward_paid(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    http: Option<&[u8]>,
+    app: Option<crate::paid::PaidApp>,
+    active: &[crate::paid::PaidApp],
+) {
+    #[cfg(windows)]
+    if !crate::paid_windows::kill_switch_configured(active) {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = active;
+    client.set_read_timeout(None).ok();
+    if let Ok(peer) = client.try_clone() {
+        if let Err(error) = crate::paid::serve(peer, host, port, http, app) {
+            if !error.starts_with("PAID отказ") {
+                crate::dns_forwarder::log_proxy(&error);
+            }
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+    } else {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+    }
+}
+
 fn serve(mut client: TcpStream, _if_index: u32) {
     client.set_read_timeout(Some(REQUEST_IDLE)).ok();
     let (host, port) = match read_request(&mut client, false) {
@@ -1279,6 +1335,11 @@ fn serve(mut client: TcpStream, _if_index: u32) {
         }
         Request::Gone => return,
     };
+    let active = crate::paid::active_apps();
+    if let Some(paid_app) = should_route_free_port_to_paid(detect_paid_app(&client), &active) {
+        forward_paid(client, &host, port, None, Some(paid_app), &active);
+        return;
+    }
     serve_free_connect(client, &host, port);
 }
 
@@ -1612,7 +1673,19 @@ pub fn run_paid() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn is_desktop_proxy_client(image: &std::path::Path) -> bool {
+pub(crate) fn is_antigravity_cli_client(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("agy.exe") {
+        return false;
+    }
+    let norm = image.to_string_lossy().to_ascii_lowercase();
+    !norm.contains("\\.gemini\\bin\\")
+}
+
+#[cfg(windows)]
+pub(crate) fn is_desktop_proxy_client(image: &std::path::Path) -> bool {
     let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
@@ -1644,48 +1717,23 @@ fn serve_paid(mut client: TcpStream) {
         }
         Request::Gone => return,
     };
-    use crate::paid::PaidApp::{AntigravityDesktop, CodexCli};
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, CodexCli};
     // CLI and VS Code can keep the shared environment on this port after
-    // Desktop opts out. The connecting process is what identifies Desktop.
-    #[cfg(windows)]
-    let app = crate::portcheck::client_image(&client).and_then(|image| {
-        if is_desktop_proxy_client(&image) {
-            Some(AntigravityDesktop)
-        } else if crate::paid_windows::is_codex_cli_image(&image) {
-            Some(CodexCli)
-        } else {
-            None
-        }
-    });
-    #[cfg(not(windows))]
-    let app = None;
+    // Desktop opts out. The connecting process is what identifies Desktop/CLI.
+    let app = detect_paid_app(&client);
     let active = crate::paid::active_apps();
     if active.is_empty() || (app == Some(CodexCli) && !active.contains(&CodexCli)) {
         client.write_all(RESP_BAD_GATEWAY).ok();
         return;
     }
-    let desktop_free = app == Some(AntigravityDesktop) && !active.contains(&AntigravityDesktop);
-    if desktop_free && http.is_none() {
+    let free_fallback = matches!(app, Some(AntigravityDesktop | AntigravityCli))
+        && app.is_some_and(|a| !active.contains(&a));
+    if free_fallback && http.is_none() {
         serve_free_connect(client, &host, port);
         return;
     }
-    if !desktop_free {
-        #[cfg(windows)]
-        if !crate::paid_windows::kill_switch_configured(&active) {
-            client.write_all(RESP_BAD_GATEWAY).ok();
-            return;
-        }
-        client.set_read_timeout(None).ok();
-        if let Ok(peer) = client.try_clone() {
-            if let Err(error) = crate::paid::serve(peer, &host, port, http.as_deref(), app) {
-                if !error.starts_with("PAID отказ") {
-                    crate::dns_forwarder::log_proxy(&error);
-                }
-                client.write_all(RESP_BAD_GATEWAY).ok();
-            }
-        } else {
-            client.write_all(RESP_BAD_GATEWAY).ok();
-        }
+    if !free_fallback {
+        forward_paid(client, &host, port, http.as_deref(), app, &active);
         return;
     }
     client.write_all(RESP_BAD_GATEWAY).ok();
@@ -1694,6 +1742,27 @@ fn serve_paid(mut client: TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_port_routes_active_paid_app_to_paid() {
+        use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, CodexCli};
+        assert_eq!(
+            should_route_free_port_to_paid(Some(AntigravityDesktop), &[AntigravityDesktop]),
+            Some(AntigravityDesktop)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(AntigravityCli), &[AntigravityCli]),
+            Some(AntigravityCli)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(AntigravityDesktop), &[CodexCli]),
+            None
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(None, &[AntigravityDesktop]),
+            None
+        );
+    }
 
     #[cfg(windows)]
     #[test]
@@ -1706,6 +1775,12 @@ mod tests {
             r"C:\Apps\Antigravity IDE\resources\app\extensions\antigravity\bin\language_server.exe"
         )));
         assert!(!is_desktop_proxy_client(Path::new(
+            r"C:\Users\User\.gemini\bin\agy.exe"
+        )));
+        assert!(is_antigravity_cli_client(Path::new(
+            r"C:\Users\User\AppData\Local\agy\bin\agy.exe"
+        )));
+        assert!(!is_antigravity_cli_client(Path::new(
             r"C:\Users\User\.gemini\bin\agy.exe"
         )));
     }

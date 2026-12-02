@@ -275,6 +275,11 @@ impl App {
                 Event::Status(s) => self.status = Some(*s),
                 Event::Busy(what) => self.busy = what,
                 Event::ProxySaved(_, _) => {}
+                Event::PaidRestartNeeded(list) => {
+                    if let Some(status) = &mut self.status {
+                        status.paid_restart_needed = list;
+                    }
+                }
                 Event::Deactivated => self.busy = None,
             }
             any = true;

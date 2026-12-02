@@ -99,6 +99,8 @@ pub struct App {
     /// Set instead when there was nowhere to write it and the text went to the
     /// clipboard alone.
     report_clipboard_at: Option<std::time::Instant>,
+    /// Last time running PAID processes were checked for missing proxy env.
+    last_paid_restart_check: Option<std::time::Instant>,
     /// Frames drawn so far, up to the few it takes to call the renderer proven
     /// (`renderer::confirm`).
     frames: u8,
@@ -169,6 +171,7 @@ impl App {
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 0,
             theme: settings.theme,
         }
@@ -254,6 +257,11 @@ impl App {
                 }
                 Event::Busy(what) => self.busy = what,
                 Event::ProxySaved(cap, result) => self.main_view.proxy_saved(cap, result),
+                Event::PaidRestartNeeded(list) => {
+                    if let Some(status) = &mut self.status {
+                        status.paid_restart_needed = list;
+                    }
+                }
                 Event::Deactivated => {
                     self.busy = None;
                     self.screen = Screen::Deactivated;
@@ -293,7 +301,24 @@ impl eframe::App for App {
                         self.log.push((Level::Warn, line));
                     }
                     if self.paid_activation.take_applied() {
+                        self.last_paid_restart_check = None;
                         self.worker.send(Cmd::RefreshSystem);
+                    }
+                    let should_poll_restart = crate::paid::enabled()
+                        || self
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| !s.paid_restart_needed.is_empty());
+                    if should_poll_restart {
+                        let due = self.last_paid_restart_check.is_none_or(|at| {
+                            at.elapsed() >= std::time::Duration::from_secs(2)
+                        });
+                        if due {
+                            self.last_paid_restart_check = Some(std::time::Instant::now());
+                            self.worker.send(Cmd::RefreshPaidRestart);
+                        }
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_secs(2));
                     }
                 }
                 #[cfg(debug_assertions)]
@@ -330,6 +355,7 @@ impl eframe::App for App {
 /// it on the next start (see `renderer`). Falling back costs nothing at runtime
 /// and is the difference between "it starts on other PCs" and a support thread.
 pub fn run() -> Result<(), String> {
+    crate::portable_log::init();
     fn options(kind: renderer::Kind) -> eframe::NativeOptions {
         eframe::NativeOptions {
             viewport: {

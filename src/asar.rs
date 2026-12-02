@@ -160,6 +160,62 @@ mod tests {
         // A directory node carries no payload.
         assert!(read_asar_entry(&asar, "dist").is_none());
     }
+
+    #[test]
+    fn rewrite_asar_entry_updates_target_and_preserves_siblings() {
+        let dir = std::env::temp_dir().join(format!("ag_asar_rw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asar_path = dir.join("app.asar");
+
+        let pkg = br#"{"name":"demo"}"#;
+        let main_js = b"console.log('orig');";
+        let meta = serde_json::json!({
+            "files": {
+                "package.json": { "size": pkg.len(), "offset": "0" },
+                "src": {
+                    "files": {
+                        "main.js": {
+                            "size": main_js.len(),
+                            "offset": pkg.len().to_string(),
+                            "integrity": { "algorithm": "SHA256", "hash": "deadbeef", "blockSize": 4194304, "blocks": ["deadbeef"] }
+                        }
+                    }
+                }
+            }
+        });
+        let json_bytes = serde_json::to_vec(&meta).unwrap();
+        let pad = (4 - (json_bytes.len() % 4)) % 4;
+        let padded_len = json_bytes.len() + pad;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&((8 + padded_len) as u32).to_le_bytes());
+        raw.extend_from_slice(&((padded_len + 4) as u32).to_le_bytes());
+        raw.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&json_bytes);
+        raw.resize(raw.len() + pad, 0);
+        raw.extend_from_slice(pkg);
+        raw.extend_from_slice(main_js);
+        fs::write(&asar_path, raw).unwrap();
+
+        let changed = rewrite_asar_entry(&asar_path, "src/main.js", |orig| {
+            let mut out = b"/* hdr */\n".to_vec();
+            out.extend_from_slice(orig);
+            Ok(out)
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(read_asar_entry(&asar_path, "package.json").unwrap(), pkg);
+        assert_eq!(
+            read_asar_entry(&asar_path, "src/main.js").unwrap(),
+            b"/* hdr */\nconsole.log('orig');"
+        );
+
+        let unchanged = rewrite_asar_entry(&asar_path, "src/main.js", |orig| Ok(orig.to_vec())).unwrap();
+        assert!(!unchanged);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// Unpacks app.asar into app_dir and renames the archive to app.asar.bak.
@@ -204,4 +260,126 @@ pub fn extract_asar(app_asar: &Path, app_dir: &Path) -> bool {
     }
 
     true
+}
+
+fn rebuild_asar_node(
+    node: &mut serde_json::Value,
+    rel_prefix: &str,
+    target_rel: &str,
+    payload: &[u8],
+    blobs: &mut Vec<Vec<u8>>,
+    cur_offset: &mut u64,
+    transformed: Option<&[u8]>,
+) -> Result<(), String> {
+    if let Some(files) = node.get_mut("files").and_then(|v| v.as_object_mut()) {
+        for (name, child) in files.iter_mut() {
+            let next_rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            rebuild_asar_node(child, &next_rel, target_rel, payload, blobs, cur_offset, transformed)?;
+        }
+        return Ok(());
+    }
+    if node.get("unpacked").and_then(|u| u.as_bool()) == Some(true) {
+        return Ok(());
+    }
+    let old_size = node
+        .get("size")
+        .and_then(|s| s.as_u64())
+        .ok_or_else(|| format!("ASAR: missing size for {rel_prefix}"))? as usize;
+    let old_offset = node
+        .get("offset")
+        .and_then(|o| o.as_str())
+        .and_then(|o| o.parse::<usize>().ok())
+        .ok_or_else(|| format!("ASAR: missing offset for {rel_prefix}"))?;
+    let end = old_offset
+        .checked_add(old_size)
+        .filter(|&e| e <= payload.len())
+        .ok_or_else(|| format!("ASAR: out-of-bounds entry {rel_prefix}"))?;
+
+    let chunk = if rel_prefix == target_rel {
+        if let Some(new_bytes) = transformed {
+            if let Some(obj) = node.as_object_mut() {
+                obj.remove("integrity");
+            }
+            new_bytes.to_vec()
+        } else {
+            payload[old_offset..end].to_vec()
+        }
+    } else {
+        payload[old_offset..end].to_vec()
+    };
+
+    let obj = node
+        .as_object_mut()
+        .ok_or_else(|| format!("ASAR: invalid node for {rel_prefix}"))?;
+    obj.insert("offset".into(), serde_json::Value::String(cur_offset.to_string()));
+    obj.insert("size".into(), serde_json::Value::Number((chunk.len() as u64).into()));
+    *cur_offset += chunk.len() as u64;
+    blobs.push(chunk);
+    Ok(())
+}
+
+/// Rewrites a single packed file inside `app_asar` atomically.
+/// Returns `Ok(true)` if the file changed, `Ok(false)` if `transform` returned identical bytes.
+pub fn rewrite_asar_entry(
+    app_asar: &Path,
+    rel_path: &str,
+    transform: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+) -> Result<bool, String> {
+    let original = read_asar_entry(app_asar, rel_path)
+        .ok_or_else(|| format!("ASAR: entry not found: {rel_path}"))?;
+    let updated = transform(&original)?;
+    if updated == original {
+        return Ok(false);
+    }
+
+    let mut file = File::open(app_asar).map_err(|e| format!("{}: {e}", app_asar.display()))?;
+    let mut header = read_header(&mut file)
+        .ok_or_else(|| format!("ASAR: invalid header in {}", app_asar.display()))?;
+    file.seek(SeekFrom::Start(header.base_offset))
+        .map_err(|e| e.to_string())?;
+    let mut payload = Vec::new();
+    file.read_to_end(&mut payload).map_err(|e| e.to_string())?;
+    drop(file);
+
+    let mut blobs = Vec::new();
+    let mut cur_offset = 0u64;
+    rebuild_asar_node(
+        &mut header.tree,
+        "",
+        rel_path,
+        &payload,
+        &mut blobs,
+        &mut cur_offset,
+        Some(&updated),
+    )?;
+
+    let json_bytes = serde_json::to_vec(&header.tree).map_err(|e| e.to_string())?;
+    let pad = (4 - (json_bytes.len() % 4)) % 4;
+    let padded_len = json_bytes.len() + pad;
+    let new_hdr_size = (8 + padded_len) as u32;
+    let str_field_size = (padded_len + 4) as u32;
+    let new_str_size = json_bytes.len() as u32;
+
+    let mut out = Vec::with_capacity(16 + padded_len + cur_offset as usize);
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&new_hdr_size.to_le_bytes());
+    out.extend_from_slice(&str_field_size.to_le_bytes());
+    out.extend_from_slice(&new_str_size.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.resize(out.len() + pad, 0);
+    for blob in blobs {
+        out.extend_from_slice(&blob);
+    }
+
+    let tmp = app_asar.with_extension("asar.tmp");
+    fs::write(&tmp, &out).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, app_asar).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", app_asar.display())
+    })?;
+    Ok(true)
 }

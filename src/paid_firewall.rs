@@ -390,6 +390,11 @@ pub(super) struct IdeIpc<'a> {
     pub listeners: &'a [PathBuf],
 }
 
+pub(super) struct DesktopExtraProxy<'a> {
+    pub port: u16,
+    pub programs: &'a [PathBuf],
+}
+
 pub(super) fn verify_app_ids(programs: &[PathBuf]) -> Result<(), String> {
     for path in programs {
         AppId::from_path(path)?;
@@ -403,21 +408,26 @@ pub(super) fn install(
     relay: &Path,
     port: u16,
     ide_ipc: Option<IdeIpc<'_>>,
+    desktop_extra: Option<DesktopExtraProxy<'_>>,
 ) -> Result<(), String> {
-    let relay = AppId::from_path(relay)?;
+    let relay_owners = [AppId::from_path(relay)?];
     let programs: Vec<(AppId, Option<u16>)> = programs
         .iter()
         .map(|path| {
             let ipc = ide_ipc.as_ref().filter(|ipc| ipc.programs.contains(path));
-            Ok((AppId::from_path(path)?, ipc.map(|rule| rule.port)))
+            let extra = desktop_extra
+                .as_ref()
+                .filter(|extra| extra.programs.contains(path))
+                .map(|extra| extra.port);
+            Ok((AppId::from_path(path)?, ipc.map(|rule| rule.port).or(extra)))
         })
         .collect::<Result<_, String>>()?;
     let engine = Engine::open(SUBLAYER, true)?;
     engine.transaction(|| {
         engine.add_sublayer()?;
         engine.clear_filters()?;
-        for (program, ipc) in &programs {
-            engine.allow_only_proxy(program.condition(FWP_MATCH_EQUAL), port, *ipc)?;
+        for (program, second_port) in &programs {
+            engine.allow_only_proxy(program.condition(FWP_MATCH_EQUAL), port, *second_port)?;
         }
 
         for package in packages {
@@ -425,7 +435,10 @@ pub(super) fn install(
             engine.allow_only_proxy(sid.condition(), port, None)?;
         }
 
-        engine.reserve_listener(&[relay], port)?;
+        engine.reserve_listener(&relay_owners, port)?;
+        if let Some(extra) = desktop_extra.filter(|extra| extra.port != port) {
+            engine.reserve_listener(&relay_owners, extra.port)?;
+        }
         if let Some(ipc) = ide_ipc {
             let owners: Vec<AppId> = ipc
                 .listeners

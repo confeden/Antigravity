@@ -342,6 +342,10 @@ impl PaidActivation {
                     crate::dns_forwarder::log_proxy(&format!(
                         "Проверка срока лицензии PAID не удалась: {error}"
                     ));
+                    crate::portable_log::write(
+                        "paid-ui",
+                        &format!("Проверка срока лицензии PAID не удалась: {error}"),
+                    );
                     self.pending_logs
                         .push(format!("Проверка срока лицензии PAID: {error}"));
                 }
@@ -355,6 +359,7 @@ impl PaidActivation {
                     if matches!(action, Action::Apply) {
                         self.next_check = Some(now);
                     }
+                    crate::portable_log::write("paid-ui", &error);
                     self.pending_logs.push(error.clone());
                     self.note = Some(error);
                 }

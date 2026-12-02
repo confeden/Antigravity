@@ -324,6 +324,7 @@ fn log(line: &str) {
     if cfg!(test) {
         return;
     }
+    crate::portable_log::write("relay", line);
     let (note, write_line) = collapse_repeat(line);
     if note.is_none() && !write_line {
         return;

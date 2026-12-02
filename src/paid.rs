@@ -290,6 +290,7 @@ pub enum PaidGroup {
     Antigravity,
     Claude,
     Codex,
+    Gemini,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -302,10 +303,11 @@ pub enum PaidApp {
     ClaudeDesktop,
     CodexCli,
     ChatGptDesktop,
+    GeminiDesktop,
 }
 
 impl PaidApp {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::AntigravityDesktop,
         Self::AntigravityIde,
         Self::AntigravityCli,
@@ -314,6 +316,7 @@ impl PaidApp {
         Self::ClaudeDesktop,
         Self::CodexCli,
         Self::ChatGptDesktop,
+        Self::GeminiDesktop,
     ];
 
     pub fn id(self) -> &'static str {
@@ -326,6 +329,7 @@ impl PaidApp {
             Self::ClaudeDesktop => "claude-desktop",
             Self::CodexCli => "codex-cli",
             Self::ChatGptDesktop => "chatgpt-desktop",
+            Self::GeminiDesktop => "gemini-desktop",
         }
     }
 
@@ -339,6 +343,7 @@ impl PaidApp {
             "claude-desktop" => Some(Self::ClaudeDesktop),
             "codex-cli" => Some(Self::CodexCli),
             "chatgpt-desktop" => Some(Self::ChatGptDesktop),
+            "gemini-desktop" => Some(Self::GeminiDesktop),
             _ => None,
         }
     }
@@ -353,6 +358,7 @@ impl PaidApp {
             Self::ClaudeDesktop => "Claude Desktop",
             Self::CodexCli => "Codex CLI",
             Self::ChatGptDesktop => "ChatGPT",
+            Self::GeminiDesktop => "Gemini",
         }
     }
 
@@ -364,6 +370,7 @@ impl PaidApp {
             | Self::AntigravityVscode => PaidGroup::Antigravity,
             Self::ClaudeCode | Self::ClaudeDesktop => PaidGroup::Claude,
             Self::CodexCli | Self::ChatGptDesktop => PaidGroup::Codex,
+            Self::GeminiDesktop => PaidGroup::Gemini,
         }
     }
 
@@ -385,6 +392,7 @@ impl PaidApp {
                 | Self::ClaudeCode
                 | Self::ClaudeDesktop
                 | Self::CodexCli
+                | Self::GeminiDesktop
         )
     }
 
@@ -1185,6 +1193,19 @@ fn serve_with_reply(
     )
 }
 
+fn is_logged_paid_ai_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
+    [
+        "gemini.google.com",
+        "api.anthropic.com",
+        "claude.ai",
+        "api.openai.com",
+        "chatgpt.com",
+    ]
+    .iter()
+    .any(|h| host.eq_ignore_ascii_case(h))
+}
+
 fn serve_with_reply_impl(
     mut client: TcpStream,
     host: &str,
@@ -1221,6 +1242,12 @@ fn serve_with_reply_impl(
         ));
         crate::routes::begin_paid_gate_connection(host, &conn_id)
     });
+    if !is_gate && port == 443 && is_logged_paid_ai_host(host) {
+        on_info(&format!(
+            "PAID -> {host}:{port} [conn={conn_id}] via={}",
+            reply.route
+        ));
+    }
     if let Some(head) = http {
         let mut stream = reply.stream();
         stream
@@ -2123,5 +2150,17 @@ mod tests {
         gw_thread.join().expect("gw join");
         cli_driver.join().expect("cli join");
         assert!(errors.is_empty(), "256 KiB upload must not error: {errors:?}");
+    }
+
+    #[test]
+    fn is_logged_paid_ai_host_matches_gemini_claude_openai() {
+        assert!(is_logged_paid_ai_host("gemini.google.com"));
+        assert!(is_logged_paid_ai_host("GEMINI.GOOGLE.COM."));
+        assert!(is_logged_paid_ai_host("claude.ai"));
+        assert!(is_logged_paid_ai_host("api.anthropic.com"));
+        assert!(is_logged_paid_ai_host("api.openai.com"));
+        assert!(is_logged_paid_ai_host("chatgpt.com"));
+        assert!(!is_logged_paid_ai_host("play.googleapis.com"));
+        assert!(!is_logged_paid_ai_host("evil-gemini.google.com"));
     }
 }
