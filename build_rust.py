@@ -607,7 +607,9 @@ def prune_old_releases(release_dir, version):
     The release notes and scripts beside the .exe files and bundles stay.
     Every published version is on GitHub Releases; the others were test builds.
     Returns (entries removed, bytes freed)."""
-    output = re.compile(r"^AG_(.+?)(_portable\.exe|\.exe|_(?:linux|macos)\.tar\.gz|_linux|_macos)$")
+    output = re.compile(
+        r"^AG_(.+?)(_portable\.exe|\.exe|_(?:linux_arm64|linux|macos)\.tar\.gz|"
+        r"_(?:linux_arm64|linux|macos))$")
     installer = re.compile(r"^AI_Unlocker_setup-(.+?)(\.exe)$")
     previous_exe = re.compile(r"^\.(?:AG_|AI_Unlocker_setup-).+\.exe\.ag-build-[a-z0-9_]+\.previous$")
     removed = freed = 0
@@ -620,7 +622,8 @@ def prune_old_releases(release_dir, version):
         m = output.fullmatch(entry.name) or installer.fullmatch(entry.name)
         if not m or m.group(1) == version:
             continue
-        if entry.is_dir(follow_symlinks=False) != (m.group(2) in ("_linux", "_macos")):
+        if entry.is_dir(follow_symlinks=False) != (
+                m.group(2) in ("_linux", "_linux_arm64", "_macos")):
             continue
         freed += _remove(entry.path)
         if not os.path.exists(entry.path):
@@ -671,17 +674,17 @@ def prune_wsl_cache(target_dir, label):
 
 def prune_wsl_caches(target_dir, message_files):
     """Prunes the shared WSL cache using the union of live units from all target
-    builds (Linux + macOS), cleans temporary logs, legacy dirs and old zig cache."""
+    builds (Linux + ARM64 + macOS), cleans temporary logs, legacy dirs and old zig cache."""
     combined = BuildReport([])
     for name in message_files:
         path = os.path.join(target_dir, name)
         if not os.path.isfile(path):
-            print_prune("WSL (Linux + macOS)", target_dir, f"не найден {name}")
+            print_prune("WSL (Linux + ARM64 + macOS)", target_dir, f"не найден {name}")
             return
         with open(path, encoding="utf-8", errors="replace") as f:
             part = BuildReport(f)
         if not part.finished:
-            print_prune("WSL (Linux + macOS)", target_dir, f"сборка {name} не завершилась")
+            print_prune("WSL (Linux + ARM64 + macOS)", target_dir, f"сборка {name} не завершилась")
             return
         for profile, units in part.live.items():
             combined.live.setdefault(profile, set()).update(units)
@@ -691,7 +694,7 @@ def prune_wsl_caches(target_dir, message_files):
         combined.own_stems.update(part.own_stems)
     combined.finished = True
     result = prune_release_cache(target_dir, combined, whole_dir=True)
-    print_prune("WSL (Linux + macOS)", target_dir, result)
+    print_prune("WSL (Linux + ARM64 + macOS)", target_dir, result)
     if not isinstance(result, str):
         for entry in _entries(target_dir):
             if (entry.name.startswith("messages") and entry.name.endswith(".json")) or (
@@ -700,7 +703,7 @@ def prune_wsl_caches(target_dir, message_files):
                 _remove(entry.path)
         parent = os.path.dirname(os.path.abspath(target_dir))
         legacy_freed = 0
-        for legacy in ("target-linux", "target-mac"):
+        for legacy in ("target-linux", "target-linux-arm64", "target-mac"):
             legacy_path = os.path.join(parent, legacy)
             if os.path.exists(legacy_path):
                 legacy_freed += _remove(legacy_path)
@@ -715,8 +718,8 @@ def prune_wsl_caches(target_dir, message_files):
         print(f"[INFO] Кэш cargo-zigbuild: удалено устаревшего {_mb(zig_freed)}.")
 
 
-def prune_linux_cache(target_dir):
-    prune_wsl_cache(target_dir, "Linux")
+def prune_linux_cache(target_dir, label="Linux"):
+    prune_wsl_cache(target_dir, label)
 
 
 # UPX packing is OFF (owner, `_4`). A packed exe is the single biggest source of
@@ -929,6 +932,7 @@ def check_shipped_binary(path, needles, windows, log_list=None):
 # quietly: `linux_glibc_baseline` below is what proves the pin held.
 LINUX_GLIBC = "2.17"
 LINUX_TARGET = "x86_64-unknown-linux-gnu"
+LINUX_ARM64_TARGET = "aarch64-unknown-linux-gnu"
 
 # The shared WSL build cache, on the distro's own filesystem. It used to be
 # target-linux\ beside the sources, where every file rustc wrote crossed the 9P
@@ -938,6 +942,14 @@ LINUX_TARGET = "x86_64-unknown-linux-gnu"
 WSL_CACHE = "${XDG_CACHE_HOME:-$HOME/.cache}/ag_unlocker/target-wsl"
 LINUX_CACHE = WSL_CACHE
 WSL_NICE = 'if command -v ionice >/dev/null 2>&1; then _NICE="nice -n 10 ionice -c 2 -n 7"; else _NICE="nice -n 10"; fi; '
+
+# arch -> target triple and release/ suffix. Both Linux arches share WSL_CACHE:
+# Cargo keeps a subdirectory per triple, and the deferred prune unions the live
+# units reported by every target, so one target cannot delete another's cache.
+LINUX_TARGETS = {
+    "x86_64": {"triple": LINUX_TARGET, "suffix": "linux", "label": "Linux"},
+    "arm64": {"triple": LINUX_ARM64_TARGET, "suffix": "linux_arm64", "label": "Linux ARM64"},
+}
 
 
 def _version_tuple(v):
@@ -969,9 +981,13 @@ def linux_glibc_baseline(distro, elf_wsl_path):
     return found[len("GLIBC_"):] if found.startswith("GLIBC_") else None
 
 
-def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=False, log_list=None, timings=None):
+def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=False,
+                       log_list=None, timings=None, arch="x86_64"):
     """Builds the Linux ELF in WSL and returns the installer archive or None."""
     import tarfile
+
+    target = LINUX_TARGETS[arch]
+    triple, label, suffix = target["triple"], target["label"], target["suffix"]
 
     # Where the Linux target dir lived before LINUX_CACHE.
     shutil.rmtree("target-linux", ignore_errors=True)
@@ -981,10 +997,10 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
         if distro is None:
             distro = find_wsl_distro()
         if not distro:
-            _log("[i] Linux-сборка пропущена: не найден WSL-дистрибутив с cargo "
+            _log(f"[i] {label}-сборка пропущена: не найден WSL-дистрибутив с cargo "
                  "(установите rustup в WSL: 'curl https://sh.rustup.rs -sSf | sh').", log_list)
             return None
-        _log(f"[INFO] Сборка Linux-версии в WSL ({distro})...", log_list)
+        _log(f"[INFO] Сборка {label} в WSL ({distro})...", log_list)
 
         repo_wsl = _win_to_wsl_path(os.getcwd())
         probe = _wsl_run(
@@ -1000,8 +1016,17 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
 
         if has_zigbuild:
             cargo_cmd = "cargo zigbuild --release --bin ag_unlocker --target %s.%s" % (
-                LINUX_TARGET, LINUX_GLIBC)
-            elf_in_cache = "%s/release/ag_unlocker" % LINUX_TARGET
+                triple, LINUX_GLIBC)
+            elf_in_cache = "%s/release/ag_unlocker" % triple
+        elif arch == "arm64":
+            # x86_64-WSL has no aarch64 linker of its own. The native fallback
+            # below cannot help: it would quietly build the wrong architecture
+            # and ship it under the arm64 name.
+            _log("[WARNING] cargo-zigbuild не найден в WSL - ARM64-сборка пропущена: "
+                 "нативная сборка в x86_64-WSL даёт x86_64-бинарь.", log_list)
+            _log("          Поставить: pip3 install --user --break-system-packages ziglang "
+                 "&& cargo install cargo-zigbuild", log_list)
+            return None
         else:
             # Still build - the bundle is better than no bundle - but say plainly
             # what the fallback costs, because the damage is invisible in the
@@ -1025,8 +1050,9 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
         ) % repo_wsl
         full_version = 'export AG_FULL_VERSION="%s"; ' % version
         jobs_env = f'export CARGO_BUILD_JOBS={int(jobs)}; ' if jobs else ""
-        msg_file = "messages-linux.json" if defer_prune else "messages.json"
-        log_file = "build-linux.log" if defer_prune else "build.log"
+        tag = suffix.replace("_", "-")
+        msg_file = f"messages-{tag}.json" if defer_prune else "messages.json"
+        log_file = f"build-{tag}.log" if defer_prune else "build.log"
         build_cmd = (
             '. "$HOME/.cargo/env"; cd "%s" || exit 1; T="%s"; mkdir -p "$T" || exit 1; '
             + WSL_NICE + remap + full_version + jobs_env +
@@ -1043,11 +1069,11 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
         if shown:
             _log(shown, log_list)
         if res.returncode != 0 or not target_dir:
-            _log("[WARNING] Linux-сборка не удалась (см. вывод выше).", log_list)
+            _log(f"[WARNING] {label}-сборка не удалась (см. вывод выше).", log_list)
             return None
 
         elf = "%s/%s" % (target_dir, elf_in_cache)
-        bundle = os.path.join(output_dir, f"AG_{version}_linux")
+        bundle = os.path.join(output_dir, f"AG_{version}_{suffix}")
         if os.path.exists(bundle):
             shutil.rmtree(bundle, ignore_errors=True)
         os.makedirs(bundle, exist_ok=True)
@@ -1062,7 +1088,7 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
         )
         copy_out = check_and_copy.stdout or ""
         if "NOELF" in copy_out:
-            _log(f"[WARNING] ELF не найден по пути {elf} - Linux-бандл не собран.", log_list)
+            _log(f"[WARNING] ELF не найден по пути {elf} - {label}-бандл не собран.", log_list)
             return None
         glibc_lines = [l.strip()[6:] for l in copy_out.splitlines() if l.strip().startswith("GLIBC=")]
         baseline = glibc_lines[-1] if glibc_lines and glibc_lines[-1] else None
@@ -1070,13 +1096,13 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
             _log("[WARNING] Планка glibc не проверена. Проверьте objdump в WSL.", log_list)
             return None
         if _version_tuple(baseline) > _version_tuple(LINUX_GLIBC):
-            _log(f"[WARNING] ELF требует glibc {baseline}, хотя собирался под "
+            _log(f"[WARNING] {label}: ELF требует glibc {baseline}, хотя собирался под "
                  f"{LINUX_GLIBC} - планка не удержана, проверьте цель сборки.", log_list)
             return None
         if check_and_copy.returncode != 0:
             _log(f"[WARNING] ELF не скопирован в бандл: {copy_out.strip()}", log_list)
             return None
-        _log(f"[INFO] Linux-бандл требует glibc {baseline} и старше.", log_list)
+        _log(f"[INFO] {label}-бандл требует glibc {baseline} и старше.", log_list)
 
         for name in ("launch.sh", "install.sh", "README.md"):
             shutil.copy2(os.path.join("linux", name), os.path.join(bundle, name))
@@ -1112,34 +1138,35 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
             return tarinfo
 
         with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar:
-            tar.add(bundle, arcname=f"AG_{version}_linux", filter=_exec_bits)
+            tar.add(bundle, arcname=f"AG_{version}_{suffix}", filter=_exec_bits)
 
         check_shipped_binary(os.path.join(bundle, "ag_unlocker"),
                              [wsl_home + "/", "/.cargo/registry"] if wsl_home else ["/.cargo/registry"],
                              windows=False, log_list=log_list)
 
         elf_size = os.path.getsize(os.path.join(bundle, "ag_unlocker")) // 1024
-        _log(f"[УСПЕХ] Linux-бандл: {bundle} (ELF {elf_size} КБ)", log_list)
+        _log(f"[УСПЕХ] {label}-бандл: {bundle} (ELF {elf_size} КБ)", log_list)
         _log(f"        Архив для переноса на машину: {tar_path}", log_list)
 
         if not defer_prune:
             pruned = _wsl_run(
                 distro,
                 'python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); '
-                'import build_rust; build_rust.prune_linux_cache(sys.argv[2])" "%s" "%s"'
-                % (repo_wsl, target_dir),
+                'import build_rust; build_rust.prune_linux_cache(sys.argv[2], sys.argv[3])" '
+                '"%s" "%s" "%s"'
+                % (repo_wsl, target_dir, label),
             )
             said = (pruned.stdout or "").strip().splitlines()
             if pruned.returncode == 0:
                 _log("\n".join(said), log_list)
             else:
-                _log("[i] Кэш Linux-сборки не почищен (нужен python3 в WSL): %s"
+                _log(f"[i] Кэш {label}-сборки не почищен (нужен python3 в WSL): %s"
                      % (said[-1] if said else "нет ответа"), log_list)
         if timings is not None:
-            timings["linux"] = time.monotonic() - t0
+            timings["linux" if arch == "x86_64" else "linux_arm64"] = time.monotonic() - t0
         return tar_path
     except Exception as e:
-        _log(f"[WARNING] Linux-сборка пропущена из-за ошибки: {e}", log_list)
+        _log(f"[WARNING] {label}-сборка пропущена из-за ошибки: {e}", log_list)
         return None
 
 
@@ -1674,26 +1701,31 @@ def main(argv=None):
 
             def run_wsl():
                 if not distro:
-                    _log("[i] Linux/macOS-сборки пропущены: не найден WSL-дистрибутив с cargo.", wsl_logs)
-                    return None, None
+                    _log("[i] Linux/ARM64/macOS-сборки пропущены: не найден WSL-дистрибутив с cargo.", wsl_logs)
+                    return None, None, None
                 linux_pkg = build_linux_bundle(
                     version, staging, distro=distro, jobs=parallel_jobs,
                     defer_prune=True, log_list=wsl_logs, timings=timings,
+                )
+                linux_arm64_pkg = build_linux_bundle(
+                    version, staging, distro=distro, jobs=parallel_jobs,
+                    defer_prune=True, log_list=wsl_logs, timings=timings,
+                    arch="arm64",
                 )
                 macos_pkg = build_macos_bundle(
                     version, staging, distro=distro, jobs=parallel_jobs,
                     defer_prune=True, log_list=wsl_logs, timings=timings,
                 )
-                return linux_pkg, macos_pkg
+                return linux_pkg, linux_arm64_pkg, macos_pkg
 
             if distro:
-                print(f"[INFO] WSL ({distro}, Linux -> macOS) запущен параллельно с Windows "
+                print(f"[INFO] WSL ({distro}, Linux + ARM64 + macOS) запущен параллельно с Windows "
                       f"(CARGO_BUILD_JOBS={parallel_jobs} на ветку, BelowNormal)...")
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 win_future = pool.submit(run_windows)
                 wsl_future = pool.submit(run_wsl)
                 build, windows_package = win_future.result()
-                linux_package, macos_package = wsl_future.result()
+                linux_package, linux_arm64_package, macos_package = wsl_future.result()
 
             if wsl_logs:
                 print()
@@ -1701,12 +1733,14 @@ def main(argv=None):
 
             if distro and linux_package and macos_package:
                 repo_wsl = _win_to_wsl_path(os.getcwd())
+                message_files = ["messages-linux.json", "messages-macos.json"]
+                if linux_arm64_package:
+                    message_files.append("messages-linux-arm64.json")
                 pruned = _wsl_run(
                     distro,
                     'T="%s"; python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); '
-                    'import build_rust; build_rust.prune_wsl_caches(sys.argv[2], '
-                    '[\'messages-linux.json\', \'messages-macos.json\'])" "%s" "$T"'
-                    % (WSL_CACHE, repo_wsl),
+                    'import build_rust; build_rust.prune_wsl_caches(sys.argv[2], %s)" "%s" "$T"'
+                    % (WSL_CACHE, repr(message_files), repo_wsl),
                 )
                 said = (pruned.stdout or "").strip().splitlines()
                 if pruned.returncode == 0 and said:
@@ -1720,7 +1754,9 @@ def main(argv=None):
 
             _report_dns_ai_check(dns_future.result(), args.allow_stale_dns_ai, require_fresh=True)
 
-            for package in (windows_package, linux_package, macos_package):
+            for package in (windows_package, linux_package, linux_arm64_package, macos_package):
+                if not package:
+                    continue
                 destination = os.path.join(release_dir, os.path.basename(package))
                 publish_windows_exe(package, destination)
                 print(f"Установщик: {destination}")
@@ -1751,6 +1787,8 @@ def main(argv=None):
             parts.append(f"Windows {timings['windows']:.1f}с")
         if "linux" in timings:
             parts.append(f"Linux {timings['linux']:.1f}с")
+        if "linux_arm64" in timings:
+            parts.append(f"Linux ARM64 {timings['linux_arm64']:.1f}с")
         if "macos" in timings:
             parts.append(f"macOS {timings['macos']:.1f}с")
         parts.append(f"всего {total_elapsed:.1f}с")

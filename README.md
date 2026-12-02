@@ -41,6 +41,8 @@ irm https://raw.githubusercontent.com/confeden/Antigravity/main/tui.ps1 | iex
 
 Распакуйте `AG_<версия>_linux.tar.gz` (x86-64) и выполните `bash install.sh`. Открывайте **AI Unlocker** из меню приложений. Если Antigravity стоит в папке root (`/opt`), пароль через pkexec понадобится только для записи патча.
 
+Для ARM64 (aarch64) есть отдельный архив `AG_<версия>_linux_arm64.tar.gz` — установка та же: `bash install.sh`.
+
 ## macOS
 
 Нужен Mac с Apple Silicon и macOS 13 или новее. Распакуйте `AG_<версия>_macos.tar.gz` и откройте `Установить.command`. Установщик добавит **AI Unlocker** в папку `~/Applications`. Если macOS заблокирует первый запуск установщика, подтвердите его в «Системные настройки → Конфиденциальность и безопасность».
