@@ -421,12 +421,23 @@ mod windows_impl {
         )
     }
 
+    fn is_domain_user_env(user_dns_domain: Option<&str>, user_domain: Option<&str>) -> bool {
+        user_dns_domain.is_some_and(|s| !s.trim().is_empty())
+            || user_domain.is_some_and(|s| s.trim().eq_ignore_ascii_case("AzureAD"))
+    }
+
+    fn is_domain_user() -> bool {
+        let dns = env::var("USERDNSDOMAIN").ok();
+        let dom = env::var("USERDOMAIN").ok();
+        is_domain_user_env(dns.as_deref(), dom.as_deref())
+    }
+
     fn register_task_ps(dst: &Path, interactive: bool) -> Result<(), String> {
         let principal = if interactive {
-            "$p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) \
+            "$p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) \
              -LogonType Interactive -RunLevel Limited;"
         } else {
-            "$p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) \
+            "$p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) \
              -LogonType S4U -RunLevel Limited;"
         };
         let cmd = format!(
@@ -778,7 +789,11 @@ mod windows_impl {
         // `schtasks /Create /XML`, `schtasks /Create /SC ONLOGON`, and finally
         // `HKCU\...\Run` + direct detached launch when Task Scheduler itself rejects
         // task registration (e.g. 0x80070057).
-        let s4u_reg = register_task_ps(&dst, false);
+        let s4u_reg = if is_domain_user() {
+            Err("пропущено для доменной учётной записи (S4U не работает офлайн)".to_string())
+        } else {
+            register_task_ps(&dst, false)
+        };
         if s4u_reg.is_ok() {
             dns_forwarder::record_version();
             if wait_for_relay(6, true) {
@@ -1043,6 +1058,11 @@ mod windows_impl {
             return Err("exe не установлен в %ProgramData%".to_string());
         }
         let _ = crate::launch_guard::uninstall();
+        let watchdog_logon = if is_domain_user() {
+            "Interactive"
+        } else {
+            "S4U"
+        };
         let cmd = format!(
             "Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue; \
              $a=New-ScheduledTaskAction -Execute '{exe}' -Argument '{flag}'; \
@@ -1053,8 +1073,8 @@ mod windows_impl {
                   -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
              $d='AI Unlocker: сторож патча'; \
              try {{ \
-               $p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) \
-                    -LogonType S4U -RunLevel Limited; \
+               $p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) \
+                    -LogonType {logon} -RunLevel Limited; \
                Register-ScheduledTask -TaskName '{task}' -Action $a -Trigger $t -Settings $s \
                     -Principal $p -Description $d -Force -ErrorAction Stop | Out-Null }} \
              catch {{ \
@@ -1063,7 +1083,8 @@ mod windows_impl {
              Start-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue",
             exe = ps_quote(&exe.display().to_string()),
             flag = WATCHDOG_FLAG,
-            task = WATCHDOG_TASK_NAME
+            task = WATCHDOG_TASK_NAME,
+            logon = watchdog_logon
         );
         let out = powershell(&cmd);
         if out.as_ref().is_some_and(|o| o.status.success()) {
@@ -1344,6 +1365,16 @@ mod windows_impl {
         fn current_user_id_returns_windows_sid() {
             let uid = current_user_id().expect("expected current user id");
             assert!(uid.starts_with("S-1-"), "unexpected user id: {uid}");
+        }
+
+        #[test]
+        fn is_domain_user_env_detects_ad_and_azure_ad() {
+            assert!(!is_domain_user_env(None, None));
+            assert!(!is_domain_user_env(Some(""), Some("MYPC")));
+            assert!(!is_domain_user_env(Some("  "), Some("WORKGROUP")));
+            assert!(is_domain_user_env(Some("corp.example.com"), Some("CORP")));
+            assert!(is_domain_user_env(None, Some("AzureAD")));
+            assert!(is_domain_user_env(Some(""), Some("azuread")));
         }
 
         #[test]

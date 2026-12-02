@@ -22,6 +22,8 @@ const RELAY: &str = "ru1.relay-aiu.nova-app.eu";
 const PORTS: [u16; 2] = [443, 8443];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
+// The gateway can retry Store calls (2 * 4 s + 250 ms) plus semaphore wait.
+const API_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 // The gateway can retry each of two Store calls (2 * 4 s + 250 ms per
 // call), and the destination dial between them can take another 5 s.
 const TUNNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
@@ -260,7 +262,7 @@ impl Device {
         )
         .into_bytes();
         request.extend(body);
-        let mut reply = request_gateway(&request, IO_TIMEOUT)?;
+        let mut reply = request_gateway(&request, API_REPLY_TIMEOUT)?;
         let length = reply.length.ok_or("Шлюз не указал размер ответа")?;
         if length > 8192 {
             return Err("Слишком большой ответ шлюза".into());
@@ -1956,6 +1958,82 @@ mod tests {
         gw3_thread.join().expect("gw3 join");
         cli3_driver.join().expect("cli3 join");
         assert!(errors3.is_empty(), "clean >=512B close must not emit error: {errors3:?}");
+    }
+
+    #[test]
+    fn serve_with_reply_ignores_client_reset_after_data() {
+        use rustls::ServerConnection;
+        use std::net::{Shutdown, TcpListener};
+
+        let (client_cfg, server_cfg) = loopback_tls_configs();
+        let gw = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw");
+        let gw_addr = gw.local_addr().expect("gw addr");
+        let gw_thread = std::thread::spawn(move || {
+            let (mut sock, _) = gw.accept().expect("accept gw");
+            let mut tls = ServerConnection::new(server_cfg).expect("srv conn");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).expect("read connect");
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\nX-AIU-Conn-Id: clirst01\r\n\r\n")
+                .expect("write 200");
+            stream.flush().expect("flush 200");
+            let _ = stream.read(&mut tmp);
+            stream.write_all(&vec![b'Y'; 1024]).expect("write 1KB");
+            stream.flush().expect("flush 1KB");
+            // Wait until client closes/resets, then close TLS.
+            let _ = stream.read(&mut tmp);
+        });
+
+        let client_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
+        let mut cli_far = TcpStream::connect(client_listener.local_addr().unwrap()).unwrap();
+        cli_far.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let (cli_srv, _) = client_listener.accept().unwrap();
+
+        let connect_req = "CONNECT aicode.googleapis.com:443 HTTP/1.1\r\nHost: aicode.googleapis.com:443\r\nX-AIU-Conn-Id: clireq04\r\nProxy-Authorization: Device ABCD1234EFGH.0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
+        let reply = request_with_config(
+            gw_addr,
+            "eu1-aiu.nova-app.eu:443",
+            connect_req.as_bytes(),
+            client_cfg,
+        )
+        .expect("reply ok");
+
+        let cli_driver = std::thread::spawn(move || {
+            let mut head = vec![0u8; crate::proxy::RESP_ESTABLISHED.len()];
+            cli_far.read_exact(&mut head).expect("read 200");
+            cli_far.write_all(b"POST /voice").expect("write req");
+            cli_far.flush().ok();
+            let mut body = vec![0u8; 1024];
+            let _ = cli_far.read_exact(&mut body);
+            // Simulate client-side abrupt close/reset (SO_LINGER=0 or shutdown+drop).
+            let _ = cli_far.shutdown(Shutdown::Both);
+            drop(cli_far);
+        });
+
+        let mut errors = Vec::new();
+        serve_with_reply_impl(
+            cli_srv,
+            "aicode.googleapis.com",
+            443,
+            None,
+            Some(PaidApp::AntigravityDesktop),
+            "clireq04",
+            reply,
+            |_| {},
+            |line, failure, is_gate| errors.push((line.to_string(), failure, is_gate)),
+        )
+        .expect("client close completes cleanly");
+        gw_thread.join().expect("gw join");
+        cli_driver.join().expect("cli join");
+        assert!(errors.is_empty(), "client reset after data must not emit error: {errors:?}");
     }
 
     #[test]

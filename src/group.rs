@@ -775,7 +775,9 @@ pub(crate) fn tls_pump_report(
                         io_err.get_or_insert_with(|| "tls_unexpected_eof".to_string());
                     }
                     upstream_eof = true;
-                    why = PumpEnd::Upstream;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                 }
                 Ok(_) => match conn.process_new_packets() {
                     Ok(_) => moved = true,
@@ -792,7 +794,9 @@ pub(crate) fn tls_pump_report(
                     let _ = drain_tls_reader(&mut conn, &mut pending, &mut closed);
                     client_eof = true;
                     upstream_eof = true;
-                    why = PumpEnd::Upstream;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                     io_err.get_or_insert_with(|| format!("upstream_read:{}", e.kind() as u32));
                 }
             }
@@ -808,7 +812,9 @@ pub(crate) fn tls_pump_report(
             }
             if closed && !upstream_eof {
                 upstream_eof = true;
-                why = PumpEnd::Upstream;
+                if !client_eof {
+                    why = PumpEnd::Upstream;
+                }
             }
         }
 
@@ -835,7 +841,14 @@ pub(crate) fn tls_pump_report(
                     upstream_eof = true;
                     pending.clear();
                     why = PumpEnd::Client;
-                    io_err.get_or_insert_with(|| format!("client_write:{}", e.kind() as u32));
+                    if !matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) {
+                        io_err.get_or_insert_with(|| format!("client_write:{}", e.kind() as u32));
+                    }
                 }
             }
         }
@@ -858,7 +871,9 @@ pub(crate) fn tls_pump_report(
                     client_fin_pending = false;
                     client_eof = true;
                     upstream_eof = true;
-                    why = PumpEnd::Upstream;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                     io_err.get_or_insert_with(|| "upstream_write".to_string());
                 }
             }
@@ -916,7 +931,14 @@ pub(crate) fn tls_pump_report(
                     } else {
                         client_fin_pending = true;
                     }
-                    io_err.get_or_insert_with(|| format!("client_read:{}", e.kind() as u32));
+                    if !matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) {
+                        io_err.get_or_insert_with(|| format!("client_read:{}", e.kind() as u32));
+                    }
                 }
             }
         }
@@ -933,7 +955,9 @@ pub(crate) fn tls_pump_report(
                     client_fin_pending = false;
                     client_eof = true;
                     upstream_eof = true;
-                    why = PumpEnd::Upstream;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                     io_err.get_or_insert_with(|| format!("upstream_tls_write:{}", e.kind() as u32));
                     break;
                 }
