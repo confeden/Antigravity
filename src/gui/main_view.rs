@@ -805,18 +805,7 @@ fn paid_license_block(
     let colors = theme::palette(ui);
     let paid_active =
         paid && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
-    if !paid && !app.paid_activation.eligible() {
-        ui.horizontal(|ui| {
-            license_header(ui, "PAID", paid_active);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Подключить по коду").clicked() {
-                    app.main_view.open(Page::Settings);
-                }
-            });
-        });
-    } else {
-        license_header(ui, "PAID", paid_active);
-    }
+    license_header(ui, "PAID", paid_active);
     ui.add_space(3.0);
     app.paid_activation.view_compact(ui, found_paid);
     if let Some((color, text)) = paid_status_line(app, colors, paid) {
@@ -3516,6 +3505,8 @@ mod panel_tests {
         let init_joined = init_texts.join("\n");
         assert!(bounds_in(&out_init, "Получить FREE").is_some(), "{init_joined}");
         assert!(bounds_in(&out_init, "Отправить команду в ТГ").is_none(), "{init_joined}");
+        assert!(bounds_in(&out_init, "Открыть Витрину").is_some(), "{init_joined}");
+        assert!(!init_joined.contains("Подключить по коду"), "{init_joined}");
         assert!(!init_joined.contains("Активировать лицензию"), "{init_joined}");
         out_init.drop_without_applying_deltas();
 

@@ -863,6 +863,25 @@ fn parse_routes_json(bytes: &[u8]) -> Option<(Vec<String>, Duration)> {
     Some((healthy, Duration::from_secs(ttl_secs)))
 }
 
+fn order_resolved_ips(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<IpAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        if ip.is_unspecified() {
+            continue;
+        }
+        match ip {
+            IpAddr::V4(_) if !v4.contains(&ip) => v4.push(ip),
+            IpAddr::V6(_) if !v6.contains(&ip) => v6.push(ip),
+            _ => {}
+        }
+    }
+    v4.extend(v6);
+    v4.truncate(4);
+    v4
+}
+
 fn fetch_routes_from_router() -> Option<(Vec<String>, Duration)> {
     if cfg!(test) {
         return None;
@@ -872,7 +891,7 @@ fn fetch_routes_from_router() -> Option<(Vec<String>, Duration)> {
         let Ok(addrs) = (RELAY, port).to_socket_addrs() else {
             continue;
         };
-        for ip in addrs.take(4).map(|a| a.ip()) {
+        for ip in order_resolved_ips(addrs) {
             let Ok(mut reply) = request_at(
                 SocketAddr::new(ip, port),
                 &format!("{RELAY}:{port}"),
@@ -1059,16 +1078,13 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
         let addresses = match dns_cache.get(&hop.connect_host) {
             Some(addrs) => addrs.clone(),
             None => {
-                let resolved: Vec<IpAddr> = (hop.connect_host.as_str(), hop.port)
-                    .to_socket_addrs()?
-                    .take(4)
-                    .map(|addr| addr.ip())
-                    .collect();
+                let resolved = order_resolved_ips((hop.connect_host.as_str(), hop.port).to_socket_addrs()?);
                 dns_cache.insert(hop.connect_host.clone(), resolved.clone());
                 resolved
             }
         };
         let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
+        let mut last_v4_err: Option<io::Error> = None;
         for &ip in &addresses {
             match request_at(
                 SocketAddr::new(ip, hop.port),
@@ -1087,10 +1103,15 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
                     }
                     return Ok(reply);
                 }
-                Err(error) => last = error,
+                Err(error) => {
+                    if ip.is_ipv4() {
+                        last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
+                    }
+                    last = error;
+                }
             }
         }
-        Err(last)
+        Err(last_v4_err.unwrap_or(last))
     });
     match res {
         Ok(reply) => Ok(reply),
@@ -2371,6 +2392,30 @@ mod tests {
         assert_eq!(
             parse_connect_http_response(err_resp).unwrap_err(),
             "Too fast"
+        );
+    }
+
+    #[test]
+    fn order_resolved_ips_prefers_ipv4_and_filters_unspecified() {
+        let addrs: Vec<SocketAddr> = vec![
+            "[::]:443".parse().unwrap(),
+            "[2a0a:2b41:5:e436::]:443".parse().unwrap(),
+            "0.0.0.0:443".parse().unwrap(),
+            "185.218.0.129:443".parse().unwrap(),
+            "185.218.0.129:443".parse().unwrap(),
+            "2.26.99.131:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+        ];
+        let ordered = order_resolved_ips(addrs);
+        assert_eq!(
+            ordered,
+            vec![
+                "185.218.0.129".parse::<IpAddr>().unwrap(),
+                "2.26.99.131".parse::<IpAddr>().unwrap(),
+                "2a0a:2b41:5:e436::".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ]
         );
     }
 }
