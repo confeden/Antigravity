@@ -105,6 +105,7 @@ pub struct App {
     /// (`renderer::confirm`).
     frames: u8,
     theme: crate::settings::ThemeMode,
+    last_icon_dark: Option<bool>,
 }
 
 impl App {
@@ -174,6 +175,7 @@ impl App {
             last_paid_restart_check: None,
             frames: 0,
             theme: settings.theme,
+            last_icon_dark: None,
         }
     }
 
@@ -287,6 +289,16 @@ impl eframe::App for App {
             renderer::confirm();
         }
         self.drain_events();
+
+        let dark = ui.visuals().dark_mode;
+        if self.last_icon_dark != Some(dark) {
+            self.last_icon_dark = Some(dark);
+            if let Some(ico) = icon::window_icon_for_theme(dark) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Icon(Some(
+                    std::sync::Arc::new(ico),
+                )));
+            }
+        }
 
         match self.screen {
             Screen::Main => {

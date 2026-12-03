@@ -14,12 +14,16 @@ if (!(Get-Command codex -CommandType Alias,Function -ErrorAction SilentlyContinu
         $stateDir = Join-Path $env:LOCALAPPDATA 'AGUnlocker'
         $selection = Join-Path $stateDir 'paid-proxy-enabled'
         if (!(Test-Path -LiteralPath $selection)) {
-            & (Get-Command codex.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source @args
+            $fallback = Get-Command codex.exe, codex.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (!$fallback) { throw 'Codex CLI executable was not found.' }
+            & $fallback.Source @args
             return
         }
         $active = Get-Content -LiteralPath $selection -Raw -Encoding UTF8 -ErrorAction Stop
         if ($active -notmatch '"codex-cli"') {
-            & (Get-Command codex.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source @args
+            $fallback = Get-Command codex.exe, codex.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (!$fallback) { throw 'Codex CLI executable was not found.' }
+            & $fallback.Source @args
             return
         }
         $policyPath = Join-Path $stateDir 'paid-wfp-state.json'
@@ -29,6 +33,11 @@ if (!(Get-Command codex -CommandType Alias,Function -ErrorAction SilentlyContinu
             throw 'AI Unlocker has not applied the PAID protection for Codex CLI.'
         }
         $target = Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe'
+        if (!(Test-Path -LiteralPath $target)) {
+            $resolved = Get-Command codex.exe, codex.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (!$resolved) { throw 'Codex CLI executable was not found.' }
+            $target = $resolved.Source
+        }
         $proxy = 'http://127.0.0.1:' + [int]$policy.port
         $vars = @{
             HTTP_PROXY = $proxy

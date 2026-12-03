@@ -369,7 +369,7 @@ pub fn normalize_connect_pin(raw: &str) -> Result<String, String> {
     if digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()) {
         Ok(digits)
     } else {
-        Err("Введите 8-значный цифровой код".into())
+        Err("Код не найден, проверьте корректность (8 цифр)".into())
     }
 }
 
@@ -435,6 +435,8 @@ fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
             expires_at: data["expires_at"].as_u64(),
             reason: None,
         })
+    } else if status == 400 || status == 404 {
+        Err("Код не найден, проверьте корректность (8 цифр)".into())
     } else {
         Err(data["error"]
             .as_str()
@@ -2326,8 +2328,14 @@ mod tests {
     fn normalize_connect_pin_accepts_digits_with_spaces_or_dashes() {
         assert_eq!(normalize_connect_pin("1234-5678").unwrap(), "12345678");
         assert_eq!(normalize_connect_pin(" 1234 5678 ").unwrap(), "12345678");
-        assert!(normalize_connect_pin("1234567").is_err());
-        assert!(normalize_connect_pin("1234abcd").is_err());
+        assert_eq!(
+            normalize_connect_pin("1234567").unwrap_err(),
+            "Код не найден, проверьте корректность (8 цифр)"
+        );
+        assert_eq!(
+            normalize_connect_pin("1234abcd").unwrap_err(),
+            "Код не найден, проверьте корректность (8 цифр)"
+        );
     }
 
     #[test]
@@ -2348,6 +2356,16 @@ mod tests {
         assert!(lic2.eligible);
         assert!(lic2.started);
         assert_eq!(lic2.expires_at, Some(1770000123));
+
+        for not_found in [
+            b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n{\"error\":\"invalid pin\"}" as &[u8],
+            b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"error\":\"not found\"}" as &[u8],
+        ] {
+            assert_eq!(
+                parse_connect_http_response(not_found).unwrap_err(),
+                "Код не найден, проверьте корректность (8 цифр)"
+            );
+        }
 
         let err_resp = b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n{\"error\":\"Too fast\"}";
         assert_eq!(

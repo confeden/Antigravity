@@ -1208,17 +1208,19 @@ def macho_is_signed(path):
 
 
 def write_macos_icns(ico_path, icns_path):
-    """Best-effort converts `ico_path` to a compact Apple ICNS (ic08/ic07 PNG chunks)."""
+    """Best-effort converts `assets/icon_macos.png` (or `ico_path`) to a Retina Apple ICNS."""
     import io
     import struct
     try:
         from PIL import Image
     except ImportError:
         return False
-    if not os.path.isfile(ico_path):
+    mac_png = os.path.join(os.path.dirname(os.path.abspath(ico_path)), "assets", "icon_macos.png")
+    src_path = mac_png if os.path.isfile(mac_png) else ico_path
+    if not os.path.isfile(src_path):
         return False
     try:
-        img = Image.open(ico_path)
+        img = Image.open(src_path)
         if hasattr(img, "n_frames") and img.n_frames > 1:
             best, best_area = 0, 0
             for i in range(img.n_frames):
@@ -1230,7 +1232,16 @@ def write_macos_icns(ico_path, icns_path):
         rgba = img.convert("RGBA")
         resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
         chunks = bytearray()
-        for tag, size in ((b"ic08", 256), (b"ic07", 128)):
+        for tag, size in (
+            (b"ic10", 1024),
+            (b"ic09", 512),
+            (b"ic08", 256),
+            (b"ic07", 128),
+            (b"ic12", 64),
+            (b"ic11", 32),
+        ):
+            if size > rgba.width:
+                continue
             resized = rgba if rgba.size == (size, size) else rgba.resize((size, size), resample)
             buf = io.BytesIO()
             resized.save(buf, format="PNG", optimize=True)

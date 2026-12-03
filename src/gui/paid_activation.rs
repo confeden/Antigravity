@@ -71,6 +71,7 @@ pub(super) struct PaidActivation {
     open_store_after_register: bool,
     pin_input: String,
     pending_pin: Option<String>,
+    pin_note: Option<(bool, String)>,
     note: Option<String>,
     pending_logs: Vec<String>,
     applied: bool,
@@ -240,21 +241,21 @@ impl PaidActivation {
         if self.busy() {
             return;
         }
+        self.pin_note = None;
         let pin = match crate::paid::normalize_connect_pin(&self.pin_input) {
             Ok(pin) => pin,
             Err(err) => {
-                self.note = Some(err);
+                self.pin_note = Some((true, err));
                 return;
             }
         };
         match crate::paid::Device::load_or_create() {
             Ok(device) => {
                 self.device = Some(device);
-                self.note = None;
                 self.pending_pin = Some(pin);
                 self.launch(Action::ConnectPin, ctx);
             }
-            Err(error) => self.note = Some(error),
+            Err(error) => self.pin_note = Some((true, error)),
         }
     }
 
@@ -368,7 +369,8 @@ impl PaidActivation {
                     self.awaiting_issue_until = None;
                     self.next_check = Some(now + self.status_check_interval());
                     self.pin_input.clear();
-                    self.note = Some("Устройство подключено к лицензии PAID.".into());
+                    self.pin_note = Some((false, "Устройство подключено к лицензии PAID.".into()));
+                    self.note = None;
                 }
                 Ok(ResultValue::Inspected(running)) => {
                     if running.is_empty() {
@@ -413,7 +415,11 @@ impl PaidActivation {
                     }
                     crate::portable_log::write("paid-ui", &error);
                     self.pending_logs.push(error.clone());
-                    self.note = Some(error);
+                    if matches!(action, Action::ConnectPin) {
+                        self.pin_note = Some((true, error));
+                    } else {
+                        self.note = Some(error);
+                    }
                 }
             }
         }
@@ -497,7 +503,7 @@ impl PaidActivation {
         ui.horizontal(|ui| {
             let available = (ui.available_width() - 128.0).max(80.0);
             let field = egui::TextEdit::singleline(&mut self.pin_input)
-                .hint_text("1234-5678")
+                .hint_text("12345678")
                 .desired_width(available)
                 .margin(egui::Margin::symmetric(9, 7));
             let response = ui.add_enabled(idle, field);
@@ -514,12 +520,20 @@ impl PaidActivation {
         if submitted {
             self.connect_with_pin(ui.ctx());
         }
-        if let Some(msg) = self.progress_message().or_else(|| self.status_message()) {
+        let colors = crate::gui::theme::palette(ui);
+        if matches!(self.pending, Some((Action::ConnectPin, _))) {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Подключаем устройство к лицензии…")
+                    .size(12.5)
+                    .color(colors.muted),
+            );
+        } else if let Some((is_err, msg)) = &self.pin_note {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(msg)
                     .size(12.5)
-                    .color(crate::gui::theme::palette(ui).muted),
+                    .color(if *is_err { colors.bad } else { colors.ok }),
             );
         }
     }

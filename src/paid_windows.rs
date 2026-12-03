@@ -540,9 +540,78 @@ fn collect_codex_network_exes(root: &Path, out: &mut Vec<PathBuf>, recurse: bool
     }
 }
 
+fn is_windowsapps_codex_path(path: &Path) -> bool {
+    let lower = strip_extended_prefix(path).to_ascii_lowercase();
+    lower.contains(r"\windowsapps\openai.codex_")
+}
+
+fn find_codex_cli_in(
+    local_appdata: Option<&Path>,
+    appdata: Option<&Path>,
+    userprofile: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(local) = local_appdata {
+        candidates.push(local.join(r"Programs\OpenAI\Codex\bin\codex.exe"));
+    }
+    if let Some(home) = userprofile {
+        candidates.push(home.join(r".codex\packages\standalone\current\bin\codex.exe"));
+        candidates.push(home.join(r".codex\packages\app-server-daemon\current\bin\codex.exe"));
+    }
+    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+        return Some(found.clone());
+    }
+    if let Some(found) = codex_cli_targets_in(local_appdata, userprofile)
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("codex.exe"))
+                && p.is_file()
+        })
+    {
+        return Some(found);
+    }
+    let mut extra = Vec::new();
+    if let Some(local) = local_appdata {
+        extra.push(local.join(r"Microsoft\WinGet\Links\codex.exe"));
+    }
+    if let Some(home) = userprofile {
+        extra.push(home.join(r"scoop\shims\codex.exe"));
+        extra.push(home.join(r".local\bin\codex.exe"));
+        extra.push(home.join(r".cargo\bin\codex.exe"));
+    }
+    if let Some(ad) = appdata {
+        extra.push(ad.join(r"npm\codex.cmd"));
+        extra.push(ad.join(r"npm\codex.exe"));
+    }
+    if let Some(found) = extra.iter().find(|p| p.is_file()) {
+        return Some(found.clone());
+    }
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            for name in ["codex.exe", "codex.cmd"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() && !is_windowsapps_codex_path(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn codex_cli_path() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join(r"Programs\OpenAI\Codex\bin\codex.exe"))
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    find_codex_cli_in(
+        local.as_deref(),
+        appdata.as_deref(),
+        home.as_deref(),
+        path_var.as_deref(),
+    )
 }
 
 fn codex_cli_targets_in(local_appdata: Option<&Path>, userprofile: Option<&Path>) -> Vec<PathBuf> {
@@ -578,8 +647,20 @@ fn dedup_paths_canonical(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
 pub fn codex_cli_targets() -> Vec<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    codex_cli_targets_in(local.as_deref(), home.as_deref())
+    let mut targets = codex_cli_targets_in(local.as_deref(), home.as_deref());
+    if let Some(ad) = appdata.as_deref() {
+        collect_codex_network_exes(&ad.join(r"npm\node_modules\@openai"), &mut targets, true);
+    }
+    if let Some(cli) = codex_cli_path().filter(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            && p.is_file()
+    }) {
+        targets.push(cli);
+    }
+    dedup_paths_canonical(targets)
 }
 
 fn is_codex_cli_image_in(
@@ -620,8 +701,38 @@ fn is_codex_cli_image_in(
 
 pub fn is_codex_cli_image(image: &Path) -> bool {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    is_codex_cli_image_in(image, local.as_deref(), home.as_deref())
+    if is_codex_cli_image_in(image, local.as_deref(), home.as_deref()) {
+        return true;
+    }
+    let Some(name) = image.file_name() else {
+        return false;
+    };
+    if !is_codex_network_exe_name(name) || is_windowsapps_codex_path(image) {
+        return false;
+    }
+    let canonical = canonical_dedup_key(image);
+    if let Some(ad) = appdata.as_deref() {
+        let npm_root = ad.join(r"npm\node_modules\@openai");
+        let npm_prefix = format!("{}\\", strip_extended_prefix(&npm_root).trim_end_matches('\\'));
+        if canonical.starts_with(&npm_prefix) {
+            return true;
+        }
+    }
+    if let Some(cli_dir) = codex_cli_path()
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        })
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        let prefix = format!("{}\\", strip_extended_prefix(&cli_dir).trim_end_matches('\\'));
+        if canonical.starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 fn stop_codex_daemon_best_effort() {
@@ -2077,6 +2188,50 @@ public static class Program {{
             Some(&home),
         ));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_codex_cli_in_finds_standalone_npm_and_path() {
+        let root = std::env::temp_dir().join(format!("ag_codex_find_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let local = root.join("Local");
+        let appdata = root.join("Roaming");
+        let home = root.join("Home");
+        let extra_path = root.join("ExtraPath");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(appdata.join("npm")).unwrap();
+        fs::create_dir_all(home.join(r".codex\packages\standalone\current\bin")).unwrap();
+        fs::create_dir_all(&extra_path).unwrap();
+
+        let standalone_exe = home.join(r".codex\packages\standalone\current\bin\codex.exe");
+        fs::write(&standalone_exe, b"mz").unwrap();
+        assert_eq!(
+            find_codex_cli_in(Some(&local), Some(&appdata), Some(&home), None),
+            Some(standalone_exe.clone())
+        );
+        fs::remove_file(&standalone_exe).unwrap();
+
+        let npm_cmd = appdata.join(r"npm\codex.cmd");
+        fs::write(&npm_cmd, b"@echo off").unwrap();
+        assert_eq!(
+            find_codex_cli_in(Some(&local), Some(&appdata), Some(&home), None),
+            Some(npm_cmd.clone())
+        );
+        fs::remove_file(&npm_cmd).unwrap();
+
+        let path_exe = extra_path.join("codex.exe");
+        fs::write(&path_exe, b"mz").unwrap();
+        let path_env = std::env::join_paths([&extra_path]).unwrap();
+        assert_eq!(
+            find_codex_cli_in(Some(&local), Some(&appdata), Some(&home), Some(&path_env)),
+            Some(path_exe)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_codex_policy_does_not_cover_codex_cli() {
         let legacy_policy = PolicyState {
             schema: 0,
             port: 53130,
@@ -2089,8 +2244,6 @@ public static class Program {{
             ..legacy_policy
         };
         assert!(current_policy.covers(&[PaidApp::CodexCli]));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

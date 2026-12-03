@@ -641,9 +641,18 @@ fn free_license_block(
         app.main_view.free_cmd_copied = false;
         app.main_view.free_manual_activate = false;
         app.main_view.free_last_auto_key = None;
+        #[cfg(windows)]
+        let paid_in_use = crate::paid::antigravity_enabled()
+            && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
+        #[cfg(not(windows))]
+        let paid_in_use = false;
         let (status, color) = if free_active {
             ("Лицензия FREE: активна", colors.ok)
-        } else if let Some(State::OffNote(note) | State::Blocked(note)) = state {
+        } else if paid_in_use {
+            ("Не используется: активен PAID", colors.ok)
+        } else if let Some(State::Blocked(note)) = state {
+            (note.as_str(), colors.warn)
+        } else if let Some(State::OffNote(note)) = state {
             (note.as_str(), colors.muted)
         } else {
             ("Лицензия FREE: отключена", colors.muted)
@@ -1270,9 +1279,9 @@ fn bypass_master(app: &mut App, ui: &mut egui::Ui) {
         );
         if ag_paid {
             ui.label(
-                egui::RichText::new("Отключено: активен Antigravity PAID")
+                egui::RichText::new("Не требуется: активен PAID")
                     .size(12.0)
-                    .color(theme::palette(ui).muted),
+                    .color(theme::palette(ui).warn),
             );
         }
     });
@@ -1478,6 +1487,7 @@ fn integration_row(
     let colors = theme::palette(ui);
     let enabled = !app.is_busy();
     ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
         let label = ui.label(row.label);
         if let Some(path) = &row.path {
             label.on_hover_text(path.display().to_string());
@@ -1528,16 +1538,49 @@ fn integration_row(
             match (&row.path, row.patched) {
                 (Some(path), Some(true)) => {
                     let (slot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(128.0, 26.0), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(132.0, 32.0), egui::Sense::hover());
                     let hovered = enabled && ui.rect_contains_pointer(slot_rect);
+                    let dark = ui.visuals().dark_mode;
+                    let (btn_fill, btn_hover, btn_stroke, btn_text) = if dark {
+                        (
+                            egui::Color32::from_rgb(0x7c, 0x35, 0x2e),
+                            egui::Color32::from_rgb(0x8f, 0x3f, 0x37),
+                            egui::Color32::from_rgb(0xa3, 0x4c, 0x42),
+                            egui::Color32::from_rgb(0xfb, 0xf2, 0xf0),
+                        )
+                    } else {
+                        (
+                            egui::Color32::from_rgb(0x8e, 0x3b, 0x32),
+                            egui::Color32::from_rgb(0x7a, 0x30, 0x28),
+                            egui::Color32::from_rgb(0x6e, 0x2a, 0x23),
+                            egui::Color32::WHITE,
+                        )
+                    };
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .max_rect(slot_rect)
                             .layout(egui::Layout::right_to_left(egui::Align::Center)),
                         |ui| {
                             if hovered {
+                                let w = &mut ui.visuals_mut().widgets;
+                                w.inactive.weak_bg_fill = btn_fill;
+                                w.inactive.bg_fill = btn_fill;
+                                w.inactive.bg_stroke = egui::Stroke::new(1.0, btn_stroke);
+                                w.hovered.weak_bg_fill = btn_hover;
+                                w.hovered.bg_fill = btn_hover;
+                                w.hovered.bg_stroke = egui::Stroke::new(1.0, btn_stroke);
+                                w.active.weak_bg_fill = btn_hover;
+                                w.active.bg_fill = btn_hover;
+                                w.active.bg_stroke = egui::Stroke::new(1.0, btn_stroke);
                                 if ui
-                                    .add_enabled(enabled, egui::Button::new("Отменить патч"))
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new(
+                                            egui::RichText::new("Отменить патч").color(btn_text),
+                                        )
+                                        .fill(btn_fill)
+                                        .stroke(egui::Stroke::new(1.0, btn_stroke)),
+                                    )
                                     .clicked()
                                 {
                                     app.worker.send(Cmd::UnpatchInstall(path.clone()));
@@ -1972,7 +2015,7 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
         let color = theme::palette(ui);
         section_title(ui, "Подключить устройство к действующей лицензии");
         ui.label(
-            egui::RichText::new("Введите 8-значный код, созданный владельцем лицензии в Витрине")
+            egui::RichText::new("Введите код из 8 цифр для подключения к действующей лицензии")
                 .size(12.5)
                 .color(color.muted),
         );
@@ -2980,6 +3023,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            last_icon_dark: None,
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -3078,6 +3122,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            last_icon_dark: None,
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -3188,6 +3233,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            last_icon_dark: None,
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -3418,6 +3464,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            last_icon_dark: None,
         };
         let run_overview = |app: &mut App| {
             let mut content_bottom = 0.0f32;
@@ -3660,6 +3707,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            last_icon_dark: None,
         };
         let settings_out = ctx.run_ui(
             egui::RawInput {
@@ -3756,6 +3804,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            last_icon_dark: None,
         };
 
         assert!(reject_bot_command_if_present(&mut app));
@@ -3868,6 +3917,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            last_icon_dark: None,
         };
         let row = InstallRow {
             label: "Antigravity IDE",

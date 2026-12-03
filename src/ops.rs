@@ -980,7 +980,7 @@ impl Status {
         if ag_paid {
             self.dns = State::Blocked("Активен Antigravity PAID".into());
             self.local_proxy = State::Blocked("Активен Antigravity PAID".into());
-            self.group_proxy = State::OffNote("Отключён: активен Antigravity PAID".into());
+            self.group_proxy = State::Blocked("Не требуется: активен PAID".into());
         } else {
             self.group_proxy = if s.group_proxy_wanted() && crate::group::key_rejected() {
                 State::Partial(crate::group::KEY_DEAD_NOTE.into())
