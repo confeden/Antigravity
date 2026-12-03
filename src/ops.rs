@@ -485,11 +485,7 @@ fn run_worker(
     startup_housekeeping(&mut ctx);
 
     push_status(&mut ctx, Scan::Deep);
-    if auto_patch_found(&mut ctx) {
-        push_status(&mut ctx, Scan::Deep);
-    } else {
-        push_status(&mut ctx, Scan::System);
-    }
+    startup_auto_patch_pass(&mut ctx, auto_patch_found, push_status);
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -1713,10 +1709,45 @@ fn auto_patch_found(ctx: &mut Ctx) -> bool {
     patch_found(ctx, found)
 }
 
+/// Runs the startup auto-patch pass and refreshes status, always lowering the
+/// busy indicator that `patch_found` raises so UI controls are re-enabled after
+/// both a successful patch and a skipped root-owned install.
+fn startup_auto_patch_pass(
+    ctx: &mut Ctx,
+    run_auto_patch: impl FnOnce(&mut Ctx) -> bool,
+    refresh: impl FnOnce(&mut Ctx, Scan),
+) {
+    let scan = if run_auto_patch(ctx) {
+        Scan::Deep
+    } else {
+        Scan::System
+    };
+    refresh(ctx, scan);
+    ctx.busy(None);
+}
+
 /// Patches the given installs without closing anything. The shared body of
 /// auto-patch and of the row's «Пропатчить» button, which is what a user is left
 /// with when the automatic pass could not write.
 fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
+    patch_found_with(
+        ctx,
+        found,
+        crate::elevate::needs_root,
+        crate::watchdog::patch_now,
+        |s| {
+            s.save();
+        },
+    )
+}
+
+fn patch_found_with(
+    ctx: &mut Ctx,
+    found: Vec<(&'static str, PathBuf)>,
+    needs_root: impl Fn(&Path) -> bool,
+    patch_now: impl Fn(&Path) -> Vec<(PathBuf, patch_binary::RepatchOutcome)>,
+    save_settings: impl Fn(&Settings),
+) -> bool {
     if found.is_empty() {
         return false;
     }
@@ -1726,7 +1757,7 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
     for (label, inst) in found {
         // Never a password prompt nobody asked for: the automatic pass leaves a
         // root-owned install to the button, which asks.
-        if crate::elevate::needs_root(&inst) {
+        if needs_root(&inst) {
             ctx.log(
                 Level::Warn,
                 format!(
@@ -1739,7 +1770,7 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
         let mut patched = 0usize;
         let mut unknown = 0usize;
         let mut failed: Option<String> = None;
-        for (_, outcome) in crate::watchdog::patch_now(&inst) {
+        for (_, outcome) in patch_now(&inst) {
             match outcome {
                 patch_binary::RepatchOutcome::Repatched(_) => patched += 1,
                 patch_binary::RepatchOutcome::AlreadyPatched => {}
@@ -1781,7 +1812,7 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
         // What the switch falls back to before the next deep read, and what an
         // older build reading this file takes as the user's wish.
         ctx.settings.client_patch = true;
-        ctx.settings.save();
+        save_settings(&ctx.settings);
     }
     // Left raised: every caller re-reads the installs next and lowers it after.
     wrote
@@ -2896,5 +2927,94 @@ mod tests {
             dns_state(true, true, true, Some(VpnSeen::CarryingClient), true, true),
             State::On
         );
+    }
+
+    fn test_ctx(events: Sender<Event>) -> Ctx {
+        Ctx {
+            events,
+            wake: Box::new(|| {}),
+            settings: Settings::default(),
+            proxy_var_carried: None,
+            proxy_var_retryable: false,
+            patched_seen: HashMap::new(),
+            vpn: Some(VpnSeen::None),
+            relay_egress: None,
+            last: None,
+            dns_probe: (false, false),
+            carrier_set_proxy: false,
+        }
+    }
+
+    #[test]
+    fn startup_auto_patch_clears_busy_after_successful_patch() {
+        let (tx, rx) = mpsc::channel();
+        let mut ctx = test_ctx(tx);
+        let mut refreshed = Vec::new();
+
+        startup_auto_patch_pass(
+            &mut ctx,
+            |ctx| {
+                patch_found_with(
+                    ctx,
+                    vec![(
+                        "Antigravity 2.0",
+                        PathBuf::from("/Applications/Antigravity.app/Contents"),
+                    )],
+                    |_| false,
+                    |_| {
+                        vec![(
+                            PathBuf::from("/Applications/Antigravity.app/Contents/ls"),
+                            patch_binary::RepatchOutcome::Repatched(1),
+                        )]
+                    },
+                    |_| {},
+                )
+            },
+            |_ctx, scan| refreshed.push(scan),
+        );
+
+        assert_eq!(refreshed, vec![Scan::Deep]);
+        let busy_events: Vec<Option<String>> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Event::Busy(what) => Some(what),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(busy_events, vec![Some("Автопатч".to_string()), None]);
+    }
+
+    #[test]
+    fn startup_auto_patch_clears_busy_after_skipping_root_install() {
+        let (tx, rx) = mpsc::channel();
+        let mut ctx = test_ctx(tx);
+        let mut refreshed = Vec::new();
+
+        startup_auto_patch_pass(
+            &mut ctx,
+            |ctx| {
+                patch_found_with(
+                    ctx,
+                    vec![(
+                        "Antigravity 2.0",
+                        PathBuf::from("/Applications/Antigravity.app/Contents"),
+                    )],
+                    |_| true,
+                    |_| unreachable!("root-owned install must be skipped without patching"),
+                    |_| unreachable!("settings must not be saved when nothing was patched"),
+                )
+            },
+            |_ctx, scan| refreshed.push(scan),
+        );
+
+        assert_eq!(refreshed, vec![Scan::System]);
+        let busy_events: Vec<Option<String>> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Event::Busy(what) => Some(what),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(busy_events, vec![Some("Автопатч".to_string()), None]);
     }
 }
