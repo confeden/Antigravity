@@ -226,6 +226,18 @@ pub fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(enabled, btn)
 }
 
+/// A compact accent for actions shown alongside other controls.
+pub(super) fn compact_accent(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let colors = theme::palette(ui);
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text).color(colors.accent_text).strong())
+            .fill(colors.soft)
+            .stroke(Stroke::new(1.0, colors.line))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SMALL)),
+    )
+}
+
 /// A quiet outlined button: everything that is not *the* action.
 pub fn ghost(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(text).color(theme::palette(ui).text))

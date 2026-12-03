@@ -34,6 +34,7 @@ const ROUTE_DIR_DEFAULT_TTL: Duration = Duration::from_secs(60);
 const ROUTE_DIR_FAIL_BACKOFF: Duration = Duration::from_secs(30);
 const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
 static CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn next_conn_id() -> String {
@@ -61,6 +62,7 @@ pub enum LicenseReason {
     DeviceLimit,
     Expired,
     Revoked,
+    AuthorizationRequired,
     #[serde(other)]
     Unknown,
 }
@@ -77,17 +79,42 @@ impl LicenseReason {
             Self::Revoked => Some(
                 "Лицензия PAID отозвана. Проверьте статус заказа в личном кабинете Витрины.",
             ),
+            Self::AuthorizationRequired => Some(AUTHORIZATION_REQUIRED),
             Self::Unknown => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DeviceUsage {
+    pub active_devices: u8,
+    pub device_capacity: u8,
+    pub primary_device: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ConnectCode {
+    pub code: String,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct License {
     pub eligible: bool,
+    #[serde(default)]
     pub started: bool,
     pub expires_at: Option<u64>,
     pub reason: Option<LicenseReason>,
+    pub device_usage: Option<DeviceUsage>,
+}
+
+impl License {
+    fn from_reply(reply: serde_json::Value) -> Result<Self, String> {
+        let mut license: Self =
+            serde_json::from_value(reply).map_err(|_| "Витрина вернула неизвестный статус")?;
+        license.reason = license.reason.filter(|r| *r != LicenseReason::Unknown);
+        Ok(license)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,6 +126,8 @@ pub struct LicenseCache {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub reason: Option<LicenseReason>,
+    #[serde(default)]
+    pub device_usage: Option<DeviceUsage>,
 }
 
 impl LicenseCache {
@@ -108,12 +137,17 @@ impl LicenseCache {
             started: self.started,
             expires_at: self.expires_at,
             reason: self.reason,
+            device_usage: self.device_usage,
         }
     }
 }
 
 fn license_cache_path() -> PathBuf {
     crate::dns_forwarder::log_dir().join("paid-license-cache.json")
+}
+
+pub fn has_saved_license() -> bool {
+    license_cache_path().is_file()
 }
 
 pub fn load_license_cache(device_code: &str) -> Option<LicenseCache> {
@@ -191,8 +225,11 @@ impl Device {
     }
 
     pub fn load() -> Result<Self, String> {
-        let data =
-            fs::read(Self::path()).map_err(|err| format!("Не найден код устройства: {err}"))?;
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|err| format!("Не найден код устройства: {err}"))?;
         let device: Self = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         if device.code.len() != 12
             || !device
@@ -211,19 +248,24 @@ impl Device {
     }
 
     pub fn load_or_create() -> Result<Self, String> {
-        let path = Self::path();
+        Self::load_or_create_at(&Self::path())
+    }
+
+    fn load_or_create_at(path: &Path) -> Result<Self, String> {
         if path.try_exists().map_err(|err| err.to_string())? {
-            return Self::load();
+            return Self::load_from(path);
         }
         let device = Self::generate()?;
-        fs::create_dir_all(crate::dns_forwarder::log_dir()).map_err(|err| err.to_string())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
         let scratch = path.with_extension(format!("{}.tmp", std::process::id()));
         let data = serde_json::to_vec(&device).map_err(|err| err.to_string())?;
         fs::write(&scratch, data).map_err(|err| err.to_string())?;
-        if let Err(error) = fs::hard_link(&scratch, &path) {
+        if let Err(error) = fs::hard_link(&scratch, path) {
             fs::remove_file(scratch).map_err(|cleanup| format!("{error}; {cleanup}"))?;
             if error.kind() == io::ErrorKind::AlreadyExists {
-                return Self::load();
+                return Self::load_from(path);
             }
             return Err(error.to_string());
         }
@@ -236,20 +278,7 @@ impl Device {
     }
 
     pub fn check(&self) -> Result<License, String> {
-        let reply = self.api("status")?;
-        let reason = reply
-            .get("reason")
-            .filter(|v| !v.is_null())
-            .and_then(|v| serde_json::from_value::<LicenseReason>(v.clone()).ok())
-            .filter(|r| *r != LicenseReason::Unknown);
-        Ok(License {
-            eligible: reply["eligible"]
-                .as_bool()
-                .ok_or("Витрина вернула неизвестный статус")?,
-            started: reply["started"].as_bool().unwrap_or(false),
-            expires_at: reply["expires_at"].as_u64(),
-            reason,
-        })
+        License::from_reply(self.api("status")?)
     }
 
     fn api(&self, action: &str) -> Result<serde_json::Value, String> {
@@ -278,6 +307,8 @@ impl Device {
             serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         if reply.status == 200 {
             Ok(data)
+        } else if action == "status" && reply.status == 403 {
+            Ok(serde_json::json!({"eligible": false, "reason": "authorization_required"}))
         } else {
             Err(data["error"]
                 .as_str()
@@ -288,6 +319,36 @@ impl Device {
 
     pub fn connect_with_pin(&self, raw_pin: &str) -> Result<License, String> {
         let pin = normalize_connect_pin(raw_pin)?;
+        let raw = Self::storefront_connect_request(serde_json::json!({
+            "pin": pin,
+            "code": self.code,
+            "proof": self.proof,
+        }))?;
+        parse_connect_http_response(&raw)
+    }
+
+    pub fn issue_connect_code(&self) -> Result<ConnectCode, String> {
+        let raw = Self::storefront_connect_request(serde_json::json!({
+            "action": "issue",
+            "code": self.code,
+            "proof": self.proof,
+        }))?;
+        let (status, data) = parse_storefront_http_response(&raw)?;
+        if status != 200 {
+            return Err(data["error"]
+                .as_str()
+                .unwrap_or("Не удалось получить код подключения")
+                .into());
+        }
+        let pin: ConnectCode = serde_json::from_value(data)
+            .map_err(|_| "Витрина вернула некорректный код подключения")?;
+        if pin.code.len() != 8 || !pin.code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Витрина вернула некорректный код подключения".into());
+        }
+        Ok(pin)
+    }
+
+    fn storefront_connect_request(payload: serde_json::Value) -> Result<Vec<u8>, String> {
         let addrs: Vec<SocketAddr> = (STOREFRONT_CONNECT_HOST, 443)
             .to_socket_addrs()
             .map_err(|err| format!("Не удалось найти {STOREFRONT_CONNECT_HOST}: {err}"))?
@@ -319,15 +380,10 @@ impl Device {
         let conn = ClientConnection::new(tls_config(), server_name).map_err(|err| err.to_string())?;
         let mut tls = rustls::StreamOwned::new(conn, stream);
 
-        let body = serde_json::to_vec(&serde_json::json!({
-            "pin": pin,
-            "code": self.code,
-            "proof": self.proof,
-        }))
-        .map_err(|err| err.to_string())?;
+        let body = serde_json::to_vec(&payload).map_err(|err| err.to_string())?;
         let req = format!(
             "POST {STOREFRONT_CONNECT_PATH} HTTP/1.1\r\nHost: {STOREFRONT_CONNECT_HOST}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         tls.write_all(req.as_bytes())
@@ -357,7 +413,7 @@ impl Device {
                 Err(err) => return Err(format!("Ошибка чтения ответа Витрины: {err}")),
             }
         }
-        parse_connect_http_response(&raw)
+        Ok(raw)
     }
 }
 
@@ -399,7 +455,7 @@ fn decode_chunked_body(mut src: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
+fn parse_storefront_http_response(raw: &[u8]) -> Result<(u16, serde_json::Value), String> {
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("Витрина вернула неполный HTTP-ответ".into());
     };
@@ -426,15 +482,13 @@ fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
     };
     let data: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| format!("Витрина вернула некорректный ответ ({status})"))?;
+    Ok((status, data))
+}
+
+fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
+    let (status, data) = parse_storefront_http_response(raw)?;
     if status == 200 {
-        Ok(License {
-            eligible: data["eligible"]
-                .as_bool()
-                .ok_or("Витрина вернула неизвестный статус")?,
-            started: data["started"].as_bool().unwrap_or(false),
-            expires_at: data["expires_at"].as_u64(),
-            reason: None,
-        })
+        License::from_reply(data)
     } else if status == 400 || status == 404 {
         Err("Код не найден, проверьте корректность (8 цифр)".into())
     } else {
@@ -1742,6 +1796,23 @@ mod tests {
     }
 
     #[test]
+    fn device_keeps_existing_identity_when_opened_after_update() {
+        let dir = std::env::temp_dir().join(format!("ag-paid-device-{}", next_conn_id()));
+        let path = dir.join("paid-device.json");
+        fs::create_dir_all(&dir).unwrap();
+        let old = serde_json::json!({"code": "7G9KD3KW3N67", "proof": "1".repeat(64)});
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let device = Device::load_or_create_at(&path).unwrap();
+        assert_eq!(serde_json::to_value(device).unwrap(), old);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn license_cache_round_trips_and_checks_device_code() {
         let dir = std::env::temp_dir().join(format!(
             "ag-unlocker-paid-cache-{}",
@@ -1755,6 +1826,11 @@ mod tests {
             started: true,
             expires_at: Some(1_798_313_247),
             reason: Some(LicenseReason::DeviceLimit),
+            device_usage: Some(DeviceUsage {
+                active_devices: 2,
+                device_capacity: 4,
+                primary_device: false,
+            }),
         };
         save_license_cache_to(&path, &cache).unwrap();
         assert_eq!(
