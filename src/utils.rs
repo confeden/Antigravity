@@ -523,6 +523,8 @@ pub fn reveal_in_explorer(path: &Path) {
     }
 }
 
+pub const ELEVATION_PROFILE_NOTE: &str = "Если Windows запрашивает пароль другого пользователя, например доменного администратора, AI Unlocker откроется в его профиле. Настройки и программы вашего обычного профиля могут быть недоступны. Обратитесь к системному администратору, чтобы настроить AI Unlocker для вашей рабочей учётной записи.";
+
 /// Starts this exe again through the shell's `runas` verb, i.e. behind a UAC
 /// prompt, and reports whether the new process was actually launched.
 ///

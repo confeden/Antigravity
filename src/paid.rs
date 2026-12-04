@@ -35,6 +35,46 @@ const ROUTE_DIR_FAIL_BACKOFF: Duration = Duration::from_secs(30);
 const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
+
+pub enum DeviceError {
+    Unreachable,
+    Other(String),
+}
+
+impl From<String> for DeviceError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for DeviceError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl From<DeviceError> for String {
+    fn from(error: DeviceError) -> Self {
+        match error {
+            DeviceError::Unreachable => connection_note(),
+            DeviceError::Other(message) => message,
+        }
+    }
+}
+
+pub fn connection_note() -> String {
+    let message = "Связь с серверами PAID не установлена. Вероятно, ваш провайдер или VPN мешают соединению.";
+    match std::env::current_exe() {
+        Ok(exe) => format!(
+            "{message} Отключите VPN или добавьте в его исключения эту программу:\n{}",
+            exe.display()
+        ),
+        Err(error) => format!(
+            "{message} Отключите VPN. Не удалось определить путь к программе: {error}"
+        ),
+    }
+}
+
 static CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn next_conn_id() -> String {
@@ -273,15 +313,15 @@ impl Device {
         Ok(device)
     }
 
-    pub fn register(&self) -> Result<(), String> {
+    pub fn register(&self) -> Result<(), DeviceError> {
         self.api("register").map(|_| ())
     }
 
-    pub fn check(&self) -> Result<License, String> {
-        License::from_reply(self.api("status")?)
+    pub fn check(&self) -> Result<License, DeviceError> {
+        License::from_reply(self.api("status")?).map_err(DeviceError::from)
     }
 
-    fn api(&self, action: &str) -> Result<serde_json::Value, String> {
+    fn api(&self, action: &str) -> Result<serde_json::Value, DeviceError> {
         let conn_id = next_conn_id();
         let body = serde_json::to_vec(self).map_err(|err| err.to_string())?;
         let mut request = format!(
@@ -293,7 +333,8 @@ impl Device {
         )
         .into_bytes();
         request.extend(body);
-        let mut reply = request_gateway(&request, API_REPLY_TIMEOUT)?;
+        let mut reply = request_gateway(&request, API_REPLY_TIMEOUT)
+            .map_err(|_| DeviceError::Unreachable)?;
         let length = reply.length.ok_or("Шлюз не указал размер ответа")?;
         if length > 8192 {
             return Err("Слишком большой ответ шлюза".into());
@@ -302,7 +343,7 @@ impl Device {
         reply
             .stream()
             .read_exact(&mut data)
-            .map_err(|err| err.to_string())?;
+            .map_err(|_| DeviceError::Unreachable)?;
         let data: serde_json::Value =
             serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         if reply.status == 200 {
@@ -317,17 +358,17 @@ impl Device {
         }
     }
 
-    pub fn connect_with_pin(&self, raw_pin: &str) -> Result<License, String> {
+    pub fn connect_with_pin(&self, raw_pin: &str) -> Result<License, DeviceError> {
         let pin = normalize_connect_pin(raw_pin)?;
         let raw = Self::storefront_connect_request(serde_json::json!({
             "pin": pin,
             "code": self.code,
             "proof": self.proof,
         }))?;
-        parse_connect_http_response(&raw)
+        parse_connect_http_response(&raw).map_err(DeviceError::from)
     }
 
-    pub fn issue_connect_code(&self) -> Result<ConnectCode, String> {
+    pub fn issue_connect_code(&self) -> Result<ConnectCode, DeviceError> {
         let raw = Self::storefront_connect_request(serde_json::json!({
             "action": "issue",
             "code": self.code,
@@ -348,26 +389,13 @@ impl Device {
         Ok(pin)
     }
 
-    fn storefront_connect_request(payload: serde_json::Value) -> Result<Vec<u8>, String> {
-        let addrs: Vec<SocketAddr> = (STOREFRONT_CONNECT_HOST, 443)
+    fn storefront_connect_request(payload: serde_json::Value) -> Result<Vec<u8>, DeviceError> {
+        let mut addrs = (STOREFRONT_CONNECT_HOST, 443)
             .to_socket_addrs()
-            .map_err(|err| format!("Не удалось найти {STOREFRONT_CONNECT_HOST}: {err}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("Не удалось найти {STOREFRONT_CONNECT_HOST}"));
-        }
-        let mut last_err = String::from("Не удалось подключиться к Витрине");
-        let mut connected = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Err(err) => last_err = format!("Ошибка подключения к Витрине: {err}"),
-            }
-        }
-        let stream = connected.ok_or(last_err)?;
+            .map_err(|_| DeviceError::Unreachable)?;
+        let stream = addrs
+            .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(10)).ok())
+            .ok_or(DeviceError::Unreachable)?;
         stream
             .set_read_timeout(Some(API_REPLY_TIMEOUT))
             .map_err(|err| err.to_string())?;
@@ -389,7 +417,7 @@ impl Device {
         tls.write_all(req.as_bytes())
             .and_then(|()| tls.write_all(&body))
             .and_then(|()| tls.flush())
-            .map_err(|err| format!("Ошибка отправки запроса в Витрину: {err}"))?;
+            .map_err(|_| DeviceError::Unreachable)?;
 
         let mut raw = Vec::with_capacity(4096);
         let mut buf = [0u8; 2048];
@@ -410,8 +438,11 @@ impl Device {
                 {
                     break;
                 }
-                Err(err) => return Err(format!("Ошибка чтения ответа Витрины: {err}")),
+                Err(_) => return Err(DeviceError::Unreachable),
             }
+        }
+        if raw.is_empty() {
+            return Err(DeviceError::Unreachable);
         }
         Ok(raw)
     }

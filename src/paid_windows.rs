@@ -1089,7 +1089,10 @@ pub fn paid_apps_needing_restart() -> Vec<&'static str> {
 
 fn require_admin() -> Result<(), String> {
     if !crate::utils::is_admin() {
-        Err("Перезапустите AI Unlocker от администратора, чтобы применить правила Windows".into())
+        Err(format!(
+            "Для применения правил Windows нужны права администратора. {}",
+            crate::utils::ELEVATION_PROFILE_NOTE
+        ))
     } else {
         Ok(())
     }

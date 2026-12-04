@@ -897,6 +897,7 @@ fn elevate_button(app: &mut App, ui: &mut egui::Ui) {
         false,
         !app.is_busy(),
     )
+    .on_hover_text(crate::utils::ELEVATION_PROFILE_NOTE)
     .clicked()
     {
         app.request_elevation();

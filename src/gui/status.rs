@@ -584,9 +584,10 @@ pub fn headline(f: &Facts) -> Headline {
         return Headline {
             tone: Tone::Action,
             title: "Нужны права администратора".into(),
-            detail: "Без них обход ошибки 400 не установить и не починить. Разблокировка входа \
-                     работает и так."
-                .into(),
+            detail: format!(
+                "Права нужны для установки и восстановления обхода ошибки 400. {}",
+                crate::utils::ELEVATION_PROFILE_NOTE
+            ),
             action: Some(Action::Elevate),
         };
     }
