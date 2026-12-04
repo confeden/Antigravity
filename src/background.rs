@@ -27,6 +27,8 @@ mod windows_impl {
     use std::env;
     use std::ffi::{c_void, OsString};
     use std::fs;
+    use std::io;
+    use std::ops::ControlFlow;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
@@ -140,36 +142,64 @@ mod windows_impl {
         }
     }
 
-    fn process_running_win32(exe_name: &str) -> Option<bool> {
+    pub(crate) struct ProcessImageEntry {
+        pub(crate) pid: u32,
+        pub(crate) leaf: OsString,
+        pub(crate) terminated: bool,
+    }
+
+    fn visit_snapshot_entries<B>(
+        entries: impl Iterator<Item = io::Result<ProcessImageEntry>>,
+        mut visit: impl FnMut(ProcessImageEntry) -> io::Result<ControlFlow<B>>,
+    ) -> io::Result<ControlFlow<B>> {
+        for entry in entries {
+            if let ControlFlow::Break(value) = visit(entry?)? {
+                return Ok(ControlFlow::Break(value));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    pub(crate) fn visit_process_image_entries<B>(
+        visit: impl FnMut(ProcessImageEntry) -> io::Result<ControlFlow<B>>,
+    ) -> io::Result<ControlFlow<B>> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         let snapshot = SnapshotHandle(snapshot);
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        entry.dwSize = std::mem::size_of_val(&entry) as u32;
         if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
-        loop {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = OsString::from_wide(&entry.szExeFile[..len]);
-            if name.to_string_lossy().eq_ignore_ascii_case(exe_name) {
-                return Some(true);
+        let mut first = true;
+        let entries = std::iter::from_fn(|| {
+            if !first && unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+                let error = io::Error::last_os_error();
+                return (error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32))
+                    .then_some(Err(error));
             }
-            if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
-                let err = std::io::Error::last_os_error();
-                return if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-                    Some(false)
-                } else {
-                    None
-                };
+            first = false;
+            let end = entry.szExeFile.iter().position(|&unit| unit == 0);
+            Some(Ok(ProcessImageEntry {
+                pid: entry.th32ProcessID,
+                leaf: OsString::from_wide(&entry.szExeFile[..end.unwrap_or(entry.szExeFile.len())]),
+                terminated: end.is_some(),
+            }))
+        });
+        visit_snapshot_entries(entries, visit)
+    }
+
+    fn process_running_win32(exe_name: &str) -> Option<bool> {
+        let found = visit_process_image_entries(|entry| {
+            if entry.leaf.to_string_lossy().eq_ignore_ascii_case(exe_name) {
+                return Ok(ControlFlow::Break(()));
             }
-        }
+            Ok(ControlFlow::Continue(()))
+        })
+        .ok()?;
+        Some(matches!(found, ControlFlow::Break(())))
     }
 
     fn is_running_via_tasklist() -> bool {
@@ -1320,6 +1350,28 @@ mod windows_impl {
                 process_running_win32("no_such_ag_unlocker_proc_9f3c.exe"),
                 Some(false)
             );
+        }
+
+        #[test]
+        fn process_walk_breaks_before_requesting_the_next_entry_and_surfaces_errors() {
+            fn entry() -> io::Result<ProcessImageEntry> {
+                Ok(ProcessImageEntry { pid: 42, leaf: "fixture.exe".into(), terminated: true })
+            }
+            let entries = std::iter::once_with(entry).chain(std::iter::once_with(|| {
+                panic!("an accepted updater match must not advance the snapshot")
+            }));
+            assert_eq!(
+                visit_snapshot_entries(entries, |entry| Ok(ControlFlow::Break(entry.pid))).unwrap(),
+                ControlFlow::Break(42),
+            );
+            let entries = [entry(), Err(io::Error::from_raw_os_error(5))].into_iter();
+            let walk = visit_snapshot_entries(entries, |_| Ok(ControlFlow::<()>::Continue(())));
+            assert_eq!(walk.unwrap_err().raw_os_error(), Some(5));
+
+            let walk = visit_snapshot_entries(std::iter::once_with(entry), |_| {
+                Err::<ControlFlow<()>, _>(io::Error::from_raw_os_error(87))
+            });
+            assert_eq!(walk.unwrap_err().raw_os_error(), Some(87));
         }
 
         #[test]

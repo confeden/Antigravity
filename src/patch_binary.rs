@@ -1859,13 +1859,26 @@ mod tests {
 /// clean revert. The window has no console for the difference to appear on
 /// either.
 pub fn unpatch_all_binaries(inst: &Path) -> Vec<(String, Result<usize, String>)> {
+    unpatch_binaries_with_admission(binary_targets(inst), |_| Ok(()))
+}
+
+pub(crate) fn unpatch_binaries_with_admission<G>(
+    binaries: Vec<PathBuf>, admit: impl Fn(&Path) -> Result<G, String>,
+) -> Vec<(String, Result<usize, String>)> {
     let mut results = Vec::new();
-    for bin in binary_targets(inst) {
+    for bin in binaries {
         let label = bin
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        let _admission = match admit(&bin) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                results.push((label, Err(error)));
+                continue;
+            }
+        };
         // The proxy rename first: it is the one that stops the binary reading
         // our variable, and a revert that failed halfway should at least leave
         // the language server on the stock proxy channel. Silent - a build that

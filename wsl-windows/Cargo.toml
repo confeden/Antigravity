@@ -1,0 +1,5 @@
+[package]
+name = "ag_wsl_windows"
+version = "2.37.0"
+edition = "2021"
+publish = false

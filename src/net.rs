@@ -177,6 +177,13 @@ pub fn best_interface(dest: Ipv4Addr) -> Option<u32> {
     crate::netif::best_interface(dest)
 }
 
+#[cfg(windows)]
+pub(crate) use windows_hostname::resolve_system_hostname_until;
+
+#[cfg(windows)]
+#[path = "wsl_direct/system_hostname.rs"]
+mod windows_hostname;
+
 #[cfg(target_os = "windows")]
 mod sys {
     pub const IPPROTO_IP: i32 = 0;

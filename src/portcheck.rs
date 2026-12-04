@@ -21,6 +21,8 @@
 //!   says `WSAEACCES`: security software refusing this program a listening
 //!   socket. The fix is an exception for our exe in that software.
 
+#[cfg(windows)]
+use std::net::SocketAddrV4;
 use std::net::{Ipv4Addr, SocketAddr};
 
 /// Which transport a failed bind was on. The listener tables and Windows'
@@ -147,15 +149,62 @@ fn listener_pid(addr: SocketAddr, proto: Proto) -> Option<u32> {
 
 #[cfg(windows)]
 fn tcp_listener_pid(addr: SocketAddr) -> Option<u32> {
-    let (port, want) = match addr {
-        SocketAddr::V4(a) => (a.port(), *a.ip()),
-        SocketAddr::V6(_) => return None,
+    let SocketAddr::V4(addr) = addr else {
+        return None;
     };
+    let rows = tcp_listener_rows(false).ok()?;
+    let first = matching_tcp_listeners(&rows, addr).next();
+    first.map(|(_, pid)| pid)
+}
+
+/// Complete native IPv4 owner rows for the exact address and its wildcard.
+#[cfg(windows)]
+pub(crate) fn tcp_listener_owners(addr: SocketAddr) -> Result<Vec<(Ipv4Addr, u32)>, String> {
+    let SocketAddr::V4(addr) = addr else {
+        return Err("listener observation requires IPv4".into());
+    };
+    let rows = tcp_listener_rows(true)?;
+    Ok(matching_tcp_listeners(&rows, addr).collect())
+}
+
+#[cfg(windows)]
+// MIB_TCPROW_OWNER_PID: state, local address and port, remote address and port, PID.
+const TCP_ROW_WORDS: usize = 6;
+
+#[cfg(windows)]
+fn tcp_listener_rows(require_complete: bool) -> Result<Vec<u32>, String> {
     const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
-    tcp_owner_pid(TCP_TABLE_OWNER_PID_LISTENER, |row| {
-        let local = Ipv4Addr::from(row[1].to_ne_bytes());
-        tcp_port(row[2]) == port && (local == want || local.is_unspecified())
-    })
+    tcp_owner_rows(require_complete, TCP_TABLE_OWNER_PID_LISTENER, "TCP listener table")
+}
+
+#[cfg(windows)]
+fn tcp_connection_rows(require_complete: bool) -> Result<Vec<u32>, String> {
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+    tcp_owner_rows(require_complete, TCP_TABLE_OWNER_PID_CONNECTIONS, "TCP connection table")
+}
+
+/// The accepted IPv4 half of the exact held guest socket must belong to the relay.
+#[cfg(windows)]
+pub(crate) fn tcp_established_owner(
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+) -> Result<Option<u32>, String> {
+    let rows = tcp_connection_rows(true)?;
+    received_established_owner(&rows, local, remote)
+}
+
+#[cfg(windows)]
+fn received_established_owner(
+    rows: &[u32],
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+) -> Result<Option<u32>, String> {
+    let mut matching = matching_tcp_connections(rows, local, remote);
+    let first = matching.next();
+    if matching.next().is_some() {
+        return Err("TCP relay connection ownership is ambiguous".into());
+    }
+    Ok(first)
 }
 
 /// Resolve the client side of a connected loopback socket to its process image.
@@ -167,26 +216,50 @@ pub fn client_image(stream: &std::net::TcpStream) -> Option<std::path::PathBuf> 
     let SocketAddr::V4(listener) = stream.local_addr().ok()? else {
         return None;
     };
-    const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+    let rows = tcp_connection_rows(false).ok()?;
+    client_image_from_rows(&rows, peer, listener, process_image)
+}
+
+#[cfg(windows)]
+fn client_image_from_rows(
+    rows: &[u32],
+    peer: SocketAddrV4,
+    listener: SocketAddrV4,
+    image_of: impl FnOnce(u32) -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    matching_tcp_connections(rows, peer, listener)
+        .next()
+        .and_then(image_of)
+}
+
+#[cfg(windows)]
+fn matching_tcp_connections(
+    rows: &[u32],
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+) -> impl Iterator<Item = u32> + '_ {
     const MIB_TCP_STATE_ESTAB: u32 = 5;
-    let pid = tcp_owner_pid(TCP_TABLE_OWNER_PID_CONNECTIONS, |row| {
-        row[0] == MIB_TCP_STATE_ESTAB
-            && Ipv4Addr::from(row[1].to_ne_bytes()) == *peer.ip()
-            && tcp_port(row[2]) == peer.port()
-            && Ipv4Addr::from(row[3].to_ne_bytes()) == *listener.ip()
-            && tcp_port(row[4]) == listener.port()
-    })?;
-    process_image(pid)
+    rows[1..]
+        .chunks_exact(TCP_ROW_WORDS)
+        .filter(move |row| {
+            row[0] == MIB_TCP_STATE_ESTAB
+                && tcp_socket(row[1], row[2]) == local
+                && tcp_socket(row[3], row[4]) == remote
+        })
+        .map(|row| row[5])
 }
 
 #[cfg(windows)]
-fn tcp_port(value: u32) -> u16 {
-    // MIB_TCPROW_OWNER_PID stores the port in the low 16 bits in network order.
-    u16::from_be((value & 0xFFFF) as u16)
+fn tcp_socket(address: u32, port: u32) -> SocketAddrV4 {
+    // The address bytes and the low 16 bits of the port are in network order.
+    SocketAddrV4::new(
+        Ipv4Addr::from(address.to_ne_bytes()),
+        u16::from_be((port & 0xffff) as u16),
+    )
 }
 
 #[cfg(windows)]
-fn tcp_owner_pid(class: u32, matches: impl Fn(&[u32]) -> bool) -> Option<u32> {
+fn tcp_owner_rows(require_complete: bool, table_class: u32, name: &str) -> Result<Vec<u32>, String> {
     use std::ffi::c_void;
     #[link(name = "iphlpapi")]
     extern "system" {
@@ -201,42 +274,93 @@ fn tcp_owner_pid(class: u32, matches: impl Fn(&[u32]) -> bool) -> Option<u32> {
     }
     const AF_INET: u32 = 2;
     const NO_ERROR: u32 = 0;
-    // MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote
-    // port, pid - six u32s, after the table's one-u32 count.
-    const ROW: usize = 6;
+    const INSUFFICIENT_BUFFER: u32 = 122;
 
     let mut size = 0u32;
-    unsafe {
+    let sizing = unsafe {
         GetExtendedTcpTable(
             std::ptr::null_mut(),
             &mut size,
             0,
             AF_INET,
-            class,
-            0,
-        );
-    }
-    // A little slack: the table can grow between the two calls.
-    let mut buf = vec![0u32; (size as usize / 4) + 64];
-    let mut size = (buf.len() * 4) as u32;
-    let rc = unsafe {
-        GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut size,
-            0,
-            AF_INET,
-            class,
+            table_class,
             0,
         )
     };
-    if rc != NO_ERROR {
-        return None;
+    if require_complete && (sizing != INSUFFICIENT_BUFFER || size < 4) {
+        return Err(format!("{name} sizing failed: {sizing}, bytes={size}"));
     }
-    let count = (buf[0] as usize).min((buf.len() - 1) / ROW);
-    (0..count).find_map(|i| {
-        let row = &buf[1 + i * ROW..1 + (i + 1) * ROW];
-        matches(row).then_some(row[5])
-    })
+    // A little slack: the table can grow between the two calls.
+    let words = (size as usize / 4) + 64;
+    if require_complete && words > u32::MAX as usize / 4 {
+        return Err(format!("{name} exceeds the native buffer size"));
+    }
+    let mut buf = vec![0u32; words];
+    loop {
+        let capacity = (buf.len() * 4) as u32;
+        let mut size = capacity;
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut c_void,
+                &mut size,
+                0,
+                AF_INET,
+                table_class,
+                0,
+            )
+        };
+        if rc == NO_ERROR {
+            return bound_tcp_owner_rows(buf, size, require_complete, name);
+        }
+        if !require_complete || rc != INSUFFICIENT_BUFFER || size <= capacity {
+            return Err(format!("{name} receiving failed: {rc}, bytes={size}"));
+        }
+        let words = (size as usize).div_ceil(4);
+        if words > u32::MAX as usize / 4 {
+            return Err(format!("{name} exceeds the native buffer size"));
+        }
+        buf.resize(words, 0);
+    }
+}
+
+// Apply the receiving policy after a successful native query.
+#[cfg(windows)]
+fn bound_tcp_owner_rows(
+    mut buf: Vec<u32>,
+    size: u32,
+    require_complete: bool,
+    name: &str,
+) -> Result<Vec<u32>, String> {
+    let words = if require_complete {
+        if size < 4 || size as usize > buf.len() * 4 {
+            return Err(format!("{name} length is invalid"));
+        }
+        size as usize / 4
+    } else {
+        buf.len()
+    };
+    let max_rows = (words - 1) / TCP_ROW_WORDS;
+    let count = buf[0] as usize;
+    if require_complete && count > max_rows {
+        return Err(format!("{name} is truncated"));
+    }
+    buf.truncate(1 + count.min(max_rows) * TCP_ROW_WORDS);
+    Ok(buf)
+}
+
+#[cfg(windows)]
+fn matching_tcp_listeners(
+    rows: &[u32],
+    addr: SocketAddrV4,
+) -> impl Iterator<Item = (Ipv4Addr, u32)> + '_ {
+    // The listener table class already filters rows by TCP state.
+    rows[1..]
+        .chunks_exact(TCP_ROW_WORDS)
+        .filter_map(move |row| {
+            let local = tcp_socket(row[1], row[2]);
+            (local.port() == addr.port() && (local.ip() == addr.ip() || local.ip().is_unspecified()))
+                .then_some((*local.ip(), row[5]))
+        })
 }
 
 #[cfg(windows)]
@@ -411,6 +535,146 @@ fn excluded_ranges(_proto: Proto) -> Vec<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    fn tcp_row(
+        state: u32,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        pid: u32,
+    ) -> [u32; TCP_ROW_WORDS] {
+        [
+            state,
+            u32::from_ne_bytes(local.ip().octets()),
+            u32::from(local.port().to_be()),
+            u32::from_ne_bytes(remote.ip().octets()),
+            u32::from(remote.port().to_be()),
+            pid,
+        ]
+    }
+
+    #[cfg(windows)]
+    fn tcp_table(rows: &[[u32; TCP_ROW_WORDS]]) -> Vec<u32> {
+        let mut table = vec![rows.len() as u32];
+        table.extend(rows.iter().flatten().copied());
+        table
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn tcp_listeners_match_exact_and_wildcard_addresses_in_table_order() {
+        let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001);
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, target.port());
+        let unused_remote = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+        let wrong_ip = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), target.port());
+        let wrong_port = SocketAddrV4::new(*target.ip(), 40002);
+        let rows = tcp_table(&[
+            tcp_row(2, wrong_ip, unused_remote, 90),
+            tcp_row(2, wrong_port, unused_remote, 91),
+            tcp_row(2, wildcard, unused_remote, 92),
+            tcp_row(2, target, unused_remote, 93),
+        ]);
+        assert_eq!(
+            matching_tcp_listeners(&rows, target).collect::<Vec<_>>(),
+            vec![(Ipv4Addr::UNSPECIFIED, 92), (Ipv4Addr::LOCALHOST, 93)]
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn strict_tcp_table_rejects_truncation_and_diagnostics_keep_complete_rows() {
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001);
+        let remote = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40002);
+        let first = tcp_row(5, local, remote, 92);
+        let second = tcp_row(5, remote, local, 93);
+        let rows = tcp_table(&[first, second]);
+        let name = "TCP connection table";
+        let full_size = (rows.len() * 4) as u32;
+        assert_eq!(
+            bound_tcp_owner_rows(rows.clone(), full_size, true, name).unwrap(),
+            rows
+        );
+        for bad_size in [0, full_size + 1] {
+            assert_eq!(
+                bound_tcp_owner_rows(rows.clone(), bad_size, true, name).unwrap_err(),
+                "TCP connection table length is invalid"
+            );
+        }
+        let partial_size = full_size - 4;
+        assert_eq!(
+            bound_tcp_owner_rows(rows.clone(), partial_size, true, name).unwrap_err(),
+            "TCP connection table is truncated"
+        );
+        assert_eq!(
+            bound_tcp_owner_rows(rows.clone(), partial_size, false, name).unwrap(),
+            rows
+        );
+        let mut partial = rows;
+        partial.truncate(partial_size as usize / 4);
+        let mut expected = tcp_table(&[first]);
+        expected[0] = 2;
+        assert_eq!(
+            bound_tcp_owner_rows(partial, partial_size, false, name).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn established_tcp_observation_requires_a_unique_exact_direction() {
+        let listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001);
+        let peer = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 40002);
+        let wrong_peer_ip = SocketAddrV4::new(*listener.ip(), peer.port());
+        let wrong_peer_port = SocketAddrV4::new(*peer.ip(), 40003);
+        let wrong_listener_ip = SocketAddrV4::new(*peer.ip(), listener.port());
+        let wrong_listener_port = SocketAddrV4::new(*listener.ip(), 40003);
+        let client = tcp_row(5, peer, listener, 95);
+        let server = tcp_row(5, listener, peer, 94);
+        let rows = tcp_table(&[
+            tcp_row(2, peer, listener, 90),
+            tcp_row(5, wrong_peer_ip, listener, 91),
+            tcp_row(5, wrong_peer_port, listener, 91),
+            tcp_row(5, peer, wrong_listener_ip, 92),
+            tcp_row(5, peer, wrong_listener_port, 92),
+            server,
+            client,
+        ]);
+        assert_eq!(
+            received_established_owner(&rows, listener, peer),
+            Ok(Some(94))
+        );
+        assert_eq!(
+            received_established_owner(&rows, peer, listener),
+            Ok(Some(95))
+        );
+        assert_eq!(
+            received_established_owner(&tcp_table(&[server]), peer, listener),
+            Ok(None)
+        );
+        assert_eq!(
+            received_established_owner(&tcp_table(&[client, client]), peer, listener)
+                .unwrap_err(),
+            "TCP relay connection ownership is ambiguous"
+        );
+        let image = std::path::PathBuf::from("client.exe");
+        assert_eq!(
+            client_image_from_rows(&rows, peer, listener, |pid| {
+                (pid == 95).then(|| image.clone())
+            }),
+            Some(image)
+        );
+        let duplicate = tcp_row(5, peer, listener, 96);
+        let rows = tcp_table(&[server, client, duplicate]);
+        let mut looked_up = None;
+        assert_eq!(
+            client_image_from_rows(&rows, peer, listener, |pid| {
+                looked_up = Some(pid);
+                None
+            }),
+            None
+        );
+        assert_eq!(looked_up, Some(95));
+    }
 
     #[test]
     fn netsh_ranges_are_read_in_any_language_and_nothing_else_is() {

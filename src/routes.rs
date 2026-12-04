@@ -588,10 +588,31 @@ pub fn set_context(fingerprint: u64) -> bool {
 /// non-reentrant lock held across that call deadlocked the very first live
 /// connection (G30, I50).
 pub fn order(usable: impl Fn(Kind) -> bool) -> Vec<Kind> {
-    if let Some(k) = forced(&crate::settings::debug_route()) {
+    order_with_inputs(&crate::settings::debug_route(), None, usable)
+}
+
+#[cfg(windows)]
+pub(crate) fn order_for_wsl(
+    debug_route: &str,
+    own_proxy_first: bool,
+    usable: impl Fn(Kind) -> bool,
+) -> Vec<Kind> {
+    let pinned = if own_proxy_first { [Kind::Own, Kind::Group] } else { PINNED };
+    order_with_inputs(debug_route, Some(pinned), usable)
+}
+
+fn order_with_inputs(
+    debug_route: &str,
+    pinned: Option<[Kind; 2]>,
+    usable: impl Fn(Kind) -> bool,
+) -> Vec<Kind> {
+    if let Some(k) = forced(debug_route) {
         return if usable(k) { vec![k] } else { Vec::new() };
     }
-    let s = snapshot();
+    let mut s = snapshot();
+    if let Some(pinned) = pinned {
+        s.pinned = pinned;
+    }
     let mut ordered = order_with(&s, usable);
     promote_streaming_leader(&mut ordered, &s.pinned, s.leader, is_streaming);
     ordered

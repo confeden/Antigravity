@@ -5,6 +5,16 @@ use std::net::Ipv4Addr;
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use crate::{
+    proxy::route_session::GateTarget443,
+    resolvers::WslHostnameResolver,
+    windows_coordinator::{DirectEgress, DirectSource},
+    settings::Settings,
+    wsl_direct_policy_binding::BoundPublicV1,
+    wsl_direct_resolver_work::ResolverWork,
+};
+
 pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 const FRESH_FOR: Duration = Duration::from_secs(25 * 60);
 
@@ -196,6 +206,16 @@ fn publish_probe(host: &str, ip: Ipv4Addr, result: &Probe, generation: u64) -> b
         return false;
     }
     let entries = s.hosts.entry(host.to_string()).or_default();
+    apply_probe(entries, ip, result, protected);
+    true
+}
+
+fn apply_probe<'a>(
+    entries: &'a mut Vec<Endpoint>,
+    ip: Ipv4Addr,
+    result: &Probe,
+    protected: bool,
+) -> &'a Endpoint {
     let idx = match entries.iter().position(|e| e.ip == ip) {
         Some(i) => i,
         None => {
@@ -206,7 +226,7 @@ fn publish_probe(host: &str, ip: Ipv4Addr, result: &Probe, generation: u64) -> b
     if !protected || matches!(result, Probe::Reachable(_)) {
         entries[idx].apply(result);
     }
-    true
+    &entries[idx]
 }
 
 fn check_host(host: &str, pin: u32, generation: u64) {
@@ -290,6 +310,138 @@ fn check_host(host: &str, pin: u32, generation: u64) {
     }
 }
 
+/// A host-specific Direct qualification bound to the saved configuration and
+/// the opening window. It is request-local and never seeds the desktop cache.
+#[cfg(windows)]
+pub(crate) struct WslDnsQualification<'a> {
+    host: String,
+    ip: Ipv4Addr,
+    source: DirectSource,
+    settings_sha256: [u8; 32],
+    deadline: Instant,
+    work: &'a ResolverWork,
+}
+
+#[cfg(windows)]
+impl WslDnsQualification<'_> {
+    pub(crate) fn source(&self) -> DirectSource {
+        self.source
+    }
+
+    /// Recheck before the serving dial and again before handing out its stream.
+    pub(crate) fn address(
+        &self,
+        target: &GateTarget443<'_>,
+        work: &ResolverWork,
+    ) -> Result<Ipv4Addr, String> {
+        self.address_with(target.host(), work, || {
+            crate::settings::receive_saved_intent(&self.settings_sha256).map(|_| ())
+        })
+    }
+
+    fn address_with(
+        &self,
+        host: &str,
+        work: &ResolverWork,
+        check_witness: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Ipv4Addr, String> {
+        if host != self.host {
+            return Err("WSL DNS qualification target changed".into());
+        }
+        if !std::ptr::eq(self.work, work) {
+            return Err("WSL DNS qualification belongs to another operation".into());
+        }
+        work.remaining(self.deadline)?;
+        check_witness()?;
+        work.with_open(|| work.remaining(self.deadline))??;
+        Ok(self.ip)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn qualify_wsl<'a>(
+    target: &GateTarget443<'_>,
+    settings: &Settings,
+    egress: &DirectEgress,
+    deadline: Instant,
+    work: &'a ResolverWork,
+    policy: &BoundPublicV1,
+    resolve_hostname: std::sync::Arc<WslHostnameResolver>,
+) -> Result<WslDnsQualification<'a>, String> {
+    work.remaining(deadline)?;
+    let settings_sha256 = crate::settings::saved_local_wsl_intent_sha256(settings)?;
+    let mut progress = WslProbeProgress::default();
+    let qualified = crate::resolvers::qualify_dns_candidates_owned(
+        target.host(), settings, settings_sha256, egress.discovery_pin(), deadline, work, resolve_hostname,
+        |candidates| qualify_candidates(
+            target.host(), candidates, settings_sha256, deadline, work, &mut progress,
+            || crate::settings::receive_saved_intent(&settings_sha256).map(|_| ()),
+            |ip| crate::proxy::probe_dns_endpoint_owned(
+                target, ip, egress, deadline, || work.is_cancelled(), policy,
+            ),
+        ),
+    );
+    qualified.and_then(|value| value.ok_or_else(|| "no qualified DNS proxy for WSL Direct".into()))
+        .map_err(|boundary| qualification_failure(&progress.failures, &boundary))
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WslProbeProgress {
+    entries: Vec<Endpoint>,
+    failures: Vec<String>,
+}
+
+#[cfg(windows)]
+fn qualify_candidates<'a>(
+    host: &str,
+    candidates: Vec<Ipv4Addr>,
+    settings_sha256: [u8; 32],
+    deadline: Instant,
+    work: &'a ResolverWork,
+    progress: &mut WslProbeProgress,
+    check_witness: impl Fn() -> Result<(), String>,
+    mut probe: impl FnMut(Ipv4Addr) -> Result<(Probe, DirectSource), String>,
+) -> Result<Option<WslDnsQualification<'a>>, String> {
+    for ip in candidates {
+        if progress.entries.iter().any(|entry| entry.ip == ip) {
+            continue;
+        }
+        work.remaining(deadline)?;
+        check_witness()?;
+        let (probe, source) = match probe(ip) {
+            Ok((probe, source)) => (probe, Some(source)),
+            Err(error) => (Probe::Failed(error), None),
+        };
+        match &probe {
+            Probe::Failed(error) => progress.failures.push(error.clone()),
+            Probe::Refused => progress.failures.push("WSL DNS candidate refused the target region".into()),
+            Probe::Reachable(_) => {}
+        }
+        work.remaining(deadline)?;
+        check_witness()?;
+        let qualified = work.with_open(|| work.remaining(deadline)
+            .map(|_| apply_probe(&mut progress.entries, ip, &probe, false).usable()))??;
+        if qualified {
+            return Ok(Some(WslDnsQualification {
+                host: host.to_owned(), ip,
+                source: source.ok_or("WSL DNS qualification has no physical source")?,
+                settings_sha256, deadline, work,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn qualification_failure(failures: &[String], boundary: &str) -> String {
+    if failures.is_empty() {
+        boundary.into()
+    } else {
+        format!("{} ({boundary})", failures.join(". "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +469,75 @@ mod tests {
         assert!(other.usable());
         e.apply(&Probe::Reachable(Duration::from_millis(50)));
         assert!(e.usable());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_qualification_rejects_settings_changed_during_probe_and_before_serving() {
+        use std::cell::Cell;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let new_work = || ResolverWork::with_cancellation(
+            std::thread::current(), Arc::new(AtomicBool::new(false)),
+        );
+        let work = new_work();
+        let host = "gate.example";
+        let ip = Ipv4Addr::new(142, 250, 74, 14);
+        let source = DirectSource::fixture(12, Ipv4Addr::new(192, 0, 2, 3));
+        let witness = [1; 32];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let current = Cell::new(true);
+        let check = || if current.get() { Ok(()) } else { Err("fixture settings changed".into()) };
+        let result = qualify_candidates(
+            host, vec![ip], witness, deadline, &work, &mut WslProbeProgress::default(), check,
+            |_| {
+                current.set(false);
+                Ok((Probe::Reachable(Duration::from_millis(5)), source))
+            },
+        );
+        assert_eq!(result.err().unwrap(), "fixture settings changed");
+
+        current.set(true);
+        let qualified = qualify_candidates(
+            host, vec![ip], witness, deadline, &work, &mut WslProbeProgress::default(), check,
+            |_| Ok((Probe::Reachable(Duration::from_millis(5)), source)),
+        ).unwrap().unwrap();
+        assert_eq!(qualified.address_with(host, &work, check).unwrap(), ip);
+        assert_eq!(qualified.source(), source);
+        assert!(qualified.address_with(host, &new_work(), check).is_err());
+        assert!(qualified.address_with("other.example", &work, check).is_err());
+        current.set(false);
+        assert_eq!(qualified.address_with(host, &work, check).unwrap_err(), "fixture settings changed");
+        current.set(true);
+        work.cancel();
+        assert!(qualified.address_with(host, &work, check).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_qualification_keeps_both_probe_failures_when_settings_drift() {
+        use std::cell::Cell;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let work = ResolverWork::with_cancellation(std::thread::current(), Arc::new(AtomicBool::new(false)));
+        let first = Ipv4Addr::new(142, 250, 74, 14);
+        let second = Ipv4Addr::new(142, 250, 74, 15);
+        let current = Cell::new(true);
+        let mut progress = WslProbeProgress::default();
+        let result = qualify_candidates(
+            "gate.example", vec![first, second], [1; 32],
+            Instant::now() + Duration::from_secs(4), &work, &mut progress,
+            || if current.get() { Ok(()) } else { Err("fixture settings drift".into()) },
+            |ip| {
+                if ip == first {
+                    return Err("first probe failed".into());
+                }
+                current.set(false);
+                Err("second probe failed".into())
+            },
+        );
+        let error = qualification_failure(&progress.failures, &result.err().unwrap());
+        assert_eq!(error, "first probe failed. second probe failed (fixture settings drift)");
     }
 
     #[test]

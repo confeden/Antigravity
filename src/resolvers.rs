@@ -11,6 +11,12 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(windows, test))]
+mod owned;
+
+#[cfg(windows)]
+pub(crate) use owned::{genuine_a_owned, qualify_dns_candidates_owned, WslHostnameResolver};
+
 // Choosing an unblock resolver at query time instead of trusting one forever.
 //
 // Why this module exists: on 2026-08-24 xbox-dns.ru silently dropped

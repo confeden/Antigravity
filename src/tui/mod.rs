@@ -34,6 +34,10 @@ use crate::gate;
 use crate::gui::status::{self, Action, Facts, Tone};
 use crate::ops::{self, Cap, Cmd, Event, Level, State, Status, Worker};
 use crate::update::{self, ReleaseInfo};
+#[cfg(windows)]
+use crate::wsl_api::{WslRecoveryAction, WslRecoveryOption, WslRecoveryStatus, WslRegistrationRenewalOutcome, WslStatus};
+#[cfg(not(windows))]
+type WslStatus = ();
 
 /// How many log lines are kept, as in the window.
 const LOG_LIMIT: usize = 400;
@@ -119,7 +123,7 @@ enum Input {
 }
 
 /// One selectable line of the main list.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Row {
     /// The status card's one action, when it has one.
     Action(Action),
@@ -137,6 +141,28 @@ enum Row {
     GroupProxyCopy,
     GroupProxyPaste,
     Report,
+    #[cfg(windows)]
+    WslMaster,
+    #[cfg(windows)]
+    WslDistro(String),
+    #[cfg(windows)]
+    WslRefresh,
+    #[cfg(windows)]
+    WslCheckLocal,
+    #[cfg(windows)]
+    WslApply,
+    #[cfg(windows)]
+    WslCancel,
+    #[cfg(windows)]
+    WslRecoveryInspect,
+    #[cfg(windows)]
+    WslRegistrationRenewal,
+    #[cfg(windows)]
+    WslRecoveryChoice { offer: String, option: String },
+    #[cfg(windows)]
+    WslCancelRecoveryOffer(String),
+    #[cfg(windows)]
+    WslInfo(String),
 }
 
 struct App {
@@ -280,7 +306,7 @@ impl App {
                         status.paid_restart_needed = list;
                     }
                 }
-                Event::Deactivated => self.busy = None,
+                Event::Deactivated { .. } => self.busy = None,
             }
             any = true;
         }
@@ -392,7 +418,7 @@ impl App {
             None => {
                 let at = self.list.selected().unwrap_or(0).min(last);
                 if let Some(r) = rows.get(at) {
-                    self.selected = *r;
+                    self.selected = r.clone();
                 }
                 (at, false)
             }
@@ -401,16 +427,17 @@ impl App {
 
     fn go(&mut self, rows: &[Row], at: usize) {
         if let Some(r) = rows.get(at) {
-            self.selected = *r;
+            self.selected = r.clone();
             self.list.select(Some(at));
         }
     }
 
     fn on_main_key(&mut self, k: KeyEvent) {
-        let rows = self.rows();
+        let wsl = self.wsl_status();
+        let rows = self.rows(wsl.as_ref());
         let last = rows.len().saturating_sub(1);
         let (at, still_there) = self.cursor(&rows);
-        let row = rows.get(at).copied();
+        let row = rows.get(at).cloned();
         // The row that was on screen under the cursor has just gone: a key that
         // acts on a row was aimed at it, not at its replacement.
         let acts_on_row = matches!(
@@ -436,7 +463,7 @@ impl App {
             KeyCode::End => self.go(&rows, last),
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(row) = row {
-                    self.activate(row);
+                    self.activate(row, wsl.as_ref());
                 }
             }
             // Only what the card offers right now, as in the window: «Включить
@@ -468,7 +495,7 @@ impl App {
         false
     }
 
-    fn activate(&mut self, row: Row) {
+    fn activate(&mut self, row: Row, _wsl: Option<&WslStatus>) {
         match row {
             Row::Action(a) => self.act(a),
             Row::Cap(cap) => {
@@ -570,6 +597,53 @@ impl App {
                 })
             }
             Row::Report => self.save_report(),
+            #[cfg(windows)]
+            Row::WslMaster => {
+                if let Ok(wsl) = Self::wsl_options(_wsl) {
+                    let enabled = wsl.preferences.as_ref().is_some_and(|p| p.enabled);
+                    self.worker.send(Cmd::SetWslEnabled(!enabled));
+                }
+            }
+            #[cfg(windows)]
+            Row::WslDistro(name) => {
+                if let Ok(selected) = Self::wsl_distro_selection(_wsl, &name) {
+                    self.worker.send(Cmd::SetWslDistro { name, selected });
+                }
+            }
+            #[cfg(windows)]
+            Row::WslRefresh => {
+                if Self::wsl_idle(_wsl).is_ok() {
+                    self.worker.send(Cmd::RefreshWsl);
+                }
+            }
+            #[cfg(windows)]
+            Row::WslCheckLocal => {
+                if Self::wsl_options(_wsl).is_ok_and(WslStatus::can_check_local) {
+                    self.worker.send(Cmd::CheckWslLocal);
+                }
+            }
+            #[cfg(windows)]
+            Row::WslApply => {
+                if Self::wsl_options(_wsl).is_ok_and(WslStatus::can_apply) {
+                    self.worker.send(Cmd::ApplyWsl);
+                }
+            }
+            #[cfg(windows)]
+            Row::WslCancel => {
+                if _wsl.is_some_and(|wsl| wsl.pending) {
+                    self.worker.send(Cmd::CancelWsl);
+                }
+            }
+            #[cfg(windows)]
+            row @ (Row::WslRecoveryInspect | Row::WslRegistrationRenewal
+            | Row::WslRecoveryChoice { .. }
+            | Row::WslCancelRecoveryOffer(_)) => {
+                if let Some(command) = Self::wsl_recovery_command(&row, _wsl) {
+                    self.worker.send(command);
+                }
+            }
+            #[cfg(windows)]
+            Row::WslInfo(_) => {}
         }
     }
 
@@ -591,9 +665,15 @@ impl App {
             Action::Repair => self.worker.send(Cmd::Repair),
             Action::Elevate => {
                 #[cfg(windows)]
-                if crate::utils::relaunch_elevated_with("--tui") {
-                    self.quit = true;
-                    return;
+                {
+                    if let Err(error) = self.worker.quiesce_wsl() {
+                        self.toast(error);
+                        return;
+                    }
+                    if crate::utils::relaunch_elevated_with("--tui") {
+                        self.quit = true;
+                        return;
+                    }
                 }
                 self.toast("Права администратора не получены.");
             }
@@ -701,7 +781,7 @@ impl App {
     // Rows
     // -----------------------------------------------------------------------
 
-    fn rows(&self) -> Vec<Row> {
+    fn rows(&self, _wsl: Option<&WslStatus>) -> Vec<Row> {
         let mut rows = Vec::new();
         if let Some(a) = self.facts().and_then(|f| status::headline(&f).action) {
             rows.push(Row::Action(a));
@@ -711,6 +791,10 @@ impl App {
         rows.push(Row::Cap(Cap::Watchdog));
         let installs = self.status.as_ref().map_or(0, |s| s.installs.len());
         rows.extend((0..installs).map(Row::Install));
+        #[cfg(windows)]
+        if let Some(wsl) = _wsl {
+            Self::wsl_rows(wsl, &mut rows);
+        }
         rows.push(Row::Advanced);
         if self.advanced {
             rows.push(Row::Cap(Cap::Dns));
@@ -735,8 +819,292 @@ impl App {
         rows
     }
 
+    fn wsl_status(&self) -> Option<WslStatus> {
+        #[cfg(windows)]
+        {
+            self.status
+                .as_ref()
+                .map(|status| self.worker.project_wsl_status(&status.wsl))
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
+    #[cfg(windows)]
+    fn wsl_idle(wsl: Option<&WslStatus>) -> Result<&WslStatus, &'static str> {
+        let wsl = wsl.ok_or("Настройки WSL недоступны.")?;
+        if wsl.pending {
+            return Err("Дождитесь завершения операции WSL.");
+        }
+        if wsl.loading {
+            return Err("Дождитесь обновления списка WSL.");
+        }
+        Ok(wsl)
+    }
+
+    #[cfg(windows)]
+    fn wsl_options(wsl: Option<&WslStatus>) -> Result<&WslStatus, &'static str> {
+        Self::wsl_idle(wsl.filter(|wsl| wsl.show_configuration()))
+    }
+
+    #[cfg(windows)]
+    fn wsl_distro_selection(wsl: Option<&WslStatus>, name: &str) -> Result<bool, &'static str> {
+        let wsl = Self::wsl_options(wsl)?;
+        let distro = wsl
+            .distributions
+            .iter()
+            .find(|distro| distro.name == name)
+            .ok_or("Дистрибутив отсутствует в списке WSL.")?;
+        let selected = !distro.selected;
+        if wsl.can_set_distro(name, selected) {
+            Ok(selected)
+        } else {
+            Err("Чтобы выбрать дистрибутив, включите WSL и обновите список.")
+        }
+    }
+
+    #[cfg(windows)]
+    fn wsl_option_style(available: bool) -> Style {
+        if available {
+            Style::default()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        }
+    }
+
+    #[cfg(windows)]
+    fn wsl_registration_available(wsl: &WslStatus) -> bool {
+        wsl.recovery_available && matches!(&wsl.recovery,
+            WslRecoveryStatus::Idle | WslRecoveryStatus::Finished(_) | WslRecoveryStatus::RegistrationFinished(_))
+    }
+
+    #[cfg(windows)]
+    fn wsl_recovery_offer<'a>(wsl: Option<&'a WslStatus>, offer: &str) -> Option<&'a [WslRecoveryOption]> {
+        match &wsl?.recovery {
+            WslRecoveryStatus::Offer { id, options, .. } if id == offer => Some(options),
+            WslRecoveryStatus::RegistrationOffer { id, options } if id == offer => Some(options),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn wsl_recovery_command(row: &Row, wsl: Option<&WslStatus>) -> Option<Cmd> {
+        match row {
+            Row::WslRecoveryInspect if Self::wsl_idle(wsl).is_ok_and(Self::wsl_registration_available) => {
+                Some(Cmd::InspectWslRecovery)
+            }
+            Row::WslRegistrationRenewal if Self::wsl_idle(wsl).is_ok_and(Self::wsl_registration_available) => {
+                Some(Cmd::InspectWslRegistrationRenewal)
+            }
+            Row::WslRecoveryChoice { offer, option } if Self::wsl_idle(wsl).is_ok() => {
+                let options = Self::wsl_recovery_offer(wsl, offer)?;
+                options.iter().any(|choice| choice.id == *option)
+                    .then(|| Cmd::RecoverWsl { offer: offer.clone(), option: option.clone() })
+            }
+            Row::WslCancelRecoveryOffer(offer) if Self::wsl_recovery_offer(wsl, offer).is_some() => {
+                Some(Cmd::CancelWslRecoveryOffer { offer: offer.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn wsl_recovery_choice_label(options: &[WslRecoveryOption], option: &str) -> Option<String> {
+        let (index, choice) = options.iter().enumerate().find(|(_, choice)| choice.id == option)?;
+        let directory = if choice.saved_directory {
+            "ветка прежнего каталога"
+        } else {
+            "другая проверенная ветка"
+        };
+        Some(if options.len() == 1 {
+            "Подтвердить выбранного поставщика".into()
+        } else {
+            format!("Вариант {} • {directory}", index + 1)
+        })
+    }
+
+    #[cfg(windows)]
+    fn wsl_rows(wsl: &WslStatus, rows: &mut Vec<Row>) {
+        use crate::wsl_api::{RegistrationFreshness, RegistrationState, WslRefreshOutcome};
+
+        let show_configuration = wsl.show_configuration();
+        if show_configuration {
+            rows.push(Row::WslMaster);
+        }
+        if wsl.pending {
+            rows.push(Row::WslInfo(
+                "Операция выполняется или её завершение ещё не подтверждено.".into(),
+            ));
+        }
+        if wsl.loading {
+            rows.push(Row::WslInfo("Поиск дистрибутивов WSL…".into()));
+        }
+        if let Some(error) = &wsl.error {
+            rows.push(Row::WslInfo(format!("WSL: {error}")));
+        } else if !wsl.loading
+            && !wsl.pending
+            && wsl.refresh_result.is_none()
+            && wsl.registration_freshness == RegistrationFreshness::Unobserved
+        {
+            rows.push(Row::WslInfo("Список дистрибутивов WSL ещё не получен.".into()));
+        }
+        if show_configuration {
+            if let Err(reason) = &wsl.local_check_eligibility {
+                rows.push(Row::WslInfo(reason.clone()));
+            }
+        }
+        if wsl.registration_freshness == RegistrationFreshness::Current
+            && wsl.error.is_none()
+            && wsl
+                .distributions
+                .iter()
+                .all(|distro| distro.registration != RegistrationState::Present)
+        {
+            rows.push(Row::WslInfo("Дистрибутивы WSL не найдены".into()));
+        }
+        if let Some(result) = wsl.refresh_result {
+            let outcome = match result.outcome {
+                WslRefreshOutcome::Completed => "завершено",
+                WslRefreshOutcome::Cancelled => "отменено",
+                WslRefreshOutcome::Failed => "не удалось",
+                WslRefreshOutcome::Unconfirmed => "не подтверждено",
+            };
+            rows.push(Row::WslInfo(format!("Обновление списка: {outcome}")));
+        }
+        if show_configuration {
+            rows.extend(
+                wsl.distributions
+                    .iter()
+                    .map(|distro| Row::WslDistro(distro.name.clone())),
+            );
+        } else {
+            rows.extend(wsl.distributions.iter().map(|distro| {
+                let state = match (distro.registration, distro.running) {
+                    (RegistrationState::Unknown, _) => "Список ещё не подтверждён",
+                    (RegistrationState::Absent, _) => "Больше не найден",
+                    (RegistrationState::Present, Some(true)) => "Запущен",
+                    (RegistrationState::Present, Some(false)) => "Остановлен",
+                    (RegistrationState::Present, None) => "Состояние запуска не подтверждено",
+                };
+                Self::wsl_info_row(&distro.name, state, None)
+            }));
+        }
+        rows.extend(
+            wsl.results
+                .iter()
+                .map(|result| Self::wsl_result_row(wsl, result)),
+        );
+        if !wsl.local_check_results.is_empty() {
+            rows.push(Row::WslInfo("Локальное соединение".into()));
+            rows.extend(
+                wsl.local_check_results
+                    .iter()
+                    .map(Self::wsl_local_result_row),
+            );
+        }
+        if wsl.pending {
+            rows.push(Row::WslCancel);
+        }
+        if show_configuration || !wsl.pending {
+            rows.push(Row::WslRefresh);
+        }
+        if show_configuration {
+            rows.push(Row::WslCheckLocal);
+            rows.push(Row::WslApply);
+        }
+
+        match &wsl.recovery {
+            WslRecoveryStatus::Working => {
+                rows.push(Row::WslInfo("Проверка или восстановление WSL…".into()));
+            }
+            WslRecoveryStatus::Offer { id, action, options } => {
+                let question = match action {
+                    WslRecoveryAction::Restore => "Выберите проверенный файл для отката WSL.",
+                    WslRecoveryAction::SettlePending => "Выберите файл для завершения начатого отката WSL.",
+                };
+                rows.push(Row::WslInfo(question.into()));
+                rows.extend(options.iter().map(|option| Row::WslRecoveryChoice {
+                    offer: id.clone(), option: option.id.clone(),
+                }));
+                rows.push(Row::WslCancelRecoveryOffer(id.clone()));
+            }
+            WslRecoveryStatus::RegistrationOffer { id, options } => {
+                rows.push(Row::WslInfo("Выберите проверенного поставщика для восстановления регистрации WSL.".into()));
+                rows.extend(options.iter().map(|option| Row::WslRecoveryChoice {
+                    offer: id.clone(), option: option.id.clone(),
+                }));
+                rows.push(Row::WslCancelRecoveryOffer(id.clone()));
+            }
+            WslRecoveryStatus::RegistrationFinished(outcome) => {
+                rows.push(Row::WslInfo(match outcome {
+                    WslRegistrationRenewalOutcome::Renewed => "Регистрация WSL восстановлена",
+                    WslRegistrationRenewalOutcome::Cancelled => "Восстановление регистрации WSL отменено.",
+                    WslRegistrationRenewalOutcome::CancelledWithCleanupPending => {
+                        "Восстановление регистрации WSL отменено. Очистка ещё не подтверждена."
+                    }
+                    WslRegistrationRenewalOutcome::Failed => "Не удалось восстановить регистрацию WSL.",
+                    WslRegistrationRenewalOutcome::Unconfirmed => "Восстановление регистрации WSL не подтверждено.",
+                    WslRegistrationRenewalOutcome::NewDataStillPresent => {
+                        "Новый файл регистрации WSL остался. Прежняя копия сохранена."
+                    }
+                }.into()));
+            }
+            WslRecoveryStatus::Finished(outcome) => {
+                rows.push(Row::WslInfo(outcome.description().into()));
+                if let Some(facts) = wsl.recovery_facts {
+                    rows.extend(facts.descriptions(*outcome).into_iter().map(Row::WslInfo));
+                }
+            }
+            _ => {}
+        }
+        if Self::wsl_registration_available(wsl) {
+            rows.push(Row::WslRecoveryInspect);
+            rows.push(Row::WslRegistrationRenewal);
+        }
+    }
+
+    #[cfg(windows)]
+    fn wsl_result_row(
+        wsl: &WslStatus,
+        result: &crate::wsl_api::TargetApplyResult,
+    ) -> Row {
+        use crate::wsl_api::WslTargetState;
+
+        let state = match result.state {
+            WslTargetState::Unconfirmed => "Не подтверждено",
+            WslTargetState::NotApplied => "Не применено",
+            WslTargetState::Preparing => "Подготовка",
+            WslTargetState::ReadyToOpen => "Подготовка завершена",
+            WslTargetState::Blocked => "Заблокировано",
+            WslTargetState::Pending => "Требуется восстановление",
+            WslTargetState::Failed => "Ошибка",
+            WslTargetState::Cancelled => "Отменено",
+        };
+        Self::wsl_info_row(&result.name, state, wsl.apply_result_detail(result))
+    }
+
+    #[cfg(windows)]
+    fn wsl_local_result_row(result: &crate::wsl_api::WslLocalCheckResult) -> Row {
+        use crate::wsl_api::WslLocalCheckState;
+
+        let state = match result.state {
+            WslLocalCheckState::Pending => "Выполняется",
+            WslLocalCheckState::Verified => "Подтверждено",
+            WslLocalCheckState::Failed => "Ошибка",
+            WslLocalCheckState::Cancelled => "Отменено",
+            WslLocalCheckState::Unconfirmed => "Не подтверждено",
+        };
+        Self::wsl_info_row(&result.name, state, result.detail.as_deref())
+    }
+
+    #[cfg(windows)]
+    fn wsl_info_row(name: &str, state: &str, detail: Option<&str>) -> Row {
+        let detail = detail.map(|detail| format!(": {detail}")).unwrap_or_default();
+        Row::WslInfo(format!("{name}: {state}{detail}"))
+    }
+
     /// What the selected row does, for the line under the list.
-    fn row_hint(&self, row: Row) -> String {
+    fn row_hint(&self, row: Row, _wsl: Option<&WslStatus>) -> String {
         match row {
             Row::Action(a) => format!("Enter — {}.", a.label()),
             Row::Cap(cap) => status::switch_text(cap).1.to_string(),
@@ -770,10 +1138,38 @@ impl App {
             Row::Report => {
                 "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом для группы.".into()
             }
+            #[cfg(windows)]
+            Row::WslMaster => Self::wsl_options(_wsl)
+                .err()
+                .unwrap_or("Пробел — изменить выбор. Применение выполняется отдельно.")
+                .into(),
+            #[cfg(windows)]
+            Row::WslDistro(name) => Self::wsl_distro_selection(_wsl, &name)
+                .err()
+                .unwrap_or("Пробел — изменить выбор. Применение выполняется отдельно.")
+                .into(),
+            #[cfg(windows)]
+            Row::WslRefresh => Self::wsl_idle(_wsl)
+                .err()
+                .unwrap_or("Enter — обновить список дистрибутивов.")
+                .into(),
+            #[cfg(windows)]
+            Row::WslCheckLocal => _wsl
+                .and_then(|wsl| wsl.local_check_eligibility.as_ref().err().cloned())
+                .unwrap_or_else(|| "Enter — проверить локальное соединение WSL.".into()),
+            #[cfg(windows)]
+            Row::WslApply => _wsl
+                .and_then(|wsl| wsl.apply_eligibility.as_ref().err().cloned())
+                .unwrap_or_else(|| "Enter — применить изменения WSL.".into()),
+            #[cfg(windows)]
+            Row::WslCancel => "Enter — отменить выполнение.".into(),
+            #[cfg(windows)]
+            Row::WslRecoveryInspect | Row::WslRegistrationRenewal | Row::WslRecoveryChoice { .. }
+            | Row::WslCancelRecoveryOffer(_) | Row::WslInfo(_) => String::new(),
         }
     }
 
-    fn row_item(&self, row: Row, width: u16) -> ListItem<'static> {
+    fn row_item(&self, row: Row, width: u16, _wsl: Option<&WslStatus>) -> ListItem<'static> {
         let busy = self.busy.is_some();
         match row {
             Row::Action(a) => ListItem::new(Line::from(vec![
@@ -907,6 +1303,69 @@ impl App {
                 Span::styled("⎘ ", Style::new().fg(Color::Cyan)),
                 Span::raw("Сохранить отчёт"),
             ])),
+            #[cfg(windows)]
+            Row::WslMaster => {
+                let enabled = _wsl
+                    .and_then(|wsl| wsl.preferences.as_ref())
+                    .is_some_and(|p| p.enabled);
+                ListItem::new(format!("[{}] применить и для WSL", if enabled { "x" } else { " " }))
+                    .style(Self::wsl_option_style(Self::wsl_options(_wsl).is_ok()))
+            }
+            #[cfg(windows)]
+            Row::WslDistro(name) => {
+                use crate::wsl_api::RegistrationState;
+
+                let distro = _wsl
+                    .and_then(|wsl| wsl.distributions.iter().find(|distro| distro.name == name));
+                let selected = distro.is_some_and(|distro| distro.selected);
+                let suffix = match distro {
+                    Some(distro) if distro.registration == RegistrationState::Absent => " — больше не найден",
+                    Some(distro) if distro.registration == RegistrationState::Unknown => " — список не подтверждён",
+                    Some(distro) if distro.running == Some(false) => " — остановлен",
+                    _ => "",
+                };
+                ListItem::new(format!("  [{}] {name}{suffix}", if selected { "x" } else { " " }))
+                    .style(Self::wsl_option_style(Self::wsl_distro_selection(_wsl, &name).is_ok()))
+            }
+            #[cfg(windows)]
+            Row::WslRefresh => ListItem::new("  Обновить список WSL")
+                .style(Self::wsl_option_style(Self::wsl_idle(_wsl).is_ok())),
+            #[cfg(windows)]
+            Row::WslCheckLocal => {
+                let available = Self::wsl_options(_wsl).is_ok_and(WslStatus::can_check_local);
+                ListItem::new("  Проверить локальное соединение")
+                    .style(Self::wsl_option_style(available))
+            }
+            #[cfg(windows)]
+            Row::WslApply => {
+                let available = Self::wsl_options(_wsl).is_ok_and(WslStatus::can_apply);
+                ListItem::new("  Применить WSL").style(Self::wsl_option_style(available))
+            }
+            #[cfg(windows)]
+            Row::WslCancel => ListItem::new("  Отменить WSL"),
+            #[cfg(windows)]
+            Row::WslRecoveryInspect => ListItem::new("  Проверить восстановление WSL")
+                .style(Self::wsl_option_style(
+                    Self::wsl_recovery_command(&Row::WslRecoveryInspect, _wsl).is_some(),
+                )),
+            #[cfg(windows)]
+            Row::WslRegistrationRenewal => ListItem::new("  Восстановить регистрацию WSL")
+                .style(Self::wsl_option_style(
+                    Self::wsl_recovery_command(&Row::WslRegistrationRenewal, _wsl).is_some(),
+                )),
+            #[cfg(windows)]
+            Row::WslRecoveryChoice { offer, option } => {
+                let caption = Self::wsl_recovery_offer(_wsl, &offer)
+                    .and_then(|options| Self::wsl_recovery_choice_label(options, &option));
+                let available = caption.is_some() && Self::wsl_idle(_wsl).is_ok();
+                let caption = caption.unwrap_or_else(|| "Выбор устарел. Проверьте варианты снова.".into());
+                ListItem::new(format!("  {caption}")).style(Self::wsl_option_style(available))
+            }
+            #[cfg(windows)]
+            Row::WslCancelRecoveryOffer(offer) => ListItem::new("  Отменить выбор")
+                .style(Self::wsl_option_style(Self::wsl_recovery_offer(_wsl, &offer).is_some())),
+            #[cfg(windows)]
+            Row::WslInfo(text) => ListItem::new(format!("  {text}")),
         }
     }
 
@@ -988,17 +1447,23 @@ impl App {
             );
         }
 
-        let rows = self.rows();
+        let wsl = self.wsl_status();
+        let rows = self.rows(wsl.as_ref());
         let (at, _) = self.cursor(&rows);
         self.list.select(Some(at));
-        let items: Vec<ListItem> = rows.iter().map(|r| self.row_item(*r, list.width)).collect();
+        let items: Vec<ListItem> = rows
+            .iter()
+            .map(|r| self.row_item(r.clone(), list.width, wsl.as_ref()))
+            .collect();
         let list_widget = List::new(items)
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
             .highlight_symbol("› ");
         f.render_stateful_widget(list_widget, list, &mut self.list);
 
-        let selected = self.list.selected().and_then(|i| rows.get(i).copied());
-        let hint_text = selected.map(|r| self.row_hint(r)).unwrap_or_default();
+        let selected = self.list.selected().and_then(|i| rows.get(i).cloned());
+        let hint_text = selected
+            .map(|r| self.row_hint(r, wsl.as_ref()))
+            .unwrap_or_default();
         f.render_widget(
             Paragraph::new(hint_text)
                 .style(Style::new().fg(Color::DarkGray))
@@ -1390,6 +1855,202 @@ mod console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_refresh_is_available_without_configuration_and_queued_refresh_offers_cancel() {
+        use crate::wsl_api::{RegistrationFreshness, WslRefreshOutcome, WslRefreshResult};
+
+        let (worker, _commands) = crate::ops::test_worker();
+        let snapshot = WslStatus::default();
+        let mut rows = Vec::new();
+        App::wsl_rows(&snapshot, &mut rows);
+        assert!(rows == [
+            Row::WslInfo("Список дистрибутивов WSL ещё не получен.".into()),
+            Row::WslRefresh,
+        ]);
+        assert!(App::wsl_idle(Some(&snapshot)).is_ok());
+        assert!(!rows.contains(&Row::WslMaster));
+        assert!(!rows.contains(&Row::WslCancel));
+
+        worker.send(Cmd::RefreshWsl);
+        let queued = worker.project_wsl_status(&snapshot);
+        rows.clear();
+        App::wsl_rows(&queued, &mut rows);
+        assert!(rows.contains(&Row::WslCancel));
+        assert!(!rows.contains(&Row::WslRefresh));
+        assert!(App::wsl_idle(Some(&queued)).is_err());
+
+        for attempt in [1, 3] {
+            let completed = WslStatus {
+                registration_freshness: RegistrationFreshness::Current,
+                refresh_result: Some(WslRefreshResult { attempt, outcome: WslRefreshOutcome::Completed }),
+                ..WslStatus::default()
+            };
+            rows.clear();
+            App::wsl_rows(&completed, &mut rows);
+            assert!(rows == [
+                Row::WslInfo("Дистрибутивы WSL не найдены".into()),
+                Row::WslInfo("Обновление списка: завершено".into()),
+                Row::WslRefresh,
+            ]);
+        }
+
+        let earlier_eligible = WslStatus {
+            desktop_target: crate::wsl_api::DesktopDiscovery::Present,
+            preferences: Some(crate::wsl_api::WslPreferences { enabled: true, distros: vec!["fixture".into()] }),
+            local_check_eligibility: Ok(()),
+            apply_eligibility: Ok(()),
+            ..snapshot
+        };
+        assert!(App::wsl_options(Some(&earlier_eligible)).is_ok_and(WslStatus::can_check_local));
+        assert!(App::wsl_options(Some(&earlier_eligible)).is_ok_and(WslStatus::can_apply));
+        let queued = worker.project_wsl_status(&earlier_eligible);
+        assert!(!App::wsl_options(Some(&queued)).is_ok_and(WslStatus::can_check_local));
+        assert!(!App::wsl_options(Some(&queued)).is_ok_and(WslStatus::can_apply));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_registration_renewal_uses_existing_worker_and_pending_cancel() {
+        let (worker, commands) = crate::ops::test_worker();
+        let snapshot = WslStatus { recovery_available: true, ..WslStatus::default() };
+        let mut rows = Vec::new();
+        App::wsl_rows(&snapshot, &mut rows);
+        assert!(rows.last() == Some(&Row::WslRegistrationRenewal));
+        worker.send(App::wsl_recovery_command(&Row::WslRegistrationRenewal, Some(&snapshot)).unwrap());
+
+        let pending = worker.project_wsl_status(&snapshot);
+        rows.clear();
+        App::wsl_rows(&pending, &mut rows);
+        assert!(rows.contains(&Row::WslCancel));
+        assert!(!rows.contains(&Row::WslRegistrationRenewal));
+        assert!(App::wsl_recovery_command(&Row::WslRegistrationRenewal, Some(&pending)).is_none());
+        worker.send(Cmd::CancelWsl);
+        assert!(matches!(commands.try_recv(), Ok(Cmd::InspectWslRegistrationRenewal)));
+        assert!(matches!(commands.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_registration_offer_rows_keep_current_choice_and_cancel_ids() {
+        let (_worker, commands) = crate::ops::test_worker();
+        let first = WslRecoveryOption { id: "first".into(), saved_directory: true };
+        let second = WslRecoveryOption { id: "second".into(), saved_directory: false };
+        let offer = |id: &str, options| WslStatus {
+            recovery: WslRecoveryStatus::RegistrationOffer { id: id.into(), options },
+            ..WslStatus::default()
+        };
+        let selected = Row::WslRecoveryChoice { offer: "offer".into(), option: "second".into() };
+        let cancel = Row::WslCancelRecoveryOffer("offer".into());
+        let initial = offer("offer", vec![first.clone(), second.clone()]);
+        let mut rows = Vec::new();
+        App::wsl_rows(&initial, &mut rows);
+        let previous_position = rows.iter().position(|row| row == &selected).unwrap();
+        assert!(rows.last() == Some(&cancel));
+        let current = offer("offer", vec![second, first]);
+        rows.clear();
+        App::wsl_rows(&current, &mut rows);
+        assert_eq!(rows.iter().position(|row| row == &selected), Some(previous_position - 1));
+        let options = App::wsl_recovery_offer(Some(&current), "offer").unwrap();
+        assert_eq!(App::wsl_recovery_choice_label(options, "second").as_deref(),
+            Some("Вариант 1 • другая проверенная ветка"));
+        assert!(matches!(App::wsl_recovery_command(&selected, Some(&current)),
+            Some(Cmd::RecoverWsl { offer, option }) if offer == "offer" && option == "second"));
+        assert!(matches!(App::wsl_recovery_command(&cancel, Some(&current)),
+            Some(Cmd::CancelWslRecoveryOffer { offer }) if offer == "offer"));
+        let replaced = offer("new-offer", options.to_vec());
+        assert!(App::wsl_recovery_command(&selected, Some(&replaced)).is_none());
+        assert!(App::wsl_recovery_command(&cancel, Some(&replaced)).is_none());
+        assert!(matches!(commands.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_terminal_offers_the_existing_archive_recovery_flow() {
+        use crate::wsl_api::{WslRecoveryAction, WslRecoveryOutcome};
+
+        let idle = WslStatus { recovery_available: true, ..WslStatus::default() };
+        let mut rows = Vec::new();
+        App::wsl_rows(&idle, &mut rows);
+        assert!(rows.iter().any(|row| matches!(
+            App::wsl_recovery_command(row, Some(&idle)), Some(Cmd::InspectWslRecovery)
+        )));
+
+        for action in [WslRecoveryAction::Restore, WslRecoveryAction::SettlePending] {
+            let offer = WslStatus {
+                recovery_available: true,
+                recovery: WslRecoveryStatus::Offer {
+                    id: "fixture-offer".into(), action,
+                    options: vec![WslRecoveryOption { id: "fixture-option".into(), saved_directory: true }],
+                },
+                ..WslStatus::default()
+            };
+            rows.clear();
+            App::wsl_rows(&offer, &mut rows);
+            assert!(rows.iter().any(|row| matches!(
+                App::wsl_recovery_command(row, Some(&offer)),
+                Some(Cmd::RecoverWsl { offer, option }) if offer == "fixture-offer" && option == "fixture-option"
+            )));
+            assert!(rows.iter().any(|row| matches!(
+                App::wsl_recovery_command(row, Some(&offer)),
+                Some(Cmd::CancelWslRecoveryOffer { offer }) if offer == "fixture-offer"
+            )));
+        }
+
+        let finished = WslStatus {
+            recovery: WslRecoveryStatus::Finished(WslRecoveryOutcome::Restored),
+            ..WslStatus::default()
+        };
+        rows.clear();
+        App::wsl_rows(&finished, &mut rows);
+        assert!(rows.contains(&Row::WslInfo(
+            "Исходный архив Desktop восстановлен. Сохранённые данные WSL сохранены.".into()
+        )));
+
+        let partial = WslStatus {
+            recovery: WslRecoveryStatus::Finished(WslRecoveryOutcome::Partial),
+            recovery_facts: Some(crate::wsl_api::WslRecoveryFacts {
+                gateway: Some(crate::wsl_api::WslRecoveryGateway::CompletedCalls(1)),
+                archive: Some(crate::wsl_api::WslRecoveryArchive {
+                    native_call: crate::wsl_api::WslRecoveryNativeCall::ReturnedFailure, restored: false,
+                }),
+                readback: Some(crate::wsl_api::WslRecoveryReadback::Unconfirmed),
+            }),
+            ..WslStatus::default()
+        };
+        rows.clear();
+        App::wsl_rows(&partial, &mut rows);
+        assert!(rows.contains(&Row::WslInfo("Часть отката подтверждена. Архив ещё требует проверки.".into())));
+        assert!(rows.contains(&Row::WslInfo("Получены квитанции вызовов удаления правил: 1.".into())));
+        assert!(rows.contains(&Row::WslInfo("Вызов замены архива вернул ошибку.".into())));
+        assert!(rows.contains(&Row::WslInfo("Повторная проверка состояния не подтверждена.".into())));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_registration_results_show_existing_safe_messages_without_apply() {
+        use WslRegistrationRenewalOutcome::*;
+        let (_worker, commands) = crate::ops::test_worker();
+        for (outcome, text) in [
+            (Renewed, "Регистрация WSL восстановлена"),
+            (Cancelled, "Восстановление регистрации WSL отменено."),
+            (CancelledWithCleanupPending, "Восстановление регистрации WSL отменено. Очистка ещё не подтверждена."),
+            (Failed, "Не удалось восстановить регистрацию WSL."),
+            (Unconfirmed, "Восстановление регистрации WSL не подтверждено."),
+            (NewDataStillPresent, "Новый файл регистрации WSL остался. Прежняя копия сохранена."),
+        ] {
+            let status = WslStatus {
+                recovery: WslRecoveryStatus::RegistrationFinished(outcome),
+                ..WslStatus::default()
+            };
+            let mut rows = Vec::new();
+            App::wsl_rows(&status, &mut rows);
+            assert!(rows.last() == Some(&Row::WslInfo(text.into())));
+            assert!(rows.iter().all(|row| App::wsl_recovery_command(row, Some(&status)).is_none()));
+        }
+        assert!(matches!(commands.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    }
 
     #[test]
     fn base64_matches_the_standard_alphabet_and_padding() {

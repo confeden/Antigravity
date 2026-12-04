@@ -326,7 +326,7 @@ pub fn available() -> bool {
     configured().is_some() && OWN.usable()
 }
 
-fn basic(auth: &str) -> String {
+pub(crate) fn basic(auth: &str) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let data = auth.as_bytes();
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -358,12 +358,19 @@ fn connect_within_budget(host: &str, port: u16, deadline: Instant) -> Result<Tcp
         .to_socket_addrs()
         .map_err(|e| format!("адрес не разрешается: {}", e))?
         .collect();
+    connect_proxy_addresses(addrs, || Ok(deadline.saturating_duration_since(Instant::now())))
+}
+
+fn connect_proxy_addresses(
+    addrs: Vec<std::net::SocketAddr>,
+    mut remaining: impl FnMut() -> Result<Duration, String>,
+) -> Result<TcpStream, String> {
     if addrs.is_empty() {
         return Err("адрес не разрешается".to_string());
     }
     let mut last = String::from("время вышло");
     for addr in addrs {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = remaining()?;
         if left.is_zero() {
             break;
         }
@@ -408,9 +415,46 @@ pub fn open(up: &Upstream, host: &str, port: u16, budget: Duration) -> Result<Tc
     // proxy is handed Google's address instead of the name; the client's own
     // TLS still names the host, so nothing else changes.
     let target = crate::proxy::connect_target(up.host.as_str(), host);
-    let host = target.as_str();
+    exchange_connect(&mut sock, &target, port, up.auth.as_deref(), deadline, false)?;
+    release_connect_timeouts(&sock);
+    Ok(sock)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_wsl(
+    up: &Upstream,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<TcpStream, String> {
+    use std::sync::atomic::Ordering;
+    let addresses = crate::net::resolve_system_hostname_until(&up.host, up.port, deadline, || {
+        cancelled.load(Ordering::Acquire)
+    }).map_err(|error| format!("адрес не разрешается: {error}"))?;
+    let sock = connect_proxy_addresses(addresses, || {
+        wsl_time_left(deadline, cancelled).map_err(|e| e.to_string())
+    })?;
+    let target = crate::proxy::connect_target_wsl(&up.host, host, deadline, cancelled)?;
+    exchange_connect(
+        &mut WslDeadlineSocket::new(&sock, deadline, cancelled), &target, port,
+        up.auth.as_deref(), deadline, true,
+    )?;
+    wsl_time_left(deadline, cancelled).map_err(|e| e.to_string())?;
+    release_connect_timeouts(&sock);
+    Ok(sock)
+}
+
+fn exchange_connect(
+    sock: &mut (impl Read + Write),
+    host: &str,
+    port: u16,
+    auth: Option<&str>,
+    deadline: Instant,
+    strict_status: bool,
+) -> Result<(), String> {
     let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
-    if let Some(a) = &up.auth {
+    if let Some(a) = auth {
         req.push_str(&format!("Proxy-Authorization: Basic {}\r\n", basic(a)));
     }
     req.push_str("\r\n");
@@ -425,7 +469,7 @@ pub fn open(up: &Upstream, host: &str, port: u16, budget: Duration) -> Result<Tc
         }
         // The socket timeout bounds one `read`; this bounds the loop, so a proxy
         // dribbling a byte at a time cannot outlast the budget by repeating.
-        if left().is_zero() {
+        if deadline <= Instant::now() {
             return Err("прокси не ответил вовремя".to_string());
         }
         match sock.read(&mut byte) {
@@ -446,33 +490,45 @@ pub fn open(up: &Upstream, host: &str, port: u16, budget: Duration) -> Result<Tc
             Err(e) => return Err(format!("нет ответа: {}", e)),
         }
     }
-    let status = String::from_utf8_lossy(&head)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
+    check_connect_status(&head, host, strict_status)
+}
+
+fn check_connect_status(head: &[u8], host: &str, strict: bool) -> Result<(), String> {
+    let status = crate::connect_wire::response_view(head);
+    let matches = |code, legacy| {
+        if strict { status.status == Some(code) } else { status.first_line.contains(legacy) }
+    };
     // Not `starts_with("HTTP/1.1 200")`: a CONNECT proxy is free to answer on
     // HTTP/1.0, and tinyproxy - which is what the built-in exits run - does.
-    if !status.contains(" 200") {
+    if !matches(200, " 200") {
         // Two statuses are worth naming, because neither is an outage and neither
         // fixes itself however long the route is benched: 407 is a credential
         // problem, and 403 means this proxy filters by destination and does not
         // carry the host we asked for.
-        if status.contains(" 407") {
+        if matches(407, " 407") {
             return Err("прокси требует логин и пароль".to_string());
         }
-        if status.contains(" 403") {
+        if matches(403, " 403") {
             return Err(format!("прокси не пропускает этот хост: {}", host));
         }
-        return Err(format!("прокси отказал: {}", status));
+        if strict {
+            return Err(status.status.map_or_else(
+                || "прокси вернул недопустимую строку статуса CONNECT".to_string(),
+                |code| format!("прокси отказал: HTTP {code}"),
+            ));
+        }
+        return Err(format!("прокси отказал: {}", status.first_line));
     }
+    Ok(())
+}
+
+fn release_connect_timeouts(sock: &TcpStream) {
     // The budgets above bounded reaching the proxy and reading its answer. They
     // are mine, not the caller's, so the socket goes back clean - a caller that
     // wants one of its own (`probe`, `exit_info`) sets it immediately, and a
     // tunnel wants none (see `proxy::splice`, and I37).
     sock.set_read_timeout(None).ok();
     sock.set_write_timeout(None).ok();
-    Ok(sock)
 }
 
 /// A full request through the proxy: TLS to Google inside the tunnel, and an
@@ -552,6 +608,7 @@ pub fn exit_info(up: &Upstream) -> Option<(String, String)> {
 /// blocked region would keep taking traffic and keep failing inside the client's
 /// own TLS, where none of it is visible to us.
 const TRACE_HOSTS: &[&str] = &["www.cloudflare.com", "chatgpt.com", "claude.ai"];
+const TRACE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn trace_through(up: &Upstream, host: &'static str) -> Option<(String, String)> {
     let mut sock = open(up, host, 443, PROBE_OPEN_BUDGET).ok()?;
@@ -608,7 +665,7 @@ fn trace_direct(host: &'static str) -> Option<(String, String)> {
     let addrs: Vec<_> = (host, 443u16).to_socket_addrs().ok()?.collect();
     let mut sock = None;
     for addr in addrs {
-        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, TRACE_CONNECT_TIMEOUT) {
             sock = Some(s);
             break;
         }
@@ -616,9 +673,14 @@ fn trace_direct(host: &'static str) -> Option<(String, String)> {
     let mut sock = sock?;
     sock.set_read_timeout(Some(PROBE_BUDGET)).ok();
     sock.set_write_timeout(Some(PROBE_BUDGET)).ok();
+    let body = direct_trace_response(&mut sock, host)?;
+    trace_fields(&body)
+}
+
+fn direct_trace_response(sock: &mut (impl Read + Write), host: &'static str) -> Option<Vec<u8>> {
     let name = ServerName::try_from(host).ok()?;
     let mut tls = ClientConnection::new(crate::proxy::probe_config(), name).ok()?;
-    let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+    let mut stream = rustls::Stream::new(&mut tls, sock);
     stream
         .write_all(
             format!(
@@ -639,13 +701,136 @@ fn trace_direct(host: &'static str) -> Option<(String, String)> {
             break;
         }
     }
-    let text = String::from_utf8_lossy(&body);
+    Some(body)
+}
+
+fn trace_fields(body: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(body);
     let field = |name: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(name).map(|v| v.trim().to_string()))
             .filter(|v| !v.is_empty())
     };
     Some((field("ip=")?, field("loc=")?))
+}
+
+/// The machine-exit observer for the WSL route. A result is bound to the
+/// interface and IPv4 source the actual HTTPS socket used.
+#[cfg(windows)]
+pub(crate) fn machine_exit_on_tunnel(
+    egress: &crate::windows_coordinator::TunnelEgress,
+    deadline: Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
+    checks: &crate::proxy::route_session::DirectChecks<'_>,
+) -> Option<(crate::windows_coordinator::TunnelSource, String)> {
+    for host in TRACE_HOSTS {
+        wsl_time_left(deadline, cancelled).ok()?;
+        let Ok(addresses) = crate::resolvers::genuine_a_owned(host, deadline, || {
+            cancelled.load(std::sync::atomic::Ordering::Acquire)
+        }) else {
+            continue;
+        };
+        for addr in addresses {
+            let Some(index) = egress.route_to(addr) else { continue };
+            let budget = wsl_time_left(deadline, cancelled).ok()?.min(TRACE_CONNECT_TIMEOUT);
+            let literal = (addr, 443).into();
+            let Some(sock) = open_trace_candidate(
+                literal, checks, |addr| TcpStream::connect_timeout(&addr, budget),
+                TcpStream::peer_addr,
+            ) else {
+                continue;
+            };
+            let Some(source) = egress.source_for_socket(&sock).filter(|source| source.interface == index)
+                else { continue };
+            let response = direct_trace_response(&mut WslDeadlineSocket::new(&sock, deadline, cancelled), host);
+            wsl_time_left(deadline, cancelled).ok()?;
+            if egress.source_for_socket(&sock) == Some(source) {
+                if let Some(country) = response.as_deref().and_then(tunnel_trace_country) {
+                    return Some((source, country));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn open_trace_candidate<S>(
+    literal: std::net::SocketAddr,
+    checks: &crate::proxy::route_session::DirectChecks<'_>,
+    dial: impl FnOnce(std::net::SocketAddr) -> std::io::Result<S>,
+    peer: impl FnOnce(&S) -> std::io::Result<std::net::SocketAddr>,
+) -> Option<S> {
+    if !(checks.address)(literal) {
+        return None;
+    }
+    let socket = dial(literal).ok()?;
+    (checks.peer)(literal, peer(&socket).ok()?).then_some(socket)
+}
+
+#[cfg(windows)]
+fn tunnel_trace_country(response: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(response).ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let mut status = head.lines().next()?.split_ascii_whitespace();
+    if !status.next()?.starts_with("HTTP/1.") || status.next() != Some("200") {
+        return None;
+    }
+    let (ip, country) = trace_fields(body.as_bytes())?;
+    let _: std::net::IpAddr = ip.parse().ok()?;
+    (country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic())
+        && !country.eq_ignore_ascii_case("xx")).then_some(country)
+}
+
+#[cfg(windows)]
+fn wsl_time_left(
+    deadline: Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Duration> {
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(std::io::ErrorKind::ConnectionAborted.into());
+    }
+    deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+        .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+}
+
+#[cfg(windows)]
+pub(crate) struct WslDeadlineSocket<'a> {
+    socket: &'a TcpStream,
+    deadline: Instant,
+    cancelled: &'a std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+impl<'a> WslDeadlineSocket<'a> {
+    pub(crate) fn new(
+        socket: &'a TcpStream,
+        deadline: Instant,
+        cancelled: &'a std::sync::atomic::AtomicBool,
+    ) -> Self {
+        Self { socket, deadline, cancelled }
+    }
+}
+
+#[cfg(windows)]
+impl Read for WslDeadlineSocket<'_> {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        self.socket.set_read_timeout(Some(wsl_time_left(self.deadline, self.cancelled)?))?;
+        self.socket.read(data)
+    }
+}
+
+#[cfg(windows)]
+impl Write for WslDeadlineSocket<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.socket.set_write_timeout(Some(wsl_time_left(self.deadline, self.cancelled)?))?;
+        self.socket.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        wsl_time_left(self.deadline, self.cancelled)?;
+        self.socket.flush()
+    }
 }
 
 /// Regions where a proxy is pointless, because they are the ones being blocked.
@@ -664,6 +849,77 @@ pub fn region_is_blocked(loc: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_own_proxy_requires_an_exact_200_status() {
+        let misleading = b"HTTP/1.1 407 Authentication Required (not 200)\r\n\r\n";
+        assert!(check_connect_status(misleading, "example.test", false).is_ok());
+        assert_eq!(
+            check_connect_status(misleading, "example.test", true).unwrap_err(),
+            "прокси требует логин и пароль"
+        );
+        assert!(check_connect_status(b"HTTP/1.0 200 OK\r\n\r\n", "example.test", true).is_ok());
+        assert!(check_connect_status(b"HTTP/1.1 2000 OK\r\n\r\n", "example.test", true).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_own_proxy_refuses_an_expired_or_cancelled_lookup_before_dial() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let proxy = parse("proxy.test:8080").unwrap();
+        let cancelled = AtomicBool::new(false);
+        let expired = Instant::now();
+        assert!(open_wsl(&proxy, "example.test", 443, expired, &cancelled)
+            .unwrap_err().contains("lookup deadline elapsed"));
+        cancelled.store(true, Ordering::Release);
+        assert!(open_wsl(&proxy, "example.test", 443, expired + LIVE_OPEN_BUDGET, &cancelled)
+            .unwrap_err().contains("lookup cancelled"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_vpn_trace_rejects_special_use_candidates_before_any_dial() {
+        use crate::proxy::route_session::DirectChecks;
+        use crate::wsl_direct_policy_binding::BoundPublicV1;
+        use std::net::SocketAddr;
+
+        let policy = BoundPublicV1::bundled().unwrap();
+        let address = |literal| policy.check(literal).is_ok();
+        let peer = |literal, actual| literal == actual && address(actual);
+        let checks = DirectChecks { address: &address, peer: &peer };
+        for denied in ["127.0.0.1:443", "169.254.169.254:443", "[::1]:443"] {
+            let result = open_trace_candidate::<SocketAddr>(
+                denied.parse().unwrap(), &checks,
+                |_| panic!("a denied trace address was dialed"),
+                |_| panic!("a denied trace peer was observed"),
+            );
+            assert!(result.is_none());
+        }
+        let allowed = "8.8.8.8:443".parse::<SocketAddr>().unwrap();
+        assert_eq!(open_trace_candidate(allowed, &checks, Ok, |peer| Ok(*peer)), Some(allowed));
+        assert!(open_trace_candidate(allowed, &checks, Ok, |_| Ok("8.8.4.4:443".parse().unwrap())).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vpn_exit_trace_requires_an_affirmative_http_reply_with_a_known_country() {
+        let response = |status, ip, country| {
+            format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\nip={ip}\nloc={country}\n")
+        };
+        let country = |text: String| tunnel_trace_country(text.as_bytes());
+        assert_eq!(country(response("200 OK", "192.0.2.132", "NL")).as_deref(), Some("NL"));
+        assert!(region_is_blocked(&country(response("200 OK", "192.0.2.132", "RU")).unwrap()));
+        for bad in [
+            response("503 Unavailable", "192.0.2.132", "NL"),
+            response("200 OK", "unknown", "NL"),
+            response("200 OK", "192.0.2.132", "XX"),
+            response("200 OK", "192.0.2.132", "T1"),
+            response("200 OK", "192.0.2.132", ""),
+        ] {
+            assert!(country(bad).is_none());
+        }
+    }
 
     /// Live: the P16 primitive reaches Cloudflare directly and reads the exit
     /// country. Ignored (needs the network); the point is that the direct

@@ -538,6 +538,152 @@ pub fn query_raw_via(
     }
 }
 
+/// Absolute window for a caller-owned DNS exchange. A blocking syscall may
+/// run until its remaining timeout, and completion is checked again on return.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+pub(crate) struct OwnedDnsIo<'a> {
+    deadline: Instant,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+#[cfg(any(windows, test))]
+impl<'a> OwnedDnsIo<'a> {
+    pub(crate) fn new(deadline: Instant, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self { deadline, cancelled }
+    }
+
+    pub(crate) fn clipped(self, limit: Duration) -> Self {
+        Self { deadline: self.deadline.min(Instant::now() + limit), ..self }
+    }
+
+    pub(crate) fn deadline(self) -> Instant {
+        self.deadline
+    }
+
+    pub(crate) fn remaining(self) -> std::io::Result<Duration> {
+        owned_remaining_at(self.deadline, (self.cancelled)(), Instant::now())
+    }
+
+    pub(crate) fn finish<T>(self, outcome: Result<T, String>) -> Result<T, String> {
+        finish_owned_io(outcome, self.remaining())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn owned_remaining_at(deadline: Instant, cancelled: bool, now: Instant) -> std::io::Result<Duration> {
+    use std::io::{Error, ErrorKind};
+    if cancelled {
+        // Interrupted is retryable in both rustls and std::io helpers.
+        return Err(Error::new(ErrorKind::ConnectionAborted, "WSL DNS query cancelled"));
+    }
+    deadline.checked_duration_since(now).filter(|left| !left.is_zero())
+        .ok_or_else(|| Error::new(ErrorKind::TimedOut, "WSL DNS query deadline expired"))
+}
+
+#[cfg(any(windows, test))]
+fn finish_owned_io<T>(outcome: Result<T, String>, remaining: std::io::Result<Duration>) -> Result<T, String> {
+    match (outcome, remaining) {
+        (outcome, Ok(_)) => outcome,
+        (Ok(_), Err(boundary)) => Err(boundary.to_string()),
+        (Err(error), Err(boundary)) => Err(format!("{error} ({boundary})")),
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn query_raw_owned(
+    packet: &[u8],
+    server: Ipv4Addr,
+    if_index: u32,
+    window: OwnedDnsIo<'_>,
+) -> Result<Vec<u8>, String> {
+    window.remaining().map_err(|error| error.to_string())?;
+    let sock = UdpSocket::bind(("0.0.0.0", 0)).map_err(|error| error.to_string());
+    let sock = window.finish(sock)?;
+    if if_index != 0 {
+        window.finish(sys::bind_socket_to_interface(&sock, if_index))?;
+    }
+    let endpoint = SocketAddr::from((server, DNS_PORT));
+    let sent = window.remaining().and_then(|left| sock.set_write_timeout(Some(left)))
+        .and_then(|()| sock.send_to(packet, endpoint)).map_err(|error| error.to_string());
+    window.finish(sent)?;
+    receive_owned_response(
+        packet,
+        endpoint,
+        || window.remaining(),
+        |left, buf| {
+            sock.set_read_timeout(Some(left))?;
+            sock.recv_from(buf)
+        },
+    )
+}
+
+#[cfg(any(windows, test))]
+fn receive_owned_response(
+    packet: &[u8],
+    endpoint: SocketAddr,
+    mut remaining: impl FnMut() -> std::io::Result<Duration>,
+    mut recv: impl FnMut(Duration, &mut [u8]) -> std::io::Result<(usize, SocketAddr)>,
+) -> Result<Vec<u8>, String> {
+    let expected_id = packet.get(..2).ok_or("incomplete DNS query")?;
+    let mut buf = [0u8; 4096];
+    loop {
+        let left = remaining().map_err(|error| error.to_string())?;
+        let received = recv(left, &mut buf).map_err(|error| error.to_string());
+        let (n, from) = finish_owned_io(received, remaining())?;
+        if from == endpoint && n >= 12 && &buf[..2] == expected_id {
+            return Ok(buf[..n].to_vec());
+        }
+    }
+}
+
+/// Raw socket under rustls, so the deadline is renewed before each syscall
+/// even when rustls performs multiple reads or writes for one TLS operation.
+#[cfg(any(windows, test))]
+pub(crate) struct OwnedDnsStream<'a> {
+    socket: std::net::TcpStream,
+    window: OwnedDnsIo<'a>,
+}
+
+#[cfg(any(windows, test))]
+impl<'a> OwnedDnsStream<'a> {
+    pub(crate) fn connect(address: SocketAddr, pin: u32, window: OwnedDnsIo<'a>) -> Result<Self, String> {
+        let left = window.remaining().map_err(|error| error.to_string())?;
+        let socket = window.finish(crate::net::connect(address, left, pin).map_err(|error| error.to_string()))?;
+        let _ = socket.set_nodelay(true);
+        Ok(Self { socket, window })
+    }
+
+    pub(crate) fn handshake(&mut self, tls: &mut rustls::ClientConnection) -> Result<(), String> {
+        while tls.is_handshaking() {
+            let completed = tls.complete_io(self).map_err(|error| error.to_string());
+            self.window.finish(completed)?;
+        }
+        self.window.finish(Ok(()))
+    }
+}
+
+#[cfg(any(windows, test))]
+impl std::io::Read for OwnedDnsStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.socket.set_read_timeout(Some(self.window.remaining()?))?;
+        self.socket.read(buf)
+    }
+}
+
+#[cfg(any(windows, test))]
+impl std::io::Write for OwnedDnsStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.window.remaining()?))?;
+        self.socket.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.window.remaining()?;
+        self.socket.flush()
+    }
+}
+
 /// Asks `server` for the A records of `host`, forcing the query out of
 /// `if_index`. Pass 0 to let the routing table pick - useful for comparing what
 /// the same resolver answers on the two paths.
@@ -556,6 +702,54 @@ pub fn resolve_a_via(host: &str, server: Ipv4Addr, if_index: u32) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_udp_refreshes_its_timeout_and_rejects_a_late_matching_reply() {
+        use std::cell::Cell;
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(2);
+        let now = Cell::new(started);
+        let endpoint = SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), DNS_PORT));
+        let mut calls = 0;
+        let result = receive_owned_response(
+            &[1, 2], endpoint,
+            || owned_remaining_at(deadline, false, now.get()),
+            |left, buf| {
+                buf[..2].copy_from_slice(&[1, 2]);
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(left, Duration::from_secs(2));
+                    now.set(started + Duration::from_secs(1));
+                    return Ok((12, SocketAddr::new(endpoint.ip(), DNS_PORT + 1)));
+                }
+                assert_eq!(left, Duration::from_secs(1));
+                now.set(deadline);
+                Ok((12, endpoint))
+            },
+        );
+        assert_eq!(result.unwrap_err(), "WSL DNS query deadline expired");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn owned_udp_preserves_receive_error_coincident_with_expiry() {
+        use std::cell::Cell;
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(2);
+        let now = Cell::new(started);
+        let endpoint = SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), DNS_PORT));
+        let result = receive_owned_response(
+            &[1, 2], endpoint,
+            || owned_remaining_at(deadline, false, now.get()),
+            |_, _| {
+                now.set(deadline);
+                Err(std::io::Error::other("actual UDP reset"))
+            },
+        );
+        assert_eq!(result.unwrap_err(), "actual UDP reset (WSL DNS query deadline expired)");
+    }
 
     /// An answer we build ourselves has to be one the reader we trust for
     /// upstream replies reads back the same way: same id, same question, the
