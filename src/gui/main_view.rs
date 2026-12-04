@@ -7,6 +7,10 @@ use super::status::{self, Action, Tone};
 use super::{theme, widgets, App, DONATE_URL, TELEGRAM_GROUP_URL, TELEGRAM_KEYS_URL};
 use crate::ops::{Cap, Cmd, InstallRow, Level, State};
 
+#[cfg(windows)]
+#[path = "wsl.rs"]
+mod wsl;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
 enum Page {
     #[default]
@@ -1415,6 +1419,11 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         }
         app.paid_activation.request_apps(next, ui.ctx());
     }
+    #[cfg(windows)]
+    if let Some(status) = app.status.as_ref() {
+        let wsl = app.worker.project_wsl_status(&status.wsl);
+        wsl::view(&wsl, &app.worker, ui);
+    }
     #[cfg(not(windows))]
     let _ = toggle_app;
 }
@@ -2451,6 +2460,9 @@ fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
     let dialog = egui::Modal::new(egui::Id::new("confirm-deactivation")).show(ctx, |ui| {
         ui.set_max_width(420.0);
         section_title(ui, "Полная деактивация");
+        #[cfg(windows)]
+        ui.label("Antigravity будет закрыт. Патчи будут сняты, обход выключен, фоновые службы удалены. При отсутствии данных WSL настройки и данные анлокера будут удалены; данные для восстановления WSL будут сохранены.");
+        #[cfg(not(windows))]
         ui.label("Antigravity будет закрыт. Патчи будут сняты, обход выключен, фоновые службы и данные анлокера удалены.");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let confirm = widgets::command(ui, widgets::POWER, "Деактивировать", false, !app.is_busy()).clicked();
@@ -2981,6 +2993,8 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            #[cfg(windows)]
+            wsl: Default::default(),
             relay_egress: None,
         };
         let mut app = App {
@@ -3082,6 +3096,8 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            #[cfg(windows)]
+            wsl: Default::default(),
             relay_egress: None,
         };
         let mut app = App {
@@ -3192,6 +3208,8 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            #[cfg(windows)]
+            wsl: Default::default(),
             relay_egress: None,
         };
         let mut paid_activation = super::super::paid_activation::PaidActivation::default();
@@ -3429,6 +3447,8 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            #[cfg(windows)]
+            wsl: Default::default(),
             relay_egress: None,
         };
         let main_view = ViewState::default();
@@ -3660,6 +3680,8 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            #[cfg(windows)]
+            wsl: Default::default(),
             relay_egress: None,
         };
         let mut main_view = ViewState::default();

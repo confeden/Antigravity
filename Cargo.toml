@@ -2,6 +2,7 @@
 name = "ag_unlocker"
 version = "2.37.0"
 edition = "2021"
+default-run = "ag_unlocker"
 description = "AI Unlocker"
 authors = ["Brent t.me/nova_txt"]
 
@@ -42,7 +43,16 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 # window ever opened, whichever adapter would have been chosen. D3D12 and its
 # software rasteriser WARP ship with every Windows 10, so nothing else is needed.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Isolation", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Rpc", "Win32_NetworkManagement_WindowsFilteringPlatform"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+# Existing WSL coordinator, authority parser, and address-policy verifier.
+httparse = "=1.10.1"
+ipnet = { version = "=2.12.2", default-features = false }
+memchr = "=2.8.0"
+ress = { version = "=0.11.7", default-features = false }
+ring = "=0.17.14"
+url = "=2.5.8"
+ag_wsl_windows = { path = "wsl-windows" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Rpc", "Win32_System_Threading", "Win32_Networking_WinSock", "Win32_NetworkManagement_WindowsFilteringPlatform"] }
 jsonc-parser = { version = "0.34", features = ["cst"] }
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "links", "wgpu_no_default_features", "glow"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
@@ -56,6 +66,10 @@ eframe = { version = "0.36", features = ["glow"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
+# The private local WSL proof reuses the locked HMAC and system RNG implementation.
+ring = "=0.17.14"
+# Private WSL launcher for directory-relative I/O, polling, and fd execution.
+rustix = { version = "=1.1.4", features = ["fs", "process", "event", "stdio", "runtime"] }
 
 [build-dependencies]
 winres = "0.1"

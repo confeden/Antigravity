@@ -39,22 +39,31 @@ pub struct Reverted {
 /// the proxy variable) are not here: they belong to the user, not to the
 /// install, and the root helper must not touch them.
 pub fn revert_files(inst: &Path) -> Reverted {
+    revert_selected_files(crate::patch_binary::binary_targets(inst),
+        || crate::patch_ide::unpatch_ide_js(inst),
+        || crate::restore_pristine_asar(&inst.join("resources")))
+}
+
+pub(crate) fn revert_selected_files(binaries: Vec<std::path::PathBuf>,
+    revert_js: impl FnOnce() -> Vec<(String, Result<bool, String>)>,
+    restore_archive: impl FnOnce() -> Result<(), String>,
+) -> Reverted {
     let mut out = Reverted::default();
-    for (label, res) in crate::patch_binary::unpatch_all_binaries(inst) {
+    for (label, res) in crate::patch_binary::unpatch_binaries_with_admission(binaries, |_| Ok(())) {
         match res {
             Ok(0) => {}
             Ok(_) => out.files += 1,
             Err(e) => out.errors.push(format!("{label}: {e}")),
         }
     }
-    for (label, res) in crate::patch_ide::unpatch_ide_js(inst) {
+    for (label, res) in revert_js() {
         match res {
             Ok(true) => out.files += 1,
             Ok(false) => {},
             Err(e) => out.errors.push(format!("{label}: {e}")),
         }
     }
-    if let Err(e) = crate::restore_pristine_asar(&inst.join("resources")) {
+    if let Err(e) = restore_archive() {
         out.warnings.push(format!("app.asar не восстановлен: {e}"));
     }
     out
@@ -145,7 +154,7 @@ fn manual_command_for(flag: &str, inst: &Path) -> String {
     )
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

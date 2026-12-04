@@ -57,12 +57,7 @@ pub enum Outcome {
 pub fn ide_settings_path(install: &Path) -> Option<PathBuf> {
     let product = install.join("resources").join("app").join("product.json");
     let text = fs::read_to_string(product).ok()?;
-    let name = Regex::new(r#""nameShort"\s*:\s*"([^"]+)""#)
-        .ok()?
-        .captures(&text)?
-        .get(1)?
-        .as_str()
-        .to_string();
+    let name = ide_profile_name(&text)?;
     // The user-config root is `%APPDATA%` on Windows and `~/.config` on Linux -
     // the same VS Code layout underneath (`<root>/<nameShort>/User/settings.json`).
     #[cfg(target_os = "windows")]
@@ -77,6 +72,11 @@ pub fn ide_settings_path(install: &Path) -> Option<PathBuf> {
         }
     };
     Some(root.join(name).join("User").join("settings.json"))
+}
+
+pub(crate) fn ide_profile_name(product: &str) -> Option<&str> {
+    Regex::new(r#""nameShort"\s*:\s*"([^"]+)""#).ok()?
+        .captures(product)?.get(1).map(|capture| capture.as_str())
 }
 
 /// Rewrites `key` to `value`, leaving every other byte of the file alone.
@@ -152,6 +152,30 @@ fn remove_key(text: &str, key: &str) -> Result<String, String> {
 /// `jetski.cloudCodeUrl` somewhere themselves would have it silently deleted on
 /// the next patch. Deleting somebody's own configuration is the worse of the two
 /// failures (G20), so a value we did not write is left alone.
+#[cfg(windows)]
+fn ide_override_replacement(text: &str) -> Result<Option<String>, String> {
+    if !text.contains(DAILY_ENDPOINT) { return Ok(None); }
+    let updated = remove_key(text, IDE_SETTING)?;
+    Ok((updated != text).then_some(updated))
+}
+
+#[cfg(windows)]
+pub(crate) fn owned_ide_override_in(text: &str) -> Result<bool, String> {
+    ide_override_replacement(text).map(|change| change.is_some())
+}
+
+#[cfg(windows)]
+pub(crate) fn remove_ide_override_in(file: &mut fs::File) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|error| error.to_string())?;
+    let Some(updated) = ide_override_replacement(&text)? else { return Ok(()); };
+    file.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+    file.write_all(updated.as_bytes()).map_err(|error| error.to_string())?;
+    file.set_len(updated.len() as u64).map_err(|error| error.to_string())
+}
+
 pub fn remove_ide(install: &Path) -> Result<(), String> {
     let Some(path) = ide_settings_path(install) else {
         return Ok(());
@@ -1060,6 +1084,15 @@ mod tests {
 
     /// The shell block is added once, is idempotent, keeps the user's own lines
     /// and comes out again exactly as it went in.
+    #[cfg(windows)]
+    #[test]
+    fn unrelated_legacy_endpoint_mention_requires_no_settings_write() {
+        let text = format!("{{ \"note\": \"{}\", // external mention\n}}", DAILY_ENDPOINT);
+        assert!(!owned_ide_override_in(&text).unwrap());
+        let text = format!("{{ \"{}\": \"{}\", // persisted custom profile\n}}", IDE_SETTING, DAILY_ENDPOINT);
+        assert!(owned_ide_override_in(&text).unwrap());
+    }
+
     #[test]
     fn the_shell_block_round_trips() {
         let block = format!("{SHELL_BEGIN}\nx\n{SHELL_END}\n");

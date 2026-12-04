@@ -314,6 +314,61 @@ pub fn query_at(
     answer
 }
 
+/// Exchanges one DNS message on a request-local connection. Owned work never
+/// touches the desktop connection pool, address bench or TLS session cache.
+#[cfg(any(windows, test))]
+pub(crate) fn query_owned(
+    host: &str,
+    path: &str,
+    ips: &[IpAddr],
+    wire: &[u8],
+    pin: u32,
+    window: crate::dns_client::OwnedDnsIo<'_>,
+) -> Result<Vec<u8>, String> {
+    let request_path = format!("{}?dns={}", path, base64url(wire));
+    query_owned_ips_with(ips, window, |ip, slice| {
+        let address = SocketAddr::new(ip, 443);
+        let mut socket = crate::dns_client::OwnedDnsStream::connect(address, pin, slice)?;
+        let server = ServerName::try_from(host.to_string())
+            .map_err(|_| "неверное имя DoH-сервера".to_string())?;
+        let mut config = base_tls_config().clone();
+        config.resumption = Resumption::disabled();
+        let mut tls = ClientConnection::new(Arc::new(config), server)
+            .map_err(|error| error.to_string())?;
+        socket.handshake(&mut tls)?;
+        if tls.alpn_protocol() != Some(b"h2") {
+            return Err(format!("{}: сервер не согласовал h2", ip));
+        }
+        let mut tls = rustls::Stream::new(&mut tls, &mut socket);
+        exchange(
+            &mut tls, host, &request_path, 1, connection_prelude(), &mut Vec::new(), ip,
+            slice.deadline(), true,
+        ).map(|answer| answer.body).map_err(Fail::into_message)
+    })
+}
+
+#[cfg(any(windows, test))]
+fn query_owned_ips_with(
+    ips: &[IpAddr],
+    window: crate::dns_client::OwnedDnsIo<'_>,
+    mut ask: impl FnMut(IpAddr, crate::dns_client::OwnedDnsIo<'_>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let mut failures = Vec::new();
+    for &ip in ips {
+        if window.remaining().is_err() {
+            break;
+        }
+        let limit = if ip.is_ipv6() { V6_BUDGET } else { PER_ADDR_BUDGET };
+        let slice = window.clipped(limit);
+        match slice.finish(ask(ip, slice)) {
+            Ok(reply) => return window.finish(Ok(reply)),
+            Err(error) => failures.push(error),
+        }
+    }
+    let error = if failures.is_empty() { "нет адресов".into() } else { failures.join(". ") };
+    window.finish(Err(error))
+}
+
 /// `query` over a given pool - separate so a test can count what one pool
 /// opened without the rest of the process sharing it.
 fn query_via(pool: &Pool, ep: &Endpoint, wire: &[u8], budget: Duration) -> Result<Vec<u8>, String> {
@@ -679,19 +734,23 @@ struct Conn {
     served: u32,
 }
 
+fn connection_prelude() -> Vec<u8> {
+    let mut unsent = Vec::with_capacity(64);
+    unsent.extend_from_slice(PREFACE);
+    unsent.extend_from_slice(&frame(FRAME_SETTINGS, 0, 0, &[]));
+    unsent.extend_from_slice(&window_update(0, CONN_WINDOW_INCREMENT));
+    unsent
+}
+
 impl Conn {
     fn open(ep: &Endpoint, ip: IpAddr, deadline: Instant) -> Result<Conn, String> {
         let (sock, tls) = handshake(ep, ip, deadline)?;
-        let mut unsent = Vec::with_capacity(64);
-        unsent.extend_from_slice(PREFACE);
-        unsent.extend_from_slice(&frame(FRAME_SETTINGS, 0, 0, &[]));
-        unsent.extend_from_slice(&window_update(0, CONN_WINDOW_INCREMENT));
         Ok(Conn {
             host: ep.host,
             ip,
             sock: Bounded { sock, deadline },
             tls,
-            unsent,
+            unsent: connection_prelude(),
             next_stream: 1,
             buf: Vec::with_capacity(4096),
             last_used: Instant::now(),
@@ -712,24 +771,9 @@ impl Conn {
         let stream = self.next_stream;
         self.next_stream += 2;
         self.served += 1;
-        let mut out = std::mem::take(&mut self.unsent);
-        out.extend_from_slice(&frame(
-            FRAME_HEADERS,
-            FLAG_END_HEADERS | FLAG_END_STREAM,
-            stream,
-            &request_headers(self.host, path),
-        ));
-
+        let out = std::mem::take(&mut self.unsent);
         let mut tls = rustls::Stream::new(&mut self.tls, &mut self.sock);
-        // Disambiguated: `rustls::Stream` offers these names through both
-        // `std::io::Write` and `ReadWrite`. The flush is what reports a socket
-        // that is already closed - `write` swallows that error by design.
-        let sent =
-            std::io::Write::write_all(&mut tls, &out).and_then(|_| std::io::Write::flush(&mut tls));
-        let answer = match sent {
-            Ok(()) => read_reply(&mut tls, &mut self.buf, stream, ip, deadline),
-            Err(_) => Err(Fail::Gone(format!("{}: запрос не ушёл", ip))),
-        };
+        let answer = exchange(&mut tls, self.host, path, stream, out, &mut self.buf, ip, deadline, false);
         self.last_used = Instant::now();
         answer
     }
@@ -742,6 +786,50 @@ impl Conn {
         self.tls.send_close_notify();
         let _ = self.tls.write_tls(&mut self.sock);
     }
+}
+
+fn exchange(
+    tls: &mut impl ReadWrite,
+    host: &str,
+    path: &str,
+    stream: u32,
+    mut out: Vec<u8>,
+    buf: &mut Vec<u8>,
+    ip: IpAddr,
+    deadline: Instant,
+    preserve_io_errors: bool,
+) -> Result<Answer, Fail> {
+    out.extend_from_slice(&frame(
+        FRAME_HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        stream,
+        &request_headers(host, path),
+    ));
+    // Flush reports a socket that closed after accepting buffered bytes.
+    match tls.write_all(&out).and_then(|_| tls.flush()) {
+        Ok(()) => read_reply_with_io(tls, buf, stream, ip, deadline, preserve_io_errors),
+        Err(error) => Err(Fail::Gone(io_detail(
+            format!("{}: запрос не ушёл", ip), error, preserve_io_errors,
+        ))),
+    }
+}
+
+fn io_detail(context: String, error: std::io::Error, preserve: bool) -> String {
+    if preserve { format!("{context} ({error})") } else { context }
+}
+
+fn acknowledge_control(
+    tls: &mut impl ReadWrite, kind: u8, payload: &[u8], ip: IpAddr,
+    preserve_io_errors: bool,
+) -> Result<(), Fail> {
+    let written = tls.write_all(&frame(kind, FLAG_ACK, 0, payload));
+    if !preserve_io_errors {
+        let _ = tls.flush();
+        return Ok(());
+    }
+    written.and_then(|_| tls.flush()).map_err(|error| {
+        Fail::Broken(format!("{ip}: HTTP/2 control acknowledgement failed ({error})"))
+    })
 }
 
 /// TCP + TLS to one address, h2 negotiated, all inside `deadline`.
@@ -811,12 +899,24 @@ fn handshake(
 /// bytes, so the next query on the connection would start parsing in the middle
 /// of a frame. Frames already in `buf` are parsed before anything is read, and
 /// whatever follows the end of this stream is left there for the next call.
+#[cfg(test)]
 fn read_reply(
     tls: &mut impl ReadWrite,
     buf: &mut Vec<u8>,
     stream: u32,
     ip: IpAddr,
     deadline: Instant,
+) -> Result<Answer, Fail> {
+    read_reply_with_io(tls, buf, stream, ip, deadline, false)
+}
+
+fn read_reply_with_io(
+    tls: &mut impl ReadWrite,
+    buf: &mut Vec<u8>,
+    stream: u32,
+    ip: IpAddr,
+    deadline: Instant,
+    preserve_io_errors: bool,
 ) -> Result<Answer, Fail> {
     let mut body: Vec<u8> = Vec::new();
     // Whether any frame of THIS stream's answer has arrived. Until one has, a
@@ -858,13 +958,10 @@ fn read_reply(
 
             match kind {
                 FRAME_SETTINGS if flags & FLAG_ACK == 0 => {
-                    tls.write_all(&frame(FRAME_SETTINGS, FLAG_ACK, 0, &[])).ok();
-                    tls.flush().ok();
+                    acknowledge_control(tls, FRAME_SETTINGS, &[], ip, preserve_io_errors)?;
                 }
                 FRAME_PING if flags & FLAG_ACK == 0 => {
-                    tls.write_all(&frame(FRAME_PING, FLAG_ACK, 0, &payload))
-                        .ok();
-                    tls.flush().ok();
+                    acknowledge_control(tls, FRAME_PING, &payload, ip, preserve_io_errors)?;
                 }
                 FRAME_DATA if id == stream => {
                     started = true;
@@ -913,10 +1010,14 @@ fn read_reply(
         }
         let n = match tls.read(&mut chunk) {
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                return Err(Fail::Broken(format!("{}: DoH не ответил в срок", ip)));
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(Fail::Broken(io_detail(
+                    format!("{}: DoH не ответил в срок", ip), error, preserve_io_errors,
+                )));
             }
-            Err(_) => return Err(lost(started, format!("{}: обрыв ответа", ip))),
+            Err(error) => return Err(lost(started, io_detail(
+                format!("{}: обрыв ответа", ip), error, preserve_io_errors,
+            ))),
         };
         // An end before END_STREAM is a cut, not an answer - even with some
         // DATA in hand, those bytes are a truncated DNS message.
@@ -936,7 +1037,7 @@ trait ReadWrite {
     fn flush(&mut self) -> std::io::Result<()>;
 }
 
-impl ReadWrite for rustls::Stream<'_, ClientConnection, Bounded> {
+impl<S: Read + Write> ReadWrite for rustls::Stream<'_, ClientConnection, S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         Read::read(self, buf)
     }
@@ -984,6 +1085,70 @@ mod tests {
         assert_eq!(bench_for(40), BENCH_MAX);
     }
     use super::*;
+
+    #[test]
+    fn owned_doh_keeps_request_reply_and_control_io_causes() {
+        #[derive(Default)]
+        struct FailedIo { write: bool, flush: bool, flushes: usize }
+        impl ReadWrite for FailedIo {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(ErrorKind::ConnectionReset, "fixture read reset"))
+            }
+            fn write_all(&mut self, _: &[u8]) -> std::io::Result<()> {
+                if self.write { Err(std::io::Error::other("fixture write reset")) } else { Ok(()) }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if self.flush { Err(std::io::Error::other("fixture flush reset")) } else { Ok(()) }
+            }
+        }
+
+        let ip = IpAddr::from([203, 0, 113, 149]);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut stream = FailedIo { write: true, ..Default::default() };
+        let failed = exchange(&mut stream, "example.com", "/dns-query", 1, Vec::new(), &mut Vec::new(), ip, deadline, true);
+        assert!(failed.err().unwrap().into_message().contains("fixture write reset"));
+
+        let mut stream = FailedIo::default();
+        let failed = read_reply_with_io(&mut stream, &mut Vec::new(), 1, ip, deadline, true);
+        let message = failed.err().unwrap().into_message();
+        let expired = crate::dns_client::OwnedDnsIo::new(Instant::now(), &|| false);
+        let failure = expired.finish::<()>(Err(message)).unwrap_err();
+        assert!(failure.contains("fixture read reset") && failure.contains("deadline expired"));
+
+        for kind in [FRAME_SETTINGS, FRAME_PING] {
+            let mut buffered = frame(kind, 0, 0, &[]);
+            buffered.extend(frame(FRAME_DATA, FLAG_END_STREAM, 1, b"fixture"));
+            let mut stream = FailedIo { flush: true, ..Default::default() };
+            let mut owned = buffered.clone();
+            let failure = read_reply_with_io(&mut stream, &mut owned, 1, ip, deadline, true);
+            let message = failure.err().unwrap().into_message();
+            assert!(message.contains("HTTP/2 control acknowledgement failed") && message.contains("fixture flush reset"));
+            let mut stream = FailedIo { write: true, ..Default::default() };
+            assert_eq!(read_reply(&mut stream, &mut buffered, 1, ip, deadline).unwrap().body, b"fixture");
+            assert_eq!(stream.flushes, 1);
+        }
+    }
+
+    #[test]
+    fn cancelled_owned_reply_does_not_touch_desktop_doh_state() {
+        use std::cell::Cell;
+
+        let ip: IpAddr = "203.0.113.149".parse().unwrap();
+        let stopped = Cell::new(false);
+        let cancelled = || stopped.get();
+        let window = crate::dns_client::OwnedDnsIo::new(
+            Instant::now() + Duration::from_secs(4), &cancelled,
+        );
+        let result = query_owned_ips_with(&[ip], window, |actual, _| {
+            assert_eq!(actual, ip);
+            stopped.set(true);
+            Ok(vec![0; 12])
+        });
+        assert!(result.unwrap_err().contains("WSL DNS query cancelled"));
+        assert!(!BENCH.lock().unwrap().as_ref().is_some_and(|map| map.contains_key(&ip)));
+        assert!(!POOL.idle.lock().unwrap().iter().any(|conn| conn.ip == ip));
+    }
 
     /// The rotation must not cost an address its turn: whatever the start, the
     /// walk is still every index exactly once. This is the half that makes the

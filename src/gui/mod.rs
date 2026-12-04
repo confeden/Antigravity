@@ -39,7 +39,7 @@ const LOG_LIMIT: usize = 400;
 
 enum Screen {
     Main,
-    Deactivated,
+    Deactivated { retained_user_state: bool },
 }
 
 pub struct App {
@@ -191,11 +191,18 @@ impl App {
     ///
     /// The privileged half cannot be acquired in place — elevation is per
     /// process on Windows and eframe owns the message loop — so the only honest
-    /// button is one that starts again. If the user dismisses the UAC prompt
-    /// nothing happens and the window stays as it was.
-    fn request_elevation(&self) {
+    /// button is one that starts again. Dismissing the UAC prompt leaves the
+    /// current window open.
+    fn request_elevation(&mut self) {
         #[cfg(target_os = "windows")]
         {
+            if let Err(error) = self.worker.quiesce_wsl() {
+                if self.log.len() >= LOG_LIMIT {
+                    self.log.remove(0);
+                }
+                self.log.push((Level::Err, error));
+                return;
+            }
             let elevated = if update::started_after_install() {
                 crate::utils::relaunch_elevated_with(update::UPDATED_FLAG)
             } else {
@@ -264,9 +271,9 @@ impl App {
                         status.paid_restart_needed = list;
                     }
                 }
-                Event::Deactivated => {
+                Event::Deactivated { retained_user_state } => {
                     self.busy = None;
-                    self.screen = Screen::Deactivated;
+                    self.screen = Screen::Deactivated { retained_user_state };
                 }
             }
         }
@@ -345,10 +352,13 @@ impl eframe::App for App {
                 }
                 update_controls::update_dialog(self, ui.ctx());
             }
-            Screen::Deactivated => {
+            Screen::Deactivated { retained_user_state } => {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.heading("Анлокер полностью деактивирован");
                     ui.label("Патчи, обход ошибки 400 и фоновые службы удалены.");
+                    if retained_user_state {
+                        ui.label("Локальные настройки и данные сохранены.");
+                    }
                     if ui.button("Закрыть").clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }

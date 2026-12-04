@@ -5,6 +5,10 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+#[cfg(windows)]
+#[path = "src/wsl_direct/windows_installation/desktop_relay_build.rs"]
+mod desktop_relay_build;
+
 /// Reads a `const NAME: &str = "..."` literal straight out of src/canary.rs, so
 /// the source stays the single source of truth for the build script, the binary
 /// and tools/canary_check.py alike (same pattern as LICENSE_BASE_SECRET).
@@ -74,6 +78,23 @@ fn main() {
     println!("cargo:rerun-if-changed=src/canary.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=AG_FULL_VERSION");
+    println!("cargo:rerun-if-env-changed=AG_WSL_HELPER_SHA256");
+    println!("cargo:rustc-check-cfg=cfg(wsl_activation_bridge)");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // The Windows package binds the selected sibling Linux helper by its digest.
+        if let Some(value) = env::var_os("AG_WSL_HELPER_SHA256") {
+            let value = value.into_string().expect("AG_WSL_HELPER_SHA256 must be text");
+            let value = value.trim().to_ascii_lowercase();
+            assert!(
+                value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "AG_WSL_HELPER_SHA256 must be one SHA-256 digest"
+            );
+            println!("cargo:rustc-env=AG_WSL_EXPECTED_HELPER_SHA256={value}");
+            #[cfg(windows)]
+            desktop_relay_build::compile();
+        }
+    }
 
     if let Ok(full_ver) = env::var("AG_FULL_VERSION") {
         let trimmed = full_ver.trim();

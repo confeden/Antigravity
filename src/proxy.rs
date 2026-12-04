@@ -1,5 +1,7 @@
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(any(windows, test))]
+use std::net::SocketAddr;
 use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -11,6 +13,9 @@ use rustls::{ClientConfig, ClientConnection};
 use crate::routes;
 use crate::upstream;
 use crate::utils::no_window;
+
+#[cfg(windows)]
+pub(crate) mod route_session;
 
 // The fallback route: unblock the traffic instead of the name.
 //
@@ -452,12 +457,32 @@ fn upstream_config() -> Arc<ClientConfig> {
 /// back into us (a loop with no end). It gets genuine Google's address instead
 /// (`resolvers::genuine_a`), or the name when none is known.
 pub fn connect_target(proxy_host: &str, host: &str) -> String {
-    if !is_gate_host(host) || !crate::loopback::active() || !is_local_host(proxy_host) {
+    if !needs_genuine_connect_target(proxy_host, host) {
         return host.to_string();
     }
     crate::resolvers::genuine_a(host)
         .first()
         .map_or_else(|| host.to_string(), |ip| ip.to_string())
+}
+
+fn needs_genuine_connect_target(proxy_host: &str, host: &str) -> bool {
+    is_gate_host(host) && crate::loopback::active() && is_local_host(proxy_host)
+}
+
+#[cfg(windows)]
+pub(crate) fn connect_target_wsl(
+    proxy_host: &str,
+    host: &str,
+    deadline: Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    if !needs_genuine_connect_target(proxy_host, host) {
+        return Ok(host.to_string());
+    }
+    let addrs = crate::resolvers::genuine_a_owned(host, deadline, || {
+        cancelled.load(std::sync::atomic::Ordering::Acquire)
+    })?;
+    Ok(addrs.first().map_or_else(|| host.to_string(), |ip| ip.to_string()))
 }
 
 /// A host on this machine or on a private network - where a proxy resolves
@@ -788,21 +813,152 @@ pub(crate) fn probe_dns_endpoint(host: &str, ip: Ipv4Addr, pin: u32) -> crate::d
                     let _ = cutoff.shutdown(std::net::Shutdown::Both);
                 }
             });
-            let result = (|| {
-                let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
-                let mut tls = ClientConnection::new(probe_config(), name).map_err(|e| e.to_string())?;
-                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
-                write!(stream, "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{{}}")
-                    .map_err(dns_probe_io_error)?;
-                let response = read_dns_probe(&mut stream)?;
-                classify_dns_probe(&response, started.elapsed())
-            })();
+            let result = probe_dns_over_tls(host, &mut sock, started);
             // Cancels the deadline even on TLS/HTTP failure; no detached timers.
             let _ = tx.send(());
             result
         })
     })();
     probe.unwrap_or_else(crate::dns_route::Probe::Failed)
+}
+
+fn probe_dns_over_tls(
+    host: &str,
+    sock: &mut (impl Read + Write),
+    started: Instant,
+) -> Result<crate::dns_route::Probe, String> {
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+    let mut tls = ClientConnection::new(probe_config(), name).map_err(|e| e.to_string())?;
+    let mut stream = rustls::Stream::new(&mut tls, sock);
+    write!(stream, "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{{}}")
+        .map_err(dns_probe_io_error)?;
+    let response = read_dns_probe(&mut stream)?;
+    classify_dns_probe(&response, started.elapsed())
+}
+
+/// Qualifies a WSL Direct candidate on the caller's worker. An in-flight
+/// socket call can run until the remaining timeout set for it. A late result
+/// cannot become a qualification.
+#[cfg(windows)]
+pub(crate) fn probe_dns_endpoint_owned(
+    target: &route_session::GateTarget443<'_>,
+    ip: Ipv4Addr,
+    egress: &crate::windows_coordinator::DirectEgress,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+    policy: &crate::wsl_direct_policy_binding::BoundPublicV1,
+) -> Result<(crate::dns_route::Probe, crate::windows_coordinator::DirectSource), String> {
+    let started = Instant::now();
+    let remaining = || owned_dns_probe_budget(deadline, cancelled(), Instant::now());
+    let mut measured_source = None;
+    let result = probe_dns_endpoint_checked(
+        SocketAddr::from((ip, 443)),
+        |address| policy.check(address).is_ok(),
+        &remaining,
+        |address, timeout| {
+            let pin = egress.binding_for(ip)?;
+            Ok((crate::net::connect(address, timeout, pin)?, pin))
+        },
+        |(socket, _)| socket.peer_addr(),
+        |(socket, pin)| {
+            let source = egress.source_for_socket(ip, &socket).map_err(|error| error.to_string())?;
+            if source.interface != pin {
+                return Err("WSL Direct probe interface changed after dial".into());
+            }
+            let mut socket = OwnedDnsProbeSocket {
+                socket,
+                remaining: &remaining,
+            };
+            let outcome = probe_dns_over_tls(target.host(), &mut socket, started)?;
+            let observed = egress.source_for_socket(ip, &socket.socket).map_err(|error| error.to_string())?;
+            if observed != source {
+                return Err("WSL Direct probe source changed during TLS".into());
+            }
+            measured_source = Some(source);
+            Ok(outcome)
+        },
+    )?;
+    let source = measured_source.ok_or("WSL Direct probe returned no physical source")?;
+    Ok((result, source))
+}
+
+#[cfg(any(windows, test))]
+fn owned_dns_probe_budget(deadline: Instant, cancelled: bool, now: Instant) -> io::Result<Duration> {
+    if cancelled {
+        return Err(io::Error::other("WSL DNS probe cancelled"));
+    }
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "WSL DNS probe deadline expired"))
+}
+
+#[cfg(any(windows, test))]
+fn probe_dns_endpoint_checked<S>(
+    expected: SocketAddr,
+    allowed: impl Fn(SocketAddr) -> bool,
+    remaining: impl Fn() -> io::Result<Duration>,
+    dial: impl FnOnce(SocketAddr, Duration) -> io::Result<S>,
+    peer: impl FnOnce(&S) -> io::Result<SocketAddr>,
+    probe: impl FnOnce(S) -> Result<crate::dns_route::Probe, String>,
+) -> Result<crate::dns_route::Probe, String> {
+    remaining().map_err(|error| error.to_string())?;
+    if !allowed(expected) {
+        return Err("WSL DNS candidate denied".into());
+    }
+    let timeout = remaining().map_err(|error| error.to_string())?;
+    let dialed = dial(expected, timeout).map_err(|error| error.to_string());
+    let socket = finish_dns_probe_step(dialed, &remaining)?;
+    let checked_peer = peer(&socket).map_err(|error| error.to_string()).and_then(|actual| {
+        if allowed(actual) && actual == expected {
+            Ok(())
+        } else {
+            Err("WSL DNS candidate peer mismatch or denied".into())
+        }
+    });
+    finish_dns_probe_step(checked_peer, &remaining)?;
+    finish_dns_probe_step(probe(socket), &remaining)
+}
+
+#[cfg(any(windows, test))]
+fn finish_dns_probe_step<T>(
+    outcome: Result<T, String>,
+    remaining: &impl Fn() -> io::Result<Duration>,
+) -> Result<T, String> {
+    let Err(boundary) = remaining() else {
+        return outcome;
+    };
+    match outcome {
+        Ok(_) => Err(boundary.to_string()),
+        Err(error) => Err(format!("{error} ({boundary})")),
+    }
+}
+
+#[cfg(windows)]
+struct OwnedDnsProbeSocket<'a> {
+    socket: TcpStream,
+    remaining: &'a dyn Fn() -> io::Result<Duration>,
+}
+
+#[cfg(windows)]
+impl Read for OwnedDnsProbeSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some((self.remaining)()?))?;
+        self.socket.read(buf)
+    }
+}
+
+#[cfg(windows)]
+impl Write for OwnedDnsProbeSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some((self.remaining)()?))?;
+        self.socket.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (self.remaining)()?;
+        self.socket.flush()
+    }
 }
 
 fn dns_probe_io_error(error: io::Error) -> String {
@@ -884,6 +1040,7 @@ fn classify_dns_probe(response: &[u8], latency: Duration) -> Result<crate::dns_r
 #[cfg(test)]
 mod dns_probe_tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn reads_a_complete_reply_without_waiting_for_tls_shutdown() {
@@ -912,6 +1069,139 @@ mod dns_probe_tests {
         assert!(read_dns_probe(&mut &b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 8\r\n\r\n{}"[..]).is_err());
         assert!(read_dns_probe(&mut &b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\nffffffffff\r\n"[..]).is_err());
         assert!(classify_dns_probe(b"HTTP/1.1 503 Unavailable\r\n\r\n", Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn a_wsl_dns_probe_never_dials_a_denied_literal() {
+        let result = probe_dns_endpoint_checked::<()>(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+            |_| false,
+            || Ok(Duration::from_secs(1)),
+            |_, _| panic!("candidate must be checked before dialing"),
+            |_| panic!("no peer exists"),
+            |_| panic!("candidate must be checked before the probe"),
+        );
+        assert_eq!(result.err().unwrap(), "WSL DNS candidate denied");
+    }
+
+    #[test]
+    fn a_wsl_dns_probe_rejects_a_different_allowed_peer_before_tls() {
+        let expected = SocketAddr::from((Ipv4Addr::new(142, 250, 74, 14), 443));
+        let different = SocketAddr::from((Ipv4Addr::new(142, 250, 74, 15), 443));
+        let result = probe_dns_endpoint_checked(
+            expected,
+            |_| true,
+            || Ok(Duration::from_secs(1)),
+            |_, _| Ok(different),
+            |socket| Ok(*socket),
+            |_| panic!("actual peer must match before the probe"),
+        );
+        assert_eq!(result.err().unwrap(), "WSL DNS candidate peer mismatch or denied");
+    }
+
+    #[test]
+    fn a_wsl_dns_probe_qualifies_a_checked_peer_within_the_caller_budget() {
+        let expected = SocketAddr::from((Ipv4Addr::new(142, 250, 74, 14), 443));
+        let now = Instant::now();
+        let budget = Duration::from_millis(500);
+        let reviewed = Cell::new(0);
+        let result = probe_dns_endpoint_checked(
+            expected,
+            |address| {
+                assert_eq!(address, expected);
+                reviewed.set(reviewed.get() + 1);
+                true
+            },
+            || owned_dns_probe_budget(now + budget, false, now),
+            |address, budget_left| {
+                assert_eq!(reviewed.get(), 1);
+                assert_eq!(address, expected);
+                assert_eq!(budget_left, budget);
+                Ok(expected)
+            },
+            |socket| Ok(*socket),
+            |_| {
+                assert_eq!(reviewed.get(), 2);
+                classify_dns_probe(b"HTTP/1.1 401 Unauthorized\r\n\r\n", budget)
+            },
+        );
+        assert!(matches!(result, Ok(crate::dns_route::Probe::Reachable(elapsed)) if elapsed == budget));
+    }
+
+    #[test]
+    fn a_wsl_dns_probe_discards_a_result_on_expiry_or_cancellation() {
+        let expected = SocketAddr::from((Ipv4Addr::new(142, 250, 74, 14), 443));
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(500);
+        for cancel in [false, true] {
+            let now = Cell::new(start);
+            let cancelled = Cell::new(false);
+            let result = probe_dns_endpoint_checked(
+                expected,
+                |_| true,
+                || owned_dns_probe_budget(deadline, cancelled.get(), now.get()),
+                |_, _| Ok(expected),
+                |socket| Ok(*socket),
+                |_| {
+                    if cancel {
+                        cancelled.set(true);
+                    } else {
+                        now.set(deadline);
+                    }
+                    Ok(crate::dns_route::Probe::Reachable(Duration::ZERO))
+                },
+            );
+            let reason = if cancel {
+                "WSL DNS probe cancelled"
+            } else {
+                "WSL DNS probe deadline expired"
+            };
+            assert_eq!(result.err().unwrap(), reason);
+
+            let result = probe_dns_endpoint_checked::<()>(
+                expected,
+                |_| panic!("boundary expired before qualification"),
+                || owned_dns_probe_budget(deadline, cancelled.get(), now.get()),
+                |_, _| panic!("boundary expired before dialing"),
+                |_| panic!("no peer exists"),
+                |_| panic!("boundary expired before TLS"),
+            );
+            assert_eq!(result.err().unwrap(), reason);
+        }
+    }
+
+    #[test]
+    fn an_expired_wsl_dns_probe_preserves_its_actual_failure() {
+        let expected = SocketAddr::from((Ipv4Addr::new(142, 250, 74, 14), 443));
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(500);
+        for step in ["dial", "peer", "TLS"] {
+            let now = Cell::new(start);
+            let fail = |at| {
+                if at == step {
+                    now.set(deadline);
+                    Err(io::Error::other(format!("fixture {at} failure")))
+                } else {
+                    Ok(expected)
+                }
+            };
+            let result = probe_dns_endpoint_checked(
+                expected,
+                |_| true,
+                || owned_dns_probe_budget(deadline, false, now.get()),
+                |_, _| fail("dial"),
+                |_| fail("peer"),
+                |_| {
+                    fail("TLS")
+                        .map(|_| crate::dns_route::Probe::Reachable(Duration::ZERO))
+                        .map_err(|error| error.to_string())
+                },
+            );
+            assert_eq!(
+                result.err().unwrap(),
+                format!("fixture {step} failure (WSL DNS probe deadline expired)")
+            );
+        }
     }
 }
 
@@ -1062,10 +1352,10 @@ fn tunnel(mut client: TcpStream, host: &str, port: u16) {
 /// sitting in this process, and a tunnel is carrying only what the far end has
 /// taken. It costs `io::copy`'s fd-to-fd specialisation on Linux, which is a
 /// trade this tunnel can afford - it moves a token stream, not a file.
-struct Marked<'a, W: Write> {
-    inner: &'a mut W,
-    activity: Option<&'a routes::Activity>,
-    to_client: bool,
+pub(crate) struct Marked<'a, W: Write> {
+    pub(crate) inner: &'a mut W,
+    pub(crate) activity: Option<&'a routes::Activity>,
+    pub(crate) to_client: bool,
 }
 
 impl<W: Write> Write for Marked<'_, W> {

@@ -22,6 +22,7 @@ mod asar;
 mod auth;
 mod background;
 mod canary;
+mod connect_wire;
 mod dns;
 mod deactivate;
 mod sidecar;
@@ -41,6 +42,8 @@ mod health;
 mod hosts_pin;
 mod hwid;
 mod instances;
+#[cfg(windows)]
+mod json_value;
 #[cfg(windows)]
 mod launch_guard;
 mod loopback;
@@ -76,6 +79,49 @@ mod utils;
 mod watchdog;
 #[cfg(windows)]
 mod windows_shell;
+
+#[cfg(windows)]
+mod binary_profile;
+#[cfg(windows)]
+mod gate_hosts;
+#[cfg(windows)]
+#[path = "wsl_direct/api.rs"]
+mod wsl_api;
+#[cfg(windows)]
+#[path = "wsl_direct/controller.rs"]
+mod wsl_controller;
+#[cfg(windows)]
+#[path = "wsl_direct/runtime.rs"]
+mod wsl_runtime;
+#[cfg(windows)]
+#[path = "wsl_direct/windows_coordinator.rs"]
+mod windows_coordinator;
+#[cfg(windows)]
+pub(crate) use windows_coordinator::find_all_installs_checked;
+#[cfg(windows)]
+#[path = "wsl_direct/authority.rs"]
+mod wsl_direct_authority;
+#[cfg(windows)]
+#[path = "wsl_direct/gateway.rs"]
+mod wsl_direct_gateway;
+#[cfg(windows)]
+#[path = "wsl_direct/gateway_auth.rs"]
+mod wsl_direct_gateway_auth;
+#[cfg(windows)]
+#[path = "wsl_direct/policy_binding.rs"]
+mod wsl_direct_policy_binding;
+#[cfg(windows)]
+#[path = "wsl_direct/public_policy.rs"]
+mod wsl_direct_public_policy;
+#[cfg(windows)]
+#[path = "wsl_direct/gateway_host.rs"]
+mod wsl_direct_gateway_host;
+#[cfg(windows)]
+#[path = "wsl_direct/resolver_work.rs"]
+mod wsl_direct_resolver_work;
+#[cfg(windows)]
+#[path = "wsl_direct/vendor_runtime.rs"]
+mod vendor_runtime;
 
 use asar::extract_asar;
 use patch_binary::patch_all_binaries;
@@ -145,6 +191,89 @@ fn is_install_root(path: &Path) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(windows)]
+fn discovery_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    receive_discovery_metadata(fs::metadata(path))
+}
+
+#[cfg(windows)]
+fn receive_discovery_metadata(result: std::io::Result<fs::Metadata>) -> Result<Option<fs::Metadata>, String> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => Err(format!("installation discovery metadata: {error}")),
+    }
+}
+
+#[cfg(windows)]
+fn discovery_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallationKind { Desktop, Ide, Cli }
+
+#[cfg(windows)]
+pub(crate) struct InstallationLayout {
+    pub(crate) kind: InstallationKind,
+    pub(crate) anchor: PathBuf,
+    new_desktop: bool,
+}
+
+/// The effect branch owns classification; presentation labels cannot mint it.
+#[cfg(windows)]
+pub(crate) fn receive_installation_layout(root: &Path) -> Result<InstallationLayout, String> {
+    let resources = root.join("resources");
+    if receive_discovery_metadata(fs::symlink_metadata(&resources))?.as_ref().is_some_and(discovery_reparse_point) {
+        return Err("installation resources is a reparse point".into());
+    }
+    let archive = resources.join("app.asar");
+    let scripts = patch_ide::js_targets(root);
+    let archive_present = discovery_metadata(&archive)?.is_some();
+    let (out, dist, new_desktop) = if archive_present {
+        let _pin = windows_coordinator::windows_installation::CheckedPath::open(&archive,
+            windows_coordinator::windows_installation::PathKind::File,
+            windows_coordinator::windows_installation::PathPurpose::ReplaceSource)?;
+        let dist = windows_coordinator::windows_installation::read_asar_entry_checked(&archive, "dist/main.js")?;
+        let new_desktop = match dist.as_ref() {
+            Some(bytes) => is_new_desktop_architecture(std::str::from_utf8(bytes).map_err(|_| "Desktop entry point encoding")?),
+            None => false,
+        };
+        (windows_coordinator::windows_installation::read_asar_entry_checked(&archive, "out/main.js")?.is_some(), dist.is_some(), new_desktop)
+    } else {
+        if receive_discovery_metadata(fs::symlink_metadata(resources.join("app")))?.as_ref().is_some_and(discovery_reparse_point) {
+            return Err("unpacked installation app is a reparse point".into());
+        }
+        (discovery_metadata(&scripts.ide_main)?.is_some_and(|value| value.is_file()),
+         discovery_metadata(&scripts.desktop_main)?.is_some_and(|value| value.is_file()), false)
+    };
+    let file = |name: &str| -> Result<Option<PathBuf>, String> {
+        let path = root.join(name);
+        Ok(discovery_metadata(&path)?.filter(|value| value.is_file()).map(|_| path))
+    };
+    if new_desktop || (!out && dist) {
+        return Ok(InstallationLayout { kind: InstallationKind::Desktop,
+            anchor: file("Antigravity.exe")?.ok_or("Desktop executable is unavailable")?, new_desktop });
+    }
+    if out {
+        let executable = match file("Antigravity IDE.exe")? { Some(path) => Some(path), None => file("Antigravity.exe")? };
+        let anchor = match executable {
+            Some(anchor) => anchor,
+            None if archive_present => archive,
+            None => scripts.ide_main,
+        };
+        return Ok(InstallationLayout { kind: InstallationKind::Ide, anchor, new_desktop: false });
+    }
+    let cli = match file("agy.exe")? { Some(path) => Some(path), None => file("agy")? };
+    if let Some(anchor) = cli {
+        return Ok(InstallationLayout { kind: InstallationKind::Cli, anchor, new_desktop: false });
+    }
+    Err("installation effect kind/anchor is unavailable".into())
 }
 
 pub fn resolve_install_root(raw: &Path) -> Option<PathBuf> {
@@ -398,7 +527,6 @@ pub fn find_all_installs() -> Vec<PathBuf> {
 /// Electron prefers `resources/app` over the archive, so the directory must be
 /// gone before the archive is put back.
 pub fn restore_pristine_asar(resources: &Path) -> Result<(), String> {
-    let app_dir = resources.join("app");
     let app_asar = resources.join("app.asar");
     let asar_bak = resources.join("app.asar.bak");
 
@@ -410,13 +538,19 @@ pub fn restore_pristine_asar(resources: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    if app_dir.exists() {
-        fs::remove_dir_all(&app_dir)
-            .map_err(|e| format!("не удалось удалить resources\\app: {}", e))?;
-    }
+    remove_legacy_archive_shadow(resources)?;
     if asar_bak.exists() && !app_asar.exists() {
         fs::rename(&asar_bak, &app_asar)
             .map_err(|e| format!("не удалось восстановить app.asar: {}", e))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_legacy_archive_shadow(resources: &Path) -> Result<(), String> {
+    let app_dir = resources.join("app");
+    if app_dir.exists() {
+        fs::remove_dir_all(&app_dir)
+            .map_err(|e| format!("не удалось удалить resources\\app: {}", e))?;
     }
     Ok(())
 }
@@ -638,6 +772,37 @@ pub fn install_label(install: &Path) -> &'static str {
 fn main() {
     #[cfg(not(windows))]
     unix_update::finish_if_requested();
+    #[cfg(windows)]
+    {
+        let mut args = env::args_os().skip(1);
+        let role = args.next();
+        if let Some(role) = role.as_deref() {
+            if role == windows_coordinator::LOCAL_PROOF_FLAG {
+                utils::attach_parent_console();
+                std::process::exit(windows_coordinator::run_local_proof(args));
+            }
+            if role == windows_coordinator::SAVED_DEPLOYMENT_COLLECTION_FLAG {
+                utils::attach_parent_console();
+                std::process::exit(windows_coordinator::run_saved_deployment_collection(args));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Only the first argument selects a WSL child role; the tail stays opaque.
+        let mut args = env::args_os().skip(1);
+        let role = args.next();
+        if role.as_deref() == Some(std::ffi::OsStr::new("--wsl-gateway")) {
+            let code = match wsl_direct_gateway_host::run(args.collect()) { Ok(()) => 0, Err(_) => 1 };
+            std::process::exit(code);
+        }
+        if role.as_deref() == Some(std::ffi::OsStr::new("--serve-wsl")) {
+            std::process::exit(vendor_runtime::serve(args.collect()));
+        }
+        if role.as_deref() == Some(std::ffi::OsStr::new(vendor_runtime::OWNER_ROLE)) {
+            std::process::exit(vendor_runtime::owner(args.collect()));
+        }
+    }
     #[cfg(windows)]
     if let Some(mode) = env::args_os().nth(1) {
         if mode == "--set-paid-mode" {

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,11 @@ use sha2::{Digest, Sha256};
 use crate::group_key::GroupKey;
 use crate::settings;
 use crate::upstream::{self, Route, Upstream};
+
+#[cfg(windows)]
+mod wsl_transfer;
+#[cfg(windows)]
+pub(crate) use wsl_transfer::GroupTransferOutcome;
 
 /// One server of the pool. The key names the first (the bootstrap); the rest
 /// are learned from the servers' own signed status answers, so a server added
@@ -539,6 +544,96 @@ fn server_addrs(server: &str, force_refresh: bool) -> Result<(String, Vec<Socket
     Ok((host, resolved))
 }
 
+fn server_addrs_with_boundary(
+    server: &str, force_refresh: bool, boundary: Option<OpenBoundary<'_>>,
+) -> Result<(String, Vec<SocketAddr>), String> {
+    let (host, port) = valid_server_name(server).ok_or("нет сервера")?;
+    // (addresses, fresh): a stale answer is kept to fall back on, never dropped.
+    let cached = {
+        let state = group_state().lock().unwrap();
+        state
+            .servers
+            .iter()
+            .find(|s| s.host == host && s.port == port)
+            .and_then(|s| s.addrs.as_ref())
+            .map(|(a, ts)| {
+                (
+                    a.clone(),
+                    !force_refresh && ts.elapsed() < Duration::from_secs(600),
+                )
+            })
+    };
+    if let Some((a, true)) = &cached {
+        return Ok((host, a.clone()));
+    }
+    // Outside the lock: a slow resolver must not stall every other tunnel.
+    // The reference resolvers first, asked directly over UDP with a two-second
+    // budget: the system resolver on a machine running this tool is the one
+    // that is slow or lies, and the first connection to the group waited 16 s
+    // for it (measured) while the server itself answered in half a second.
+    let resolved = resolve_group_server(&host, port, boundary);
+    if let Some(open) = boundary {
+        open.remaining()?;
+    }
+    let error = resolved.as_ref().err().cloned();
+    let resolved = resolved.unwrap_or_default();
+    if resolved.is_empty() {
+        return match cached {
+            Some((a, _)) => Ok((host, a)),
+            None => Err(error.unwrap_or_else(|| "нет IPv4 адресов".to_string())),
+        };
+    }
+    if let Some(s) = group_state()
+        .lock()
+        .unwrap()
+        .servers
+        .iter_mut()
+        .find(|s| s.host == host && s.port == port)
+    {
+        s.addrs = Some((resolved.clone(), Instant::now()));
+    }
+    Ok((host, resolved))
+}
+
+fn resolve_group_server(
+    host: &str,
+    port: u16,
+    _boundary: Option<OpenBoundary<'_>>,
+) -> Result<Vec<SocketAddr>, String> {
+    #[cfg(windows)]
+    if let Some(open) = _boundary {
+        open.remaining()?;
+        let genuine = crate::resolvers::genuine_a_owned(host, open.deadline, || {
+            open.cancelled.load(Ordering::Acquire)
+        });
+        open.remaining()?;
+        if let Ok(addresses) = &genuine {
+            if !addresses.is_empty() {
+                return Ok(addresses.iter().map(|ip| SocketAddr::from((*ip, port))).collect());
+            }
+        }
+        return crate::net::resolve_system_hostname_until(host, port, open.deadline, || {
+            open.cancelled.load(Ordering::Acquire)
+        })
+        .map(|addresses| addresses.into_iter().filter(SocketAddr::is_ipv4).collect())
+        .map_err(|error| match genuine {
+            Ok(_) => format!("имя сервера группы не разрешается: {error}"),
+            Err(prior) => format!("имя сервера группы не разрешается: {error}; {prior}"),
+        });
+    }
+    let mut resolved: Vec<SocketAddr> = crate::resolvers::genuine_a(host)
+        .into_iter()
+        .map(|ip| SocketAddr::from((ip, port)))
+        .collect();
+    if resolved.is_empty() {
+        resolved = format!("{}:{}", host, port)
+            .to_socket_addrs()
+            .map(|it| it.filter(|a| a.is_ipv4()).collect())
+            .unwrap_or_default();
+    }
+    Ok(resolved)
+}
+
 thread_local! {
     /// Milliseconds the last `open_agu2` on this thread spent: name lookup,
     /// TCP connect, and TLS + CONNECT up to the server's `200`. Read by the
@@ -572,6 +667,64 @@ fn open_tls(
     let sock = sock.ok_or_else(|| "не удалось подключиться".to_string())?;
     sock.set_read_timeout(Some(budget)).ok();
     sock.set_write_timeout(Some(budget)).ok();
+    STAGES.with(|c| c.set([dns_ms, t_tcp.elapsed().as_millis() as u64, 0]));
+    let name = ServerName::try_from(host).map_err(|_| "недопустимое имя сервера".to_string())?;
+    let tls = ClientConnection::new(agu2_config(), name).map_err(|e| e.to_string())?;
+    Ok((tls, sock))
+}
+
+#[derive(Clone, Copy)]
+struct OpenBoundary<'a> {
+    deadline: Instant,
+    cancelled: &'a AtomicBool,
+}
+
+impl OpenBoundary<'_> {
+    fn remaining(self) -> Result<Duration, String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("отменено".into());
+        }
+        self.deadline.checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| "время вышло".into())
+    }
+}
+
+fn open_tls_with_boundary(
+    server: &str,
+    force_refresh: bool,
+    budget: Duration,
+    boundary: Option<OpenBoundary<'_>>,
+) -> Result<(ClientConnection, TcpStream), String> {
+    let t_dns = Instant::now();
+    let (host, addrs) = server_addrs_with_boundary(server, force_refresh, boundary)?;
+    let dns_ms = t_dns.elapsed().as_millis() as u64;
+    let t_tcp = Instant::now();
+    let deadline = boundary.map_or_else(|| Instant::now() + budget, |open| open.deadline);
+
+    let mut sock = None;
+    for addr in addrs {
+        if let Some(open) = boundary {
+            open.remaining()?;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Ok(s) = TcpStream::connect_timeout(&addr, remaining) {
+            sock = Some(s);
+            break;
+        }
+    }
+    let sock = sock.ok_or_else(|| "не удалось подключиться".to_string())?;
+    if let Some(open) = boundary {
+        let remaining = open.remaining()?;
+        sock.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+        sock.set_write_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+    } else {
+        sock.set_read_timeout(Some(budget)).ok();
+        sock.set_write_timeout(Some(budget)).ok();
+    }
     STAGES.with(|c| c.set([dns_ms, t_tcp.elapsed().as_millis() as u64, 0]));
     let name = ServerName::try_from(host).map_err(|_| "недопустимое имя сервера".to_string())?;
     let tls = ClientConnection::new(agu2_config(), name).map_err(|e| e.to_string())?;
@@ -661,6 +814,124 @@ fn open_agu2(
     sock.set_write_timeout(None).ok();
 
     Ok((tls, sock, acc[hdr_end..].to_vec()))
+}
+
+fn open_agu2_with_boundary(
+    key: &GroupKey,
+    server: &str,
+    force_refresh: bool,
+    target_host: &str,
+    boundary: Option<OpenBoundary<'_>>,
+) -> Result<(ClientConnection, TcpStream, Vec<u8>), String> {
+    let budget = upstream::LIVE_OPEN_BUDGET;
+    let (mut tls, mut sock) = open_tls_with_boundary(server, force_refresh, budget, boundary)?;
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let nonce_hex = fresh_nonce()?;
+
+    // Signed with this PC's own code, never the one inside the key text.
+    let auth_header =
+        crate::group_key::auth_header(key, crate::hwid::pc_code(), ts, &nonce_hex, target_host);
+
+    let req = format!(
+        "CONNECT {}:443 HTTP/1.1\r\nHost: {}:443\r\nProxy-Authorization: {}\r\n\r\n",
+        target_host, target_host, auth_header
+    );
+
+    let t_connect = Instant::now();
+    if let Some(open) = boundary {
+        if !group_server_authorized(key, server) {
+            return Err("группа изменилась".into());
+        }
+        let remaining = open.remaining()?;
+        sock.set_write_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+    }
+    let (acc, hdr_end) = exchange_group_tls(&mut tls, &mut sock, &req, boundary)?;
+
+    if let Some(open) = boundary {
+        open.remaining()?;
+    }
+    let (accepted, refused, status) = group_connect_status(&acc[..hdr_end], boundary.is_some());
+    if !accepted {
+        // An HTTP answer that is not 200 is the server's refusal of the key;
+        // a closed connection above is not, and does not count.
+        if refused {
+            note_refused(key);
+        }
+        return Err(format!("сервер группы отказал: {}", status));
+    }
+    note_accepted(key);
+
+    STAGES.with(|c| {
+        let mut v = c.get();
+        v[2] = t_connect.elapsed().as_millis() as u64;
+        c.set(v);
+    });
+    sock.set_read_timeout(None).ok();
+    sock.set_write_timeout(None).ok();
+
+    Ok((tls, sock, acc[hdr_end..].to_vec()))
+}
+
+fn exchange_group_tls(
+    tls: &mut ClientConnection,
+    sock: &mut TcpStream,
+    req: &str,
+    _boundary: Option<OpenBoundary<'_>>,
+) -> Result<(Vec<u8>, usize), String> {
+    #[cfg(windows)]
+    if let Some(open) = _boundary {
+        let mut socket = upstream::WslDeadlineSocket::new(sock, open.deadline, open.cancelled);
+        return exchange_group_connect(&mut rustls::Stream::new(tls, &mut socket), req);
+    }
+    exchange_group_connect(&mut rustls::Stream::new(tls, sock), req)
+}
+
+fn exchange_group_connect(
+    stream: &mut (impl Read + Write),
+    req: &str,
+) -> Result<(Vec<u8>, usize), String> {
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut acc = Vec::new();
+    let mut buf = [0u8; 1024];
+    let hdr_end = loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return Err("сервер группы отказал: соединение закрыто".to_string()),
+            Ok(n) => {
+                acc.extend_from_slice(&buf[..n]);
+                if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if acc.len() > 4096 {
+                    return Err("сервер группы отказал: ответ слишком велик".to_string());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    Ok((acc, hdr_end))
+}
+
+fn group_connect_status(head: &[u8], strict: bool) -> (bool, bool, String) {
+    if strict {
+        let status = crate::connect_wire::response_view(head);
+        return match status.status {
+            Some(code) => (code == 200, code != 200, format!("HTTP {code}")),
+            None => (false, false, "недопустимая строка статуса CONNECT".to_string()),
+        };
+    }
+    let status = head
+        .split(|&b| b == b'\r' || b == b'\n')
+        .next()
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .unwrap_or_default();
+
+    (status.contains(" 200"), status.starts_with("HTTP/"), status)
 }
 
 const IDLE_PAYLOAD_LIMIT: Duration = Duration::from_secs(60);
@@ -1025,6 +1296,145 @@ pub(crate) fn tls_pump_report(
     }
 }
 
+pub(crate) struct OpenedGroup {
+    tls: ClientConnection,
+    socket: TcpStream,
+    leftover: Vec<u8>,
+    _active: ActiveGuard,
+    server_index: usize,
+    route: &'static Route,
+}
+
+impl OpenedGroup {
+    fn note_opened(&self, host: &str) {
+        crate::dns_forwarder::log_proxy(&format!(
+            "{} #{} -> {}",
+            self.route.label(),
+            self.server_index + 1,
+            host
+        ));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn prepare_transfer(&self) -> std::io::Result<()> {
+        self.socket.set_nonblocking(false)?;
+        self.socket.set_read_timeout(None)?;
+        self.socket.set_write_timeout(None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn shutdown(&self) -> std::io::Result<()> {
+        self.socket.shutdown(std::net::Shutdown::Both)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn note_committed(&self, host: &str) {
+        crate::routes::note_used(crate::routes::Kind::Group);
+        crate::routes::attach_upstream(&self.socket);
+        self.note_opened(host);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn transfer_wsl(
+        self,
+        client: TcpStream,
+        prefetched: Vec<u8>,
+        cancelled: &AtomicBool,
+    ) -> GroupTransferOutcome {
+        let Self {
+            tls,
+            socket,
+            leftover,
+            _active,
+            ..
+        } = self;
+        wsl_transfer::transfer(client, tls, socket, leftover, prefetched, cancelled)
+    }
+}
+
+fn group_server_authorized(key: &GroupKey, server: &str) -> bool {
+    let state = group_state().lock().unwrap();
+    pool_authorizes(&state, key, server)
+}
+
+fn pool_authorizes(state: &GroupState, key: &GroupKey, server: &str) -> bool {
+    state.parsed.as_ref() == Some(key) &&
+        (state.servers.iter().any(|member| member.name() == server)
+            || (state.servers.is_empty() && server == format!("{}:{}", key.host, key.port)))
+}
+
+fn open_group_transport(
+    key: &GroupKey,
+    host: &str,
+    boundary: OpenBoundary<'_>,
+) -> Result<OpenedGroup, String> {
+    let route = group_route();
+    let mut last = String::new();
+    // The chosen server, then — if it fails — the next choice once.
+    for _ in 0..2 {
+        boundary.remaining()?;
+        let attempt_boundary = OpenBoundary {
+            deadline: boundary.deadline.min(Instant::now() + upstream::LIVE_OPEN_BUDGET),
+            cancelled: boundary.cancelled,
+        };
+        let (idx, server) = pick_server(key);
+        boundary.remaining()?;
+        if !group_server_authorized(key, &server) {
+            return Err("группа изменилась".into());
+        }
+        let attempt = open_agu2_with_boundary(key, &server, false, host, Some(attempt_boundary));
+        boundary.remaining()?;
+        if !group_server_authorized(key, &server) {
+            return Err("группа изменилась".into());
+        }
+        match attempt {
+            Ok((tls, socket, leftover)) => {
+                return Ok(OpenedGroup {
+                    tls,
+                    socket,
+                    leftover,
+                    _active: ActiveGuard::new(),
+                    server_index: idx,
+                    route,
+                });
+            }
+            Err(why) => {
+                last = scrub(&why);
+                crate::dns_forwarder::log_proxy(&format!(
+                    "{} #{}: {}",
+                    route.label(),
+                    idx + 1,
+                    last
+                ));
+                let pool = group_state().lock().unwrap().servers.len();
+                set_tunnel_ok(&server, false);
+                if pool < 2 {
+                    break;
+                }
+            }
+        }
+    }
+    route.health.note(false);
+    Err(last)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_group(
+    target: &crate::proxy::route_session::GateTarget443<'_>,
+    saved_key: &str,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<OpenedGroup, String> {
+    if !group_route().usable() {
+        return Err("прокси из группы недоступен".into());
+    }
+    let key = get_active_key().ok_or("ключ группы недоступен")?;
+    if group_state().lock().unwrap().key_string != saved_key {
+        return Err("группа изменилась".into());
+    }
+    open_group_transport(&key, target.host(), OpenBoundary { deadline, cancelled })
+}
+
 pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpStream> {
     if !crate::settings::group_proxy_enabled() || crate::paid::enabled() || !available() {
         return Err(client);
@@ -1385,7 +1795,53 @@ fn probe_via(key: &GroupKey, server: &str, force_refresh: bool) -> Result<(), St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wsl_group_requires_an_exact_status_and_malformed_reply_does_not_refuse_the_key() {
+        let misleading = b"HTTP/1.1 407 Credentials (not 200)\r\n\r\n";
+        assert!(group_connect_status(misleading, false).0);
+        assert_eq!(group_connect_status(misleading, true), (false, true, "HTTP 407".into()));
+        assert!(!group_connect_status(b"garbage 200\r\n\r\n", true).1);
+        assert_eq!(group_connect_status(b"HTTP/1.0 200 OK\r\n\r\n", true), (true, false, "HTTP 200".into()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_group_resolution_stops_before_the_first_lookup_when_opening_is_terminal() {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now();
+        let boundary = OpenBoundary { deadline, cancelled: &cancelled };
+        assert_eq!(resolve_group_server("group.test", 443, Some(boundary)).unwrap_err(), "время вышло");
+        cancelled.store(true, Ordering::Release);
+        let boundary = OpenBoundary { deadline: deadline + upstream::LIVE_OPEN_BUDGET, cancelled: &cancelled };
+        assert_eq!(resolve_group_server("group.test", 443, Some(boundary)).unwrap_err(), "отменено");
+    }
+
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_group_open_checks_the_full_bound_key_and_pool_member() {
+        let key = GroupKey {
+            host: "bootstrap.example".into(),
+            port: 443,
+            tg: 7,
+            code: "synthetic".into(),
+            issued: 9,
+            user_key: [1; 32],
+        };
+        let state = GroupState {
+            key_string: String::new(),
+            parsed: Some(key.clone()),
+            servers: vec![Server::new("bootstrap.example".into(), 443)],
+            current: None,
+            refusals: 0,
+        };
+        assert!(pool_authorizes(&state, &key, "bootstrap.example:443"));
+        assert!(!pool_authorizes(&state, &key, "other.example:443"));
+        let mut changed = key;
+        changed.user_key[0] = 2;
+        assert!(!pool_authorizes(&state, &changed, "bootstrap.example:443"));
+    }
 
     #[test]
     fn refusals_count_until_a_server_accepts_the_key() {

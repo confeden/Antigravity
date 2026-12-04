@@ -14,10 +14,36 @@ use crate::patch_binary::RepatchOutcome;
 /// edit, and the revert restores from it.
 const JS_BAK: &str = ".ag_backup";
 
-fn backup_path(target: &Path) -> PathBuf {
+pub(crate) fn backup_path(target: &Path) -> PathBuf {
     let mut s = target.as_os_str().to_os_string();
     s.push(JS_BAK);
     PathBuf::from(s)
+}
+
+/// Candidate files for the Windows layout receiver. Only the caller observes
+/// these paths and decides which actual files belong to an installation.
+#[cfg(windows)]
+pub(crate) struct JsTargets {
+    pub(crate) ide_main: PathBuf,
+    pub(crate) desktop_main: PathBuf,
+    pub(crate) extension: PathBuf,
+}
+
+#[cfg(windows)]
+impl JsTargets {
+    pub(crate) fn into_paths(self) -> [PathBuf; 3] {
+        [self.ide_main, self.desktop_main, self.extension]
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn js_targets(install: &Path) -> JsTargets {
+    let app = install.join("resources").join("app");
+    JsTargets {
+        ide_main: app.join("out").join("main.js"),
+        desktop_main: app.join("dist").join("main.js"),
+        extension: app.join("extensions").join("antigravity").join("dist").join("extension.js"),
+    }
 }
 
 /// Copies `target` to its `.ag_backup` once - never overwriting an existing one,

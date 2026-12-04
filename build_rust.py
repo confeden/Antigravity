@@ -1,11 +1,14 @@
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -225,8 +229,12 @@ class BuildReport:
     """What cargo's JSON messages say about one build: the units it used, fresh or
     rebuilt, per profile directory, and where it put the executables."""
 
-    def __init__(self, lines):
+    def __init__(self, lines, *, record_root_artifact=False):
         self.finished = False       # cargo's own build-finished {"success": true}
+        self._record_root_artifact = record_root_artifact
+        self.finished_facts = []
+        self.artifact_records = []
+        self.build_records = []
         self.live = {}              # profile dir -> hashes of the units used there
         self.executables = {}       # bin target name -> the uplifted executable
         self.all_executables = set()
@@ -246,17 +254,66 @@ class BuildReport:
             reason = msg.get("reason")
             if reason == "build-finished":
                 self.finished = bool(msg.get("success"))
+                if self._record_root_artifact:
+                    self.finished_facts.append(msg.get("success"))
             elif reason == "compiler-artifact":
                 if str(msg.get("package_id", "")).startswith("path+"):
                     self.own_packages.add(_package_name(msg["package_id"]))
                     self.own_stems.add(msg["target"]["name"].replace("-", "_"))
                 if msg.get("executable"):
                     self.executables[msg["target"]["name"]] = msg["executable"]
+                    if self._record_root_artifact:
+                        self.artifact_records.append(msg)
                     self.all_executables.add(msg["executable"])
                 for path in msg.get("filenames") or []:
                     self._note(path)
             elif reason == "build-script-executed" and msg.get("out_dir"):
                 self._note(msg["out_dir"])
+                if self._record_root_artifact:
+                    self.build_records.append(msg)
+
+    def require_root_artifact(self, manifest, binary, same_manifest, version, *,
+                              helper_digest=None):
+        if len(self.finished_facts) != 1 or self.finished_facts[0] is not True:
+            raise RuntimeError("Cargo build-finished success was not received")
+        artifacts = set()
+        for message in self.artifact_records:
+            target = message.get("target", {})
+            if target.get("name") != binary or "bin" not in target.get("kind", []):
+                continue
+            manifest_path = message.get("manifest_path")
+            package_id = message.get("package_id")
+            executable = message.get("executable")
+            if not all(isinstance(value, str) and value for value in (manifest_path, package_id, executable)):
+                raise RuntimeError("Cargo root artifact identity is malformed")
+            if same_manifest(manifest, manifest_path):
+                features = message.get("features")
+                if not isinstance(features, list):
+                    raise RuntimeError("Cargo root artifact feature metadata is malformed")
+                artifacts.add((package_id, executable))
+        if len(artifacts) != 1:
+            raise RuntimeError("Cargo root manifest/bin executable association is missing or ambiguous")
+        package_id, executable = artifacts.pop()
+
+        expected = {"AG_FULL_VERSION": version}
+        if helper_digest is not None:
+            expected["AG_WSL_EXPECTED_HELPER_SHA256"] = helper_digest
+        actual = {key: set() for key in expected}
+        for message in self.build_records:
+            if message.get("package_id") != package_id:
+                continue
+            env = message.get("env")
+            if not isinstance(env, list):
+                raise RuntimeError("Cargo root build-script environment is malformed")
+            for pair in env:
+                if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(value, str) for value in pair):
+                    raise RuntimeError("Cargo root build-script environment is malformed")
+                key, value = pair
+                if key in actual:
+                    actual[key].add(value)
+        if any(actual[key] != {value} for key, value in expected.items()):
+            raise RuntimeError("Cargo root build-script version or helper digest differs from the selected input")
+        return executable
 
     def _note(self, path):
         # <profile>/deps/<file>, <profile>/build/<pkg>-<hash>/<file>, or .../out.
@@ -272,13 +329,13 @@ class BuildReport:
                 return
 
 
-def cargo_build(args, env=None):
+def cargo_build(args, env=None, *, record_root_artifact=False):
     """check_call() for a cargo build, plus its JSON messages: progress and
     diagnostics still render on the console, the messages are read off stdout."""
     proc = subprocess.Popen(args + [CARGO_JSON], stdout=subprocess.PIPE, env=env,
                             text=True, encoding="utf-8", errors="replace",
                             creationflags=BELOW_NORMAL_FLAGS)
-    report = BuildReport(proc.stdout)
+    report = BuildReport(proc.stdout, record_root_artifact=record_root_artifact)
     if proc.wait() != 0:
         raise subprocess.CalledProcessError(proc.returncode, args)
     return report
@@ -810,7 +867,7 @@ def compress_exe_inplace(exe_path):
 PREFERRED_WSL_DISTROS = ("Ubuntu-26.04", "Ubuntu", "Ubuntu-24.04", "Ubuntu-22.04")
 
 
-def _wsl_run(distro, bash_cmd, capture=True):
+def _wsl_run(distro, bash_cmd, capture=True, *, binary=False, offline=False):
     """Runs a bash command inside a WSL distro (login shell, so ~/.cargo/env is
     reachable via the explicit source below). Returns CompletedProcess.
 
@@ -823,20 +880,25 @@ def _wsl_run(distro, bash_cmd, capture=True):
     ...", printed on some runs and not others) are UTF-16 otherwise, and their NUL
     bytes land at the start of the next line of the command's output."""
     args = ["wsl.exe", "-d", distro, "-e", "bash", "-lc", bash_cmd]
+    env = dict(os.environ, WSL_UTF8="1")
+    if offline:
+        flags = env.get("WSLENV", "").split(":")
+        flags = [flag for flag in flags if flag.partition("/")[0] != "CARGO_NET_OFFLINE"]
+        env["WSLENV"] = ":".join(filter(None, [*flags, "CARGO_NET_OFFLINE/u"]))
     res = subprocess.run(
         args,
         stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.STDOUT if capture else None,
-        text=True, encoding="utf-8", errors="replace",
-        env=dict(os.environ, WSL_UTF8="1"),
+        stderr=(subprocess.PIPE if binary else subprocess.STDOUT) if capture else None,
+        env=env,
         creationflags=BELOW_NORMAL_FLAGS,
+        **({} if binary else {"text": True, "encoding": "utf-8", "errors": "replace"}),
     )
-    if res.stdout:
+    if res.stdout and not binary:
         res.stdout = res.stdout.replace("\x00", "")  # a WSL too old for WSL_UTF8
     return res
 
 
-def find_wsl_distro():
+def find_wsl_distro(native_target=None):
     """The first installed WSL distro that has cargo on PATH (after sourcing the
     rustup env). None if WSL is absent or no distro can build."""
     try:
@@ -853,9 +915,14 @@ def find_wsl_distro():
     # Preferred names first, then whatever else is installed.
     ordered = [d for d in PREFERRED_WSL_DISTROS if d in installed]
     ordered += [d for d in installed if d not in ordered]
+    command = '. "$HOME/.cargo/env" 2>/dev/null; command -v cargo >/dev/null'
+    if native_target is not None:
+        command += ' && command -v cc >/dev/null && rustc -vV | grep -Fxq ' + shlex.quote("host: " + native_target)
     for distro in ordered:
-        probe = _wsl_run(distro, '. "$HOME/.cargo/env" 2>/dev/null; command -v cargo >/dev/null && echo OK')
-        if probe.returncode == 0 and "OK" in (probe.stdout or ""):
+        probe = _wsl_run(distro, command + ' && echo OK')
+        output = probe.stdout or ""
+        indicators = output if native_target is None else output.splitlines()
+        if probe.returncode == 0 and "OK" in indicators:
             return distro
     return None
 
@@ -891,6 +958,19 @@ def config_rustflags(triple):
     import tomllib
     with open(os.path.join(".cargo", "config.toml"), "rb") as f:
         return list(tomllib.load(f)["target"][triple]["rustflags"])
+
+
+def windows_cargo_env(version):
+    env = os.environ.copy()
+    env["AG_FULL_VERSION"] = version
+    env.pop("AG_WSL_HELPER_SHA256", None)
+    home = os.path.expanduser("~")
+    cargo_home = os.environ.get("CARGO_HOME") or os.path.join(home, ".cargo")
+    env.pop("RUSTFLAGS", None)
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+        config_rustflags("x86_64-pc-windows-msvc")
+        + remap_prefix_flags(home, os.getcwd(), cargo_home))
+    return env
 
 
 def find_lld_link():
@@ -954,6 +1034,66 @@ LINUX_TARGET = "x86_64-unknown-linux-gnu"
 WSL_CACHE = "${XDG_CACHE_HOME:-$HOME/.cache}/ag_unlocker/target-wsl"
 LINUX_CACHE = WSL_CACHE
 WSL_NICE = 'if command -v ionice >/dev/null 2>&1; then _NICE="nice -n 10 ionice -c 2 -n 7"; else _NICE="nice -n 10"; fi; '
+
+
+def build_windows_wsl_helper(manifest, version):
+    distro = find_wsl_distro(native_target=LINUX_TARGET)
+    if distro is None:
+        raise RuntimeError("Windows WSL packaging requires a native x86-64 WSL Cargo, rustc, and C compiler")
+
+    result = subprocess.run(
+        ["wsl.exe", "-d", distro, "-e", "wslpath", "-a", str(manifest.parent)],
+        capture_output=True, env=dict(os.environ, WSL_UTF8="1"), check=True,
+    )
+    repo_wsl = result.stdout.decode("utf-8").removesuffix("\n").removesuffix("\r")
+    if not repo_wsl.startswith("/") or any(char in repo_wsl for char in "\r\n\0"):
+        raise RuntimeError("wslpath did not return one absolute Linux path")
+    manifest_wsl = repo_wsl + "/" + manifest.name
+    checkout = hashlib.sha256(repo_wsl.encode("utf-8")).hexdigest()
+    cache = f"${{XDG_CACHE_HOME:-$HOME/.cache}}/ag_unlocker/target-wsl-helper/{checkout}"
+    cargo = shlex.join([
+        "cargo", "build", "--release", "--locked", "--bin", "ag_wsl_launch",
+        "--target", LINUX_TARGET, "--manifest-path", manifest_wsl, CARGO_JSON,
+    ])
+    paths = (
+        'export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~"$\'\\x1f\''
+        + shlex.quote("--remap-path-prefix=" + repo_wsl + "=/ag_unlocker")
+        + '$\'\\x1f\'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"; '
+    )
+    command = (
+        '. "$HOME/.cargo/env" 2>/dev/null; '
+        'unset AG_WSL_HELPER_SHA256; '
+        f'export AG_FULL_VERSION={shlex.quote(version)}; '
+        f'cd {shlex.quote(repo_wsl)} || exit 1; T="{cache}"; '
+        'case "$T" in /*) ;; *) exit 1;; esac; mkdir -p -- "$T" || exit 1; '
+        + paths + 'printf "TARGET_DIR=%s\\n" "$T"; ' + cargo + ' --target-dir "$T"'
+    )
+    result = _wsl_run(distro, command, offline="CARGO_NET_OFFLINE" in os.environ)
+    lines = (result.stdout or "").splitlines()
+    if result.returncode:
+        errors = "\n".join(line for line in lines if line.lstrip().startswith("error:"))
+        raise RuntimeError(f"Could not build the WSL helper (exit {result.returncode}): {errors}")
+    target_dirs = [line.removeprefix("TARGET_DIR=") for line in lines if line.startswith("TARGET_DIR=")]
+    if len(target_dirs) != 1 or not target_dirs[0].startswith("/"):
+        raise RuntimeError("WSL Cargo target directory was not received")
+
+    def same_manifest(selected, candidate):
+        check = _wsl_run(distro, f"builtin test {shlex.quote(selected)} -ef {shlex.quote(candidate)}")
+        if check.returncode not in (0, 1):
+            raise RuntimeError("WSL Cargo manifest identity check failed")
+        return check.returncode == 0
+
+    executable = BuildReport(lines, record_root_artifact=True).require_root_artifact(
+        manifest_wsl, "ag_wsl_launch", same_manifest, version)
+    if executable != f"{target_dirs[0]}/{LINUX_TARGET}/release/ag_wsl_launch":
+        raise RuntimeError("WSL Cargo helper differs from the selected build artifact")
+    quoted = shlex.quote(executable)
+    readback = _wsl_run(distro, f"test ! -L {quoted} && test -f {quoted} && cat -- {quoted}", binary=True)
+    data = readback.stdout
+    if (readback.returncode or len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01"
+            or data[16:18] not in (b"\x02\x00", b"\x03\x00") or data[18:20] != b"\x3e\x00"):
+        raise RuntimeError("WSL helper readback is not an x86-64 Linux ELF executable")
+    return data
 
 
 def _version_tuple(v):
@@ -1578,6 +1718,110 @@ def _report_dns_ai_check(result, allow_stale, require_fresh):
         )
 
 
+def _package_file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def publish_windows_wsl_bundle(executable, destination, version, helper, helper_digest, installer):
+    release = destination.parent
+    release.mkdir(exist_ok=True)
+    release_identity = release.lstat()
+    if not stat.S_ISDIR(release_identity.st_mode) or release_identity.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise RuntimeError("Windows WSL release directory must be an ordinary directory")
+    if os.path.lexists(destination):
+        raise FileExistsError(f"Windows WSL package destination is occupied: {destination}")
+
+    exe_name = f"AG_{version}.exe"
+    siblings = {
+        "ag_wsl_launch": helper,
+        "helper.sha256": (helper_digest + "\n").encode("ascii"),
+        "install-helper.sh": installer,
+    }
+    with tempfile.TemporaryDirectory(prefix=".ag-wsl-build-", dir=release) as temporary:
+        staging = Path(temporary)
+        staged_exe = staging / exe_name
+        source_digest = _package_file_sha256(executable)
+        shutil.copy2(executable, staged_exe)
+        if not source_digest == _package_file_sha256(staged_exe) == _package_file_sha256(executable):
+            raise RuntimeError("Windows Cargo executable differs from the staged package copy")
+        for name, data in siblings.items():
+            with (staging / name).open("xb") as stream:
+                stream.write(data)
+
+        def receive(directory):
+            entries = {entry.name: entry for entry in directory.iterdir()}
+            if set(entries) != {*siblings, exe_name}:
+                raise RuntimeError("Windows WSL package member set differs from the selected inputs")
+            for entry in entries.values():
+                info = entry.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise RuntimeError(f"Windows WSL package member is not an ordinary file: {entry.name}")
+            if _package_file_sha256(directory / exe_name) != source_digest:
+                raise RuntimeError("Windows WSL executable readback differs")
+            if any((directory / name).read_bytes() != data for name, data in siblings.items()):
+                raise RuntimeError("Windows WSL sibling readback differs")
+
+        receive(staging)
+        if not os.path.samestat(release_identity, release.lstat()):
+            raise RuntimeError("Windows WSL release directory changed during staging")
+        # Windows rename refuses an existing destination and publishes the whole directory.
+        staged_identity = staging.lstat()
+        os.rename(staging, destination)
+        if not os.path.samestat(staged_identity, destination.lstat()):
+            raise RuntimeError("Windows WSL package association changed during publication")
+        receive(destination)
+    return destination / exe_name
+
+
+def build_windows_wsl_bundle(version, cargo_version):
+    import tomllib
+
+    if os.name != "nt":
+        raise RuntimeError("Windows WSL packaging requires a Windows host")
+    if UPX_ENABLED:
+        raise RuntimeError("Windows WSL packaging requires the unmodified checked Cargo executable")
+    manifest = Path("Cargo.toml").resolve(strict=True)
+    source_manifest = manifest.read_bytes()
+    if tomllib.loads(source_manifest.decode("utf-8"))["package"]["version"] != cargo_version:
+        raise RuntimeError("Cargo manifest version differs from the selected Windows WSL package version")
+    release = manifest.parent / "release"
+    destination = release / f"AG_{version}_windows_wsl"
+    if os.path.lexists(destination):
+        raise FileExistsError(f"Windows WSL package destination is occupied: {destination}")
+    installer_path = manifest.parent / "wsl" / "install-helper.sh"
+    installer = installer_path.read_bytes()
+    if not installer or b"\r" in installer:
+        raise RuntimeError("Windows WSL installer must be the nonempty LF source")
+    lock_path = manifest.parent / "Cargo.lock"
+    source_lock = lock_path.read_bytes()
+
+    print("[INFO] Сборка Linux-помощника WSL...")
+    helper = build_windows_wsl_helper(manifest, version)
+    helper_digest = hashlib.sha256(helper).hexdigest()
+    env = windows_cargo_env(version)
+    env["AG_WSL_HELPER_SHA256"] = helper_digest
+    target = "x86_64-pc-windows-msvc"
+    target_dir = manifest.parent / "target"
+    args = ["cargo", "build", "--release", "--locked", "--bin", "ag_unlocker",
+            "--target", target, "--target-dir", str(target_dir), "--manifest-path", str(manifest)]
+    print("[INFO] Сборка Windows-программы для пакета WSL...")
+    report = cargo_build(args, env=env, record_root_artifact=True)
+    reported = report.require_root_artifact(str(manifest), "ag_unlocker", os.path.samefile, version,
+                                           helper_digest=helper_digest)
+    executable = target_dir / target / "release" / "ag_unlocker.exe"
+    if not os.path.samefile(reported, executable):
+        raise RuntimeError("Windows Cargo executable differs from the selected artifact")
+    if (manifest.read_bytes() != source_manifest or lock_path.read_bytes() != source_lock
+            or installer_path.read_bytes() != installer):
+        raise RuntimeError("WSL package manifest, lockfile, or installer changed during compilation")
+
+    out_path = publish_windows_wsl_bundle(executable, destination, version, helper, helper_digest, installer)
+    check_shipped_binary(out_path, [os.path.expanduser("~") + "\\", "\\.cargo\\registry"], windows=True)
+    print(f"[УСПЕХ] Пакет Windows с WSL: {destination}")
+
+
 def _cleanup_orphaned_staging(target_dir):
     for entry in _entries(target_dir):
         if entry.is_dir(follow_symlinks=False) and entry.name.startswith("ag-packages-"):
@@ -1640,37 +1884,54 @@ def sync_tariffs_to_vitrina():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Сборка AI Unlocker")
-    parser.add_argument(
-        "--portable",
-        "--windows-portable",
-        action="store_true",
-        help="Локальная тестовая сборка в release/ для ярлыка build_rust Portable.lnk.",
-    )
-    parser.add_argument(
-        "--allow-stale-dns-ai",
-        action="store_true",
-        help="Разрешить публикацию релиза, даже если адреса DNS-AI расходятся с endpoints.json.",
-    )
-    parser.add_argument(
-        "-j",
-        "--jobs",
-        type=int,
-        default=None,
-        help="Ограничение параллельных заданий rustc на платформу (по умолчанию авто).",
-    )
-    args = parser.parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    options = argv[:argv.index("--")] if "--" in argv else argv
+    # Keep upstream's option abbreviations independent of the exact WSL flags.
+    wsl_mode = any(option.partition("=")[0] == "--with-wsl" for option in options)
+    if wsl_mode:
+        parser = argparse.ArgumentParser(allow_abbrev=False)
+        parser.add_argument("--with-wsl", action="store_true", help="build the Windows package with its WSL helper")
+        args = parser.parse_args(argv)
+    else:
+        parser = argparse.ArgumentParser(description="Сборка AI Unlocker")
+        parser.add_argument(
+            "--portable",
+            "--windows-portable",
+            action="store_true",
+            help="Локальная тестовая сборка в release/ для ярлыка build_rust Portable.lnk.",
+        )
+        parser.add_argument(
+            "--allow-stale-dns-ai",
+            action="store_true",
+            help="Разрешить публикацию релиза, даже если адреса DNS-AI расходятся с endpoints.json.",
+        )
+        parser.add_argument(
+            "-j",
+            "--jobs",
+            type=int,
+            default=None,
+            help="Ограничение параллельных заданий rustc на платформу (по умолчанию авто).",
+        )
+        args = parser.parse_args(argv)
 
     # Set correct working directory to where this script is located
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     t_total_start = time.monotonic()
     print("[INFO] Starting build process...")
-    sync_tariffs_to_vitrina()
+    if not wsl_mode:
+        sync_tariffs_to_vitrina()
 
     VERSION = "2.37.0.5"
     version = VERSION
     cargo_version = ".".join(version.split("_")[0].split(".")[:3])
     print(f"[INFO] Build version: {version}")
+
+    if wsl_mode:
+        try:
+            return build_windows_wsl_bundle(version, cargo_version)
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+            print(f"[ОШИБКА] Сборка пакета Windows с WSL завершилась с ошибкой: {error}")
+            return 1
 
     dns_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     dns_future = dns_pool.submit(check_dns_ai_endpoints)
@@ -1710,6 +1971,8 @@ def main(argv=None):
             parallel_jobs = args.jobs or max(2, min(4, (cpu_count - 2) // 2))
             win_jobs = parallel_jobs
         cargo_env["CARGO_BUILD_JOBS"] = str(win_jobs)
+
+        cargo_env.pop("AG_WSL_HELPER_SHA256", None)
 
         # Named explicitly so that a CARGO_TARGET_DIR in the environment is ignored:
         # the prune below deletes every unit this build did not use, which in a

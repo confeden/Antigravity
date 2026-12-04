@@ -81,6 +81,63 @@ pub fn query(
     Err(last)
 }
 
+/// Request-local DoT using the same framing and certificate roots as the
+/// desktop provider. No transport state survives an owned exchange.
+#[cfg(any(windows, test))]
+pub(crate) fn query_owned(
+    host: &str,
+    port: u16,
+    ips: &[IpAddr],
+    wire: &[u8],
+    pin: u32,
+    window: crate::dns_client::OwnedDnsIo<'_>,
+) -> Result<Vec<u8>, String> {
+    let request = framed(wire).ok_or("запрос слишком длинный")?;
+    let mut failures = Vec::new();
+    for &ip in ips {
+        if window.remaining().is_err() {
+            break;
+        }
+        let slice = window.clipped(PER_ADDR_BUDGET);
+        let result = (|| {
+            let mut socket = crate::dns_client::OwnedDnsStream::connect(
+                SocketAddr::new(ip, port), pin, slice,
+            )?;
+            let name = ServerName::try_from(host.to_string())
+                .map_err(|_| "неверное имя DoT-сервера".to_string())?;
+            let mut config = (*tls_config()).clone();
+            config.resumption = rustls::client::Resumption::disabled();
+            let mut conn = ClientConnection::new(Arc::new(config), name)
+                .map_err(|error| error.to_string())?;
+            socket.handshake(&mut conn)?;
+            let mut tls = rustls::Stream::new(&mut conn, &mut socket);
+            tls.write_all(&request).and_then(|()| tls.flush())
+                .map_err(|error| format!("{ip}: запрос не ушёл ({error})"))?;
+            let mut len = [0u8; 2];
+            tls.read_exact(&mut len)
+                .map_err(|error| format!("{ip}: нет ответа ({error})"))?;
+            let mut reply = vec![0u8; reply_length(len, ip)?];
+            tls.read_exact(&mut reply)
+                .map_err(|error| format!("{ip}: ответ оборван ({error})"))?;
+            Ok(reply)
+        })();
+        match slice.finish(result) {
+            Ok(reply) => return window.finish(Ok(reply)),
+            Err(error) => failures.push(error),
+        }
+    }
+    let error = if failures.is_empty() { "нет адресов".into() } else { failures.join(". ") };
+    window.finish(Err(error))
+}
+
+fn reply_length(len: [u8; 2], ip: IpAddr) -> Result<usize, String> {
+    let n = u16::from_be_bytes(len) as usize;
+    if n < 12 || n > MAX_MESSAGE {
+        return Err(format!("{}: ответ неверной длины", ip));
+    }
+    Ok(n)
+}
+
 fn query_one(
     host: &str,
     port: u16,
@@ -143,10 +200,7 @@ fn query_one(
 
     let mut len = [0u8; 2];
     read_exact_by(&mut tls, &mut len, deadline).map_err(|_| format!("{}: нет ответа", ip))?;
-    let n = u16::from_be_bytes(len) as usize;
-    if n < 12 || n > MAX_MESSAGE {
-        return Err(format!("{}: ответ неверной длины", ip));
-    }
+    let n = reply_length(len, ip)?;
     let mut reply = vec![0u8; n];
     read_exact_by(&mut tls, &mut reply, deadline).map_err(|_| format!("{}: ответ оборван", ip))?;
     // Politely, and best-effort: the answer is already in hand.
@@ -204,5 +258,12 @@ mod tests {
             Duration::from_millis(100),
         );
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn owned_dot_checks_cancellation_before_dialing() {
+        let window = crate::dns_client::OwnedDnsIo::new(Instant::now(), &|| true);
+        let result = query_owned("example.com", 853, &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)], &[0; 12], 0, window);
+        assert!(result.unwrap_err().contains("WSL DNS query cancelled"));
     }
 }

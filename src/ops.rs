@@ -32,13 +32,37 @@
 //! second worker would interleave them into a half-installed state.
 
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(windows)]
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::time::Duration;
 
 use crate::settings::Settings;
 use crate::utils::is_admin;
 use crate::{background, dns, endpoint, patch_binary, proxy, upstream};
+#[cfg(windows)]
+use crate::windows_coordinator::windows_installation as wsl_installation;
+#[cfg(windows)]
+use crate::wsl_api::{
+    DesktopDiscovery, WslPreferences, WslRefreshOutcome, WslRefreshResult, WslStartError, WslStatus,
+};
+#[cfg(windows)]
+use crate::wsl_controller::{DiscoveryOrigin, WslController};
+
+// Same receiving cadence as the existing WSL owner, only while work is live.
+#[cfg(windows)]
+const WSL_RECEIVE_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(windows)]
+mod wsl_discovery;
+#[cfg(windows)]
+use wsl_discovery::{
+    local_wsl_selection, qualify_displayed_desktop, read_wsl_status, receive_wsl_preflight,
+    selected_wsl_registrations, wsl_apply_eligibility,
+};
 
 /// Everything the UI can flip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,6 +249,8 @@ pub struct Status {
     /// at all. Reported, never acted on: the stand-down decision is still the
     /// client's (D13, P34).
     pub relay_egress: Option<crate::egress::ClientEgress>,
+    #[cfg(windows)]
+    pub wsl: WslStatus,
 }
 
 impl Status {
@@ -287,7 +313,7 @@ pub enum Event {
     Busy(Option<String>),
     ProxySaved(Cap, Result<(), String>),
     PaidRestartNeeded(Vec<String>),
-    Deactivated,
+    Deactivated { retained_user_state: bool },
 }
 
 /// UI → worker.
@@ -344,53 +370,437 @@ pub enum Cmd {
     /// the rules, restores the proxy variable.
     Repair,
     Deactivate,
+    #[cfg(windows)]
+    SetWslEnabled(bool),
+    #[cfg(windows)]
+    SetWslDistro { name: String, selected: bool },
+    #[cfg(windows)]
+    RefreshWsl,
+    #[cfg(windows)]
+    CheckWslLocal,
+    #[cfg(windows)]
+    ApplyWsl,
+    #[cfg(windows)]
+    InspectWslRecovery,
+    #[cfg(windows)]
+    InspectWslRegistrationRenewal,
+    #[cfg(windows)]
+    RecoverWsl { offer: String, option: String },
+    #[cfg(windows)]
+    CancelWslRecoveryOffer { offer: String },
+    #[cfg(windows)]
+    CancelWsl,
+    #[cfg(windows)]
+    QuiesceWsl(Sender<Result<(), String>>),
     #[allow(dead_code)]
     Stop,
 }
 
+#[cfg(windows)]
+impl Cmd {
+    fn is_wsl_recovery_request(&self) -> bool {
+        matches!(self, Self::InspectWslRecovery | Self::InspectWslRegistrationRenewal | Self::RecoverWsl { .. })
+    }
+}
+
+struct WorkerRequest {
+    command: Cmd,
+    #[cfg(windows)]
+    custody: Option<WslCustody>,
+}
+
+impl From<Cmd> for WorkerRequest {
+    fn from(command: Cmd) -> Self {
+        Self {
+            command,
+            #[cfg(windows)]
+            custody: None,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+enum WslSettlement {
+    #[default]
+    Confirmed,
+    Unconfirmed(String),
+}
+
+#[cfg(windows)]
+impl WslSettlement {
+    fn result(&self) -> Result<(), String> {
+        match self {
+            Self::Confirmed => Ok(()),
+            Self::Unconfirmed(cause) => Err(format!("Завершение операции WSL не подтверждено. {cause}")),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WslRecoveryOfferAuthorization {
+    id: String,
+    cancellation: Arc<AtomicBool>,
+    renew_registration: bool,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WslLifecycle {
+    closing: bool,
+    quiescing: usize,
+    cancellation: Option<Arc<AtomicBool>>,
+    operation_requests: usize,
+    refresh_attempt: u64,
+    recovery_pending: bool,
+    recovery_offer: Option<WslRecoveryOfferAuthorization>,
+    settlement: WslSettlement,
+}
+
+#[cfg(windows)]
+impl WslLifecycle {
+    fn start_operation(&mut self) -> Arc<AtomicBool> {
+        let cancellation = Arc::default();
+        self.cancellation = Some(Arc::clone(&cancellation));
+        cancellation
+    }
+
+    fn cancel(&self) {
+        if let Some(cancellation) = &self.cancellation { cancellation.store(true, Ordering::SeqCst); }
+        self.invalidate_recovery_offer();
+    }
+
+    fn invalidate_recovery_offer(&self) {
+        if let Some(offer) = &self.recovery_offer { offer.cancellation.store(true, Ordering::SeqCst); }
+    }
+
+    fn confirmed_recovery_offer(&self, id: &str) -> Option<&WslRecoveryOfferAuthorization> {
+        self.recovery_offer.as_ref().filter(|offer|
+            offer.id == id && !offer.cancellation.load(Ordering::SeqCst))
+    }
+
+    fn has_recovery_offer(&self, id: &str) -> bool {
+        self.confirmed_recovery_offer(id).is_some()
+    }
+
+    fn begin_close(&mut self) {
+        self.closing = true;
+        self.cancel();
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WslWorkerState {
+    outstanding: AtomicUsize,
+    lifecycle: Mutex<WslLifecycle>,
+}
+
+#[cfg(windows)]
+impl WslWorkerState {
+    fn begin_close(&self) -> bool {
+        let mut lifecycle = self.lifecycle.lock().expect("WSL lifecycle lock");
+        lifecycle.begin_close();
+        self.outstanding.load(Ordering::SeqCst) != 0
+    }
+}
+
+#[cfg(windows)]
+struct WslQuiescence<'a>(&'a Mutex<WslLifecycle>);
+
+#[cfg(windows)]
+impl Drop for WslQuiescence<'_> {
+    fn drop(&mut self) { self.0.lock().expect("WSL lifecycle lock").quiescing -= 1; }
+}
+
+#[cfg(windows)]
+struct WslCustody {
+    worker: Arc<WslWorkerState>,
+    operation_request: bool,
+    owns_operation: bool,
+    started: bool,
+    refresh_attempt: Option<u64>,
+    recovery_request: bool,
+    recovery_offer_id: Option<String>,
+    renew_registration: bool,
+}
+
+#[cfg(windows)]
+impl WslCustody {
+    fn reserve_operation(worker: &WslWorkerState, lifecycle: &mut WslLifecycle) {
+        lifecycle.operation_requests += 1;
+        worker.outstanding.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn try_start_automatic(worker: &Arc<WslWorkerState>) -> Option<(Self, Arc<AtomicBool>)> {
+        let mut lifecycle = worker.lifecycle.lock().expect("WSL lifecycle lock");
+        if lifecycle.closing || lifecycle.quiescing != 0 || lifecycle.operation_requests != 0
+            || lifecycle.cancellation.is_some() || lifecycle.settlement.result().is_err()
+            || worker.outstanding.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        Self::reserve_operation(worker, &mut lifecycle);
+        let cancellation = lifecycle.start_operation();
+        Some((Self {
+            worker: Arc::clone(worker),
+            operation_request: true,
+            owns_operation: true,
+            started: true,
+            refresh_attempt: None,
+            recovery_request: false,
+            recovery_offer_id: None,
+            renew_registration: false,
+        }, cancellation))
+    }
+
+    #[cfg(test)]
+    fn receive(worker: &Arc<WslWorkerState>, command: &Cmd) -> Option<Self> {
+        let mut lifecycle = worker.lifecycle.lock().expect("WSL lifecycle lock");
+        Self::admit(worker, &mut lifecycle, command)
+    }
+
+    fn admit(worker: &Arc<WslWorkerState>, lifecycle: &mut WslLifecycle, command: &Cmd) -> Option<Self> {
+        let refresh = matches!(command, Cmd::RefreshWsl);
+        let recovery_request = command.is_wsl_recovery_request();
+        let operation_request = refresh || recovery_request || matches!(command, Cmd::ApplyWsl | Cmd::CheckWslLocal);
+        let mut refresh_attempt = None;
+        let mut recovery_offer_id = None;
+        let mut renew_registration = false;
+        if refresh {
+            if lifecycle.closing || lifecycle.quiescing != 0
+                || lifecycle.operation_requests != 0 || lifecycle.settlement.result().is_err()
+            {
+                return None;
+            }
+            let attempt = lifecycle.refresh_attempt.checked_add(1)?;
+            lifecycle.refresh_attempt = attempt;
+            lifecycle.cancellation = Some(Arc::default());
+            refresh_attempt = Some(attempt);
+        }
+        if recovery_request {
+            if lifecycle.closing || lifecycle.quiescing != 0 || lifecycle.operation_requests != 0
+                || lifecycle.cancellation.is_some() || lifecycle.settlement.result().is_err()
+            {
+                return None;
+            }
+            let token = Arc::default();
+            match command {
+                Cmd::InspectWslRecovery | Cmd::InspectWslRegistrationRenewal => {
+                    let id = wsl_installation::new_request_id().ok()?;
+                    lifecycle.invalidate_recovery_offer();
+                    renew_registration = matches!(command, Cmd::InspectWslRegistrationRenewal);
+                    lifecycle.recovery_offer = Some(WslRecoveryOfferAuthorization {
+                        id: id.clone(), cancellation: Arc::clone(&token), renew_registration,
+                    });
+                    recovery_offer_id = Some(id);
+                }
+                Cmd::RecoverWsl { offer, .. } => {
+                    renew_registration = lifecycle.confirmed_recovery_offer(offer)?.renew_registration;
+                }
+                _ => {}
+            }
+            lifecycle.cancellation = Some(token);
+            lifecycle.recovery_pending = true;
+        }
+        if operation_request {
+            Self::reserve_operation(worker, lifecycle);
+        } else if !command_overlaps_wsl_operation(command) || worker.outstanding.fetch_update(
+            Ordering::SeqCst, Ordering::SeqCst, |count| (count > 0).then(|| count + 1),
+        ).is_err() {
+            return None;
+        }
+        Some(Self {
+            worker: Arc::clone(worker),
+            operation_request,
+            owns_operation: refresh || recovery_request,
+            started: false,
+            refresh_attempt,
+            recovery_request,
+            recovery_offer_id,
+            renew_registration,
+        })
+    }
+
+    fn begin_operation(&mut self) -> Result<Arc<AtomicBool>, WslStartError> {
+        let mut lifecycle = self.worker.lifecycle.lock().expect("WSL lifecycle lock");
+        if lifecycle.closing || lifecycle.quiescing != 0 {
+            return Err(WslStartError::Cancelled("Операция WSL отменена до запуска."));
+        }
+        lifecycle.settlement.result().map_err(WslStartError::Failed)?;
+        if self.refresh_attempt.is_some() || self.recovery_request {
+            let cancellation = lifecycle.cancellation.as_ref().expect("reserved WSL operation token");
+            if cancellation.load(Ordering::SeqCst) {
+                return Err(WslStartError::Cancelled(if self.recovery_request {
+                    "Восстановление WSL отменено до запуска."
+                } else {
+                    "Поиск WSL отменён до запуска."
+                }));
+            }
+            self.started = true;
+            return Ok(Arc::clone(cancellation));
+        }
+        if lifecycle.cancellation.is_some() {
+            return Err(WslStartError::Failed("Предыдущая операция WSL ещё не завершена.".into()));
+        }
+        let cancellation = lifecycle.start_operation();
+        self.owns_operation = true;
+        self.started = true;
+        Ok(cancellation)
+    }
+
+    fn finish_operation(&mut self, settlement: WslSettlement) {
+        let mut lifecycle = self.worker.lifecycle.lock().expect("WSL lifecycle lock");
+        if matches!(&settlement, WslSettlement::Unconfirmed(_)) {
+            lifecycle.cancel();
+            lifecycle.settlement = settlement;
+        }
+        lifecycle.cancellation = None;
+        if self.recovery_request {
+            lifecycle.recovery_pending = false;
+        }
+        self.owns_operation = false;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WslCustody {
+    fn drop(&mut self) {
+        if self.owns_operation {
+            let settlement = if self.started {
+                WslSettlement::Unconfirmed("Владелец операции завершился до получения результата.".into())
+            } else {
+                WslSettlement::Confirmed
+            };
+            self.finish_operation(settlement);
+        }
+        if self.operation_request {
+            let mut lifecycle = self.worker.lifecycle.lock().expect("WSL lifecycle lock");
+            lifecycle.operation_requests -= 1;
+        }
+        self.worker.outstanding.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Worker {
-    tx: Sender<Cmd>,
+    tx: Sender<WorkerRequest>,
+    #[cfg(windows)]
+    thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    wsl_state: Arc<WslWorkerState>,
 }
 
 #[cfg(test)]
-pub(crate) fn test_worker() -> (Worker, Receiver<Cmd>) {
+pub(crate) struct TestWorkerReceiver(Receiver<WorkerRequest>);
+
+#[cfg(test)]
+impl TestWorkerReceiver {
+    pub(crate) fn try_recv(&self) -> Result<Cmd, mpsc::TryRecvError> {
+        self.0.try_recv().map(|request| request.command)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_worker() -> (Worker, TestWorkerReceiver) {
     let (tx, rx) = mpsc::channel();
-    (Worker { tx }, rx)
+    (
+        Worker {
+            tx,
+            #[cfg(windows)]
+            thread: None,
+            #[cfg(windows)]
+            wsl_state: Arc::default(),
+        },
+        TestWorkerReceiver(rx),
+    )
 }
 
 impl Worker {
     pub fn send(&self, cmd: Cmd) {
-        // A closed worker means the app is going down; there is nothing useful
-        // to do about it and nothing to tell the user.
-        let _ = self.tx.send(cmd);
+        #[cfg(windows)]
+        self.send_with_wsl_custody(cmd);
+        #[cfg(not(windows))]
+        let _ = self.tx.send(cmd.into());
+    }
+
+    #[cfg(windows)]
+    pub fn quiesce_wsl(&self) -> Result<(), String> {
+        let (settled, completion) = mpsc::channel();
+        let (_quiescence, queued) = {
+            let mut lifecycle = self.wsl_state.lifecycle.lock().expect("WSL lifecycle lock");
+            lifecycle.settlement.result()?;
+            lifecycle.invalidate_recovery_offer();
+            if self.wsl_state.outstanding.load(Ordering::SeqCst) == 0 { return Ok(()); }
+            lifecycle.quiescing += 1;
+            lifecycle.cancel();
+            (WslQuiescence(&self.wsl_state.lifecycle), self.tx.send(Cmd::QuiesceWsl(settled).into()))
+        };
+        queued
+            .map_err(|error| self.quiescence_channel_error(format!("Не удалось передать запрос завершения WSL: {error}")))?;
+        completion.recv()
+            .map_err(|error| self.quiescence_channel_error(format!("Не получен результат завершения WSL: {error}")))?
+    }
+
+    #[cfg(windows)]
+    fn quiescence_channel_error(&self, error: String) -> String {
+        let lifecycle = self.wsl_state.lifecycle.lock().expect("WSL lifecycle lock");
+        match lifecycle.settlement.result() {
+            Ok(()) => error,
+            Err(cause) => format!("{error}. {cause}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !self.wsl_state.begin_close() { return; }
+        let _ = self.tx.send(Cmd::Stop.into());
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
 }
 
 /// Starts the worker. `wake` is called after every event so the UI thread
 /// repaints — egui sleeps until something asks it not to.
 pub fn spawn(events: Sender<Event>, wake: Box<dyn Fn() + Send>) -> Worker {
-    let (tx, rx) = mpsc::channel::<Cmd>();
+    let (tx, rx) = mpsc::channel::<WorkerRequest>();
     // The worker keeps a sender of its own, for the one job it hands to a
     // thread and gets an answer back from (`RemeasureVpn`). It means the
-    // channel never disconnects, so the loop does not end when the window drops
-    // its `Worker` — which costs nothing here, because the window closing is the
-    // process exiting.
+    // channel stays connected until Stop or process exit. An idle window still
+    // leaves the desktop worker detached when it closes.
     let own = tx.clone();
-    std::thread::Builder::new()
+    #[cfg(windows)]
+    let wsl_state = Arc::new(WslWorkerState::default());
+    #[cfg(windows)]
+    let worker_state = Arc::clone(&wsl_state);
+    let _thread = std::thread::Builder::new()
         .name("ops".to_string())
-        .spawn(move || run_worker(rx, own, events, wake))
+        .spawn(move || run_worker(rx, own, events, wake, #[cfg(windows)] worker_state))
         .ok();
-    Worker { tx }
+    Worker {
+        tx,
+        #[cfg(windows)]
+        thread: _thread,
+        #[cfg(windows)]
+        wsl_state,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The worker loop
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PendingSettingsReadback {
+    released_carrier: bool,
+}
+
 struct Ctx {
     events: Sender<Event>,
     wake: Box<dyn Fn() + Send>,
     settings: Settings,
+    #[cfg(windows)]
+    settings_readback: Option<PendingSettingsReadback>,
     /// Whether the *proxy variable* rename landed in this session's patch run.
     ///
     /// Not a process-wide flag: the console build died after one run, so a
@@ -426,6 +836,16 @@ struct Ctx {
     /// `ensure_route_carrier` switched the local-proxy wish on, rather than the
     /// user: only then does letting go of the last route switch it off again.
     carrier_set_proxy: bool,
+    #[cfg(windows)]
+    wsl: WslController,
+    #[cfg(windows)]
+    wsl_custody: Option<WslCustody>,
+    #[cfg(windows)]
+    wsl_refresh_result: Option<WslRefreshResult>,
+    #[cfg(windows)]
+    wsl_dispatch_error: Option<String>,
+    #[cfg(windows)]
+    wsl_desktop_observation: Option<DesktopDiscovery>,
 }
 
 /// How much of the system a refresh is allowed to ask about.
@@ -456,21 +876,226 @@ impl Ctx {
     }
 }
 
+#[cfg(windows)]
+fn desktop_candidates(installs: &[InstallRow]) -> impl Iterator<Item = &Path> {
+    installs.iter().filter(|row| row.label == INSTALL_KINDS[0]).filter_map(|row| row.path.as_deref())
+}
+
+#[cfg(windows)]
+fn change_wsl_preferences(ctx: &mut Ctx, preferences: WslPreferences) {
+    if let Err(error) = ctx.settings.save_wsl_preferences(preferences) {
+        ctx.log(Level::Err, error);
+    }
+    push_status(ctx, Scan::Settings);
+}
+
+#[cfg(windows)]
+fn poll_wsl(ctx: &mut Ctx, closing: bool) {
+    let previous_refresh = ctx.wsl.manual_refresh_result();
+    if let Some(diagnostics) = ctx.wsl.poll() {
+        for diagnostic in diagnostics {
+            ctx.log(Level::Warn, diagnostic);
+        }
+        let native_refresh = ctx.wsl.manual_refresh_result().filter(|result| Some(*result) != previous_refresh);
+        let custody = if ctx.wsl.has_owned_operation() { None } else { ctx.wsl_custody.take() };
+        let refresh = custody.as_ref().and_then(|custody| {
+            wsl_discovery::record_refresh_result(ctx, custody,
+                native_refresh.map_or(WslRefreshOutcome::Unconfirmed, |result| result.outcome))
+        });
+        if let Some(refresh) = refresh.filter(|result| result.outcome == WslRefreshOutcome::Completed) {
+            let installed = ctx.last.as_ref().map(|status| status.installs.as_slice()).unwrap_or_default();
+            let desktop = qualify_displayed_desktop(installed);
+            ctx.wsl_desktop_observation = Some(match &desktop {
+                Ok(_) => DesktopDiscovery::Present,
+                Err(error) => error.clone(),
+            });
+            if !closing {
+                let observation = wsl_discovery::wsl_snapshot(ctx);
+                let preflight = selected_wsl_registrations(&observation).and_then(|count| {
+                    let Some(registered) = count else { return Ok(None) };
+                    let mut desktop = desktop.map_err(|error| {
+                        error.error().unwrap_or("Установка Desktop не подтверждена.").to_owned()
+                    })?;
+                    receive_wsl_preflight(&ctx.settings, &mut desktop)?;
+                    Ok(Some((registered.len(), desktop.len())))
+                });
+                match preflight {
+                    Ok(Some((distributions, desktops))) => {
+                        ctx.log(Level::Info, format!(
+                            "Проверка WSL №{}: подтверждены сохранённый выбор, дистрибутивы ({distributions}), установки Desktop ({desktops}) и файлы пакета. Изменения не применялись.",
+                            refresh.attempt,
+                        ));
+                        if routes_want_relay(&ctx.settings) {
+                            let observation = match wsl_installation::observe_wsl_local_listener() {
+                                Ok(Some(listener)) => format!("подтверждён владелец локального слушателя Windows {}", listener.addr()),
+                                Ok(None) => "локальный слушатель Windows не обнаружен".into(),
+                                Err(error) => format!("владелец локального слушателя Windows не подтверждён: {}",
+                                    crate::utils::mask_path(&error).replace(char::is_control, " ")),
+                            };
+                            ctx.log(Level::Info, format!("Наблюдение WSL №{}: {observation}.", refresh.attempt));
+                        }
+                    }
+                    Ok(None) => {},
+                    Err(error) => ctx.log(Level::Warn, format!(
+                        "Проверка WSL №{} не подтверждена: {}",
+                        refresh.attempt,
+                        crate::utils::mask_path(&error).replace(char::is_control, " "),
+                    )),
+                }
+            }
+        }
+        wsl_discovery::publish_wsl_status(ctx, custody);
+    }
+}
+
+#[cfg(windows)]
+fn wsl_settlement(controller: &WslController) -> WslSettlement {
+    match controller.unconfirmed_settlement() {
+        Some(cause) => WslSettlement::Unconfirmed(cause.to_owned()),
+        None => WslSettlement::Confirmed,
+    }
+}
+
+#[cfg(windows)]
+fn start_wsl_operation(ctx: &mut Ctx, custody: Option<WslCustody>,
+    start: impl FnOnce(&mut Ctx, Arc<AtomicBool>) -> Result<(), String>) -> Result<(), String> {
+    let mut custody = custody.ok_or("Владелец операции WSL не подтверждён.")?;
+    let cancellation = custody.begin_operation().map_err(|error| error.to_string())?;
+    let result = start(ctx, cancellation);
+    if result.is_ok() {
+        ctx.wsl_custody = Some(custody);
+    } else {
+        custody.finish_operation(WslSettlement::Confirmed);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn dispatch_wsl_recovery(
+    ctx: &mut Ctx,
+    custody: Option<WslCustody>,
+    start: impl FnOnce(&mut WslController, Arc<AtomicBool>) -> Result<(), String>,
+) {
+    let Some(mut custody) = custody else { return; };
+    let cancelled = match custody.begin_operation() {
+        Ok(cancel) if !cancel.load(Ordering::SeqCst) => {
+            if start(&mut ctx.wsl, cancel.clone()).is_ok() {
+                if custody.recovery_offer_id.is_none() {
+                    let lifecycle = custody.worker.lifecycle.lock().expect("WSL lifecycle lock");
+                    lifecycle.invalidate_recovery_offer();
+                }
+                ctx.wsl_custody = Some(custody);
+                wsl_discovery::publish_wsl_status(ctx, None);
+                return;
+            }
+            cancel.load(Ordering::SeqCst)
+        }
+        Ok(_) | Err(WslStartError::Cancelled(_)) => true,
+        Err(WslStartError::Failed(_)) => false,
+    };
+    if cancelled {
+        ctx.wsl.cancelled_before_recovery(custody.renew_registration);
+    } else {
+        ctx.log(Level::Warn, "Восстановление WSL не началось. Проверьте выбранный вариант.");
+    }
+    wsl_discovery::publish_wsl_status(ctx, Some(custody));
+}
+
+#[cfg(windows)]
+fn command_overlaps_wsl_operation(command: &Cmd) -> bool {
+    matches!(command,
+        Cmd::Set(..) | Cmd::SetTheme(_) | Cmd::AddPath(_) | Cmd::ForgetPath(_) | Cmd::PatchInstall(_) | Cmd::UnpatchInstall(_)
+        | Cmd::SetOwnProxy { .. } | Cmd::SetCustomDns(_) | Cmd::SetGroupKey { .. }
+        | Cmd::SetProvider(..) | Cmd::ReorderProviders(_) | Cmd::EnableAll | Cmd::Repair | Cmd::Deactivate)
+}
+
+#[cfg(windows)]
+fn require_confirmed_settings_for_command(
+    ctx: &mut Ctx,
+    command: &Cmd,
+    reread: impl FnOnce() -> Option<Settings>,
+) -> Result<(), &'static str> {
+    let Some(pending) = ctx.settings_readback else { return Ok(()); };
+    if !command_overlaps_wsl_operation(command) && !matches!(command,
+        Cmd::SetTheme(_) | Cmd::SetWslEnabled(_) | Cmd::SetWslDistro { .. }
+        | Cmd::ApplyWsl | Cmd::CheckWslLocal) {
+        return Ok(());
+    }
+    if settle_settings_readback(ctx, reread(), pending.released_carrier) {
+        Ok(())
+    } else {
+        Err("Команда не начата: текущие настройки не удалось подтвердить. Повторите после восстановления доступа.")
+    }
+}
+
+#[cfg(windows)]
+fn settle_wsl_worker(ctx: &mut Ctx) {
+    ctx.wsl.request_cancel();
+    while ctx.wsl.has_owned_operation() {
+        poll_wsl(ctx, true);
+        if ctx.wsl.has_owned_operation() {
+            std::thread::sleep(WSL_RECEIVE_INTERVAL);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn settle_wsl_before_deactivation(ctx: &mut Ctx) -> Result<(), String> {
+    settle_wsl_worker(ctx);
+    wsl_settlement(&ctx.wsl).result()
+}
+
+#[cfg(windows)]
+fn receive_worker_command(ctx: &mut Ctx, rx: &Receiver<WorkerRequest>,
+    deferred: &mut VecDeque<WorkerRequest>) -> Option<WorkerRequest> {
+    loop {
+        poll_wsl(ctx, false);
+        if !ctx.wsl.holds_settings_snapshot() {
+            if let Some(command) = deferred.pop_front() {
+                return Some(command);
+            }
+        }
+        if !ctx.wsl.has_owned_operation() {
+            return rx.recv().ok();
+        }
+        match rx.recv_timeout(WSL_RECEIVE_INTERVAL) {
+            Ok(request) if matches!(&request.command, Cmd::Stop | Cmd::QuiesceWsl(_)) => {
+                settle_wsl_worker(ctx);
+                deferred.push_back(request);
+            }
+            Ok(request) if ctx.wsl.holds_settings_snapshot() && command_overlaps_wsl_operation(&request.command) => {
+                // Keep desktop/settings changes on their existing worker, but
+                // serialize them with the WSL runtime writer.
+                deferred.push_back(request);
+            }
+            Ok(command) => return Some(command),
+            Err(mpsc::RecvTimeoutError::Timeout) => {},
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                settle_wsl_worker(ctx);
+                deferred.push_back(Cmd::Stop.into());
+            }
+        }
+    }
+}
+
 /// True while a VPN measurement is out at a thread. One at a time: the watcher
 /// can ask again before the last answer is back, and two PowerShell probes
 /// racing produce the same answer twice at twice the cost.
 static MEASURING_VPN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn run_worker(
-    rx: Receiver<Cmd>,
-    own: Sender<Cmd>,
+    rx: Receiver<WorkerRequest>,
+    own: Sender<WorkerRequest>,
     events: Sender<Event>,
     wake: Box<dyn Fn() + Send>,
+    #[cfg(windows)] wsl_state: Arc<WslWorkerState>,
 ) {
     let mut ctx = Ctx {
         events,
         wake,
         settings: Settings::load(),
+        #[cfg(windows)]
+        settings_readback: None,
         proxy_var_carried: None,
         proxy_var_retryable: false,
         patched_seen: HashMap::new(),
@@ -479,25 +1104,136 @@ fn run_worker(
         last: None,
         dns_probe: (false, false),
         carrier_set_proxy: false,
+        #[cfg(windows)]
+        wsl: WslController::default(),
+        #[cfg(windows)]
+        wsl_custody: None,
+        #[cfg(windows)]
+        wsl_refresh_result: None,
+        #[cfg(windows)]
+        wsl_dispatch_error: None,
+        #[cfg(windows)]
+        wsl_desktop_observation: None,
     };
 
     settle_decline(&mut ctx);
     startup_housekeeping(&mut ctx);
 
     push_status(&mut ctx, Scan::Deep);
-    if auto_patch_found(&mut ctx) {
+    if auto_patch_found(&mut ctx, #[cfg(windows)] &wsl_state) {
         push_status(&mut ctx, Scan::Deep);
     } else {
         push_status(&mut ctx, Scan::System);
     }
 
-    while let Ok(cmd) = rx.recv() {
+    #[cfg(windows)]
+    let mut deferred = VecDeque::new();
+    let mut deactivated = None;
+    loop {
+        #[cfg(windows)]
+        let command = receive_worker_command(&mut ctx, &rx, &mut deferred);
+        #[cfg(not(windows))]
+        let command = rx.recv().ok();
+        let Some(request) = command else { break };
+        #[cfg(windows)]
+        let custody = request.custody;
+        let cmd = request.command;
+        #[cfg(windows)]
+        if let Err(error) = require_confirmed_settings_for_command(&mut ctx, &cmd, reread_settings) {
+            match cmd {
+                Cmd::SetOwnProxy { .. } => proxy_saved(&ctx, Cap::OwnProxy, Err(error.into())),
+                Cmd::SetGroupKey { .. } => proxy_saved(&ctx, Cap::GroupProxy, Err(error.into())),
+                _ => ctx.log(Level::Err, error),
+            }
+            continue;
+        }
         match cmd {
-            Cmd::Stop => return,
+            Cmd::Stop => break,
+            #[cfg(windows)]
+            Cmd::QuiesceWsl(settled) => { let _ = settled.send(wsl_settlement(&ctx.wsl).result()); }
+            #[cfg(windows)]
+            Cmd::RefreshWsl => {
+                wsl_discovery::dispatch_refresh(&mut ctx, custody.expect("admitted refresh"), |controller, token|
+                    controller.request_discovery(DiscoveryOrigin::Manual, token));
+            }
+            #[cfg(windows)]
+            Cmd::CancelWsl => unreachable!("cancellation is applied at admission"),
+            #[cfg(windows)]
+            Cmd::CancelWslRecoveryOffer { .. } => unreachable!("offer cancellation is applied at admission"),
+            #[cfg(windows)]
+            Cmd::ApplyWsl => {
+                let result = start_wsl_operation(&mut ctx, custody, |ctx, cancellation| {
+                    let status = wsl_discovery::wsl_snapshot(ctx);
+                    wsl_apply_eligibility(&status, &ctx.settings)?;
+                    let saved = crate::settings::saved_local_wsl_intent_sha256(&ctx.settings)?;
+                    ctx.wsl.request_apply(&ctx.settings, saved, cancellation)
+                });
+                if let Err(error) = result {
+                    ctx.log(Level::Warn, crate::utils::mask_path(&error).replace(char::is_control, " "));
+                }
+                push_status(&mut ctx, Scan::Settings);
+            }
+            #[cfg(windows)]
+            Cmd::InspectWslRecovery | Cmd::InspectWslRegistrationRenewal => {
+                let id = custody.as_ref().and_then(|owner| owner.recovery_offer_id.clone());
+                let renew_registration = custody.as_ref().is_some_and(|owner| owner.renew_registration);
+                dispatch_wsl_recovery(&mut ctx, custody, |controller, cancellation| {
+                    controller.request_recovery_offer(
+                        id.ok_or("Выбор для восстановления WSL не создан.")?, renew_registration, cancellation,
+                    )
+                });
+            }
+            #[cfg(windows)]
+            Cmd::RecoverWsl { offer, option } => {
+                dispatch_wsl_recovery(&mut ctx, custody, |controller, cancellation| {
+                    controller.request_recovery_choice(&offer, &option, cancellation)
+                });
+            }
+            #[cfg(windows)]
+            Cmd::CheckWslLocal => {
+                let check = start_wsl_operation(&mut ctx, custody, |ctx, cancellation| {
+                    let status = wsl_discovery::wsl_snapshot(ctx);
+                    let selected = local_wsl_selection(&status)?.into_iter().cloned().collect();
+                    let saved = crate::settings::saved_local_wsl_intent_sha256(&ctx.settings)
+                        .map_err(|_| "Сохранённый выбор WSL не подтверждён.")?;
+                    ctx.wsl.request_local_check(saved, selected, cancellation)
+                });
+                if let Err(error) = check {
+                    ctx.log(Level::Warn, error);
+                }
+                push_status(&mut ctx, Scan::Settings);
+            }
+            #[cfg(windows)]
+            Cmd::SetWslEnabled(enabled) => {
+                if ctx.wsl.is_pending() {
+                    ctx.log(Level::Warn, "Дождитесь завершения операции WSL.");
+                    continue;
+                }
+                if !wsl_discovery::wsl_snapshot(&ctx).can_change_enabled() {
+                    ctx.log(Level::Warn, "Обновите список WSL перед изменением настроек.");
+                    continue;
+                }
+                let distros = ctx.settings.wsl.as_ref().map(|p| p.distros.clone()).unwrap_or_default();
+                change_wsl_preferences(&mut ctx, WslPreferences { enabled, distros });
+            }
+            #[cfg(windows)]
+            Cmd::SetWslDistro { name, selected } => {
+                let status = wsl_discovery::wsl_snapshot(&ctx);
+                if name.is_empty() || name.chars().any(char::is_control) || !status.can_set_distro(&name, selected) {
+                    ctx.log(Level::Err, "Дистрибутив не подтверждён. Обновите список WSL.");
+                    continue;
+                }
+                let Some(mut preferences) = status.preferences else { continue };
+                preferences.distros.retain(|old| old != &name);
+                if selected {
+                    preferences.distros.push(name);
+                }
+                change_wsl_preferences(&mut ctx, preferences);
+            }
             Cmd::SetTheme(mode) => {
                 if ctx.settings.theme != mode {
                     ctx.settings.theme = mode;
-                    ctx.settings.save();
+                    save_allows_followup(&mut ctx);
                 }
             }
             // Off the queue, not on it. The measurement drives PowerShell and
@@ -518,11 +1254,14 @@ fn run_worker(
                                 && background::is_running()
                                 && relay_reporting();
                             MEASURING_VPN.store(false, Ordering::SeqCst);
-                            let _ = back.send(Cmd::Probed {
-                                vpn,
-                                relay,
-                                relay_egress,
-                            });
+                            let _ = back.send(
+                                Cmd::Probed {
+                                    vpn,
+                                    relay,
+                                    relay_egress,
+                                }
+                                .into(),
+                            );
                         });
                     if spawned.is_err() {
                         // Or the flag would stay raised and this window would
@@ -569,23 +1308,22 @@ fn run_worker(
                 let _ = ctx.events.send(Event::PaidRestartNeeded(list));
                 (ctx.wake)();
             }
-            Cmd::Set(cap, on) => {
-                ctx.busy(Some(cap.title()));
-                apply(&mut ctx, cap, on);
-                ctx.settings.save();
-                push_status(&mut ctx, scan_after(cap));
-                // Turning auto-patch on is asking for Antigravity to be patched;
-                // waiting for the watchdog's next poll would show the switch on
-                // and the install still grey.
-                if cap == Cap::Watchdog && on && auto_patch_found(&mut ctx) {
-                    push_status(&mut ctx, Scan::Deep);
-                }
-                ctx.busy(None);
-            }
+            #[cfg(windows)]
+            Cmd::Set(Cap::ClientPatch, false) => run_legacy_unpatch(&mut ctx, None),
+            Cmd::Set(cap, on) => run_set_command(&mut ctx, cap, on,
+                #[cfg(windows)] &wsl_state, |ctx| apply(ctx, cap, on)),
             Cmd::AddPath(p) => {
                 if !ctx.settings.manual_paths.contains(&p) {
-                    ctx.settings.manual_paths.push(p);
-                    ctx.settings.save();
+                    let mut requested = ctx.settings.clone();
+                    requested.manual_paths.push(p);
+                    match save_settings_disposition(&requested) {
+                        Ok(_) => ctx.settings = requested,
+                        Err(reason) => {
+                            let error = refresh_after_protected_save(&mut ctx, reason);
+                            ctx.log(Level::Err, error);
+                            continue;
+                        }
+                    }
                 }
                 #[cfg(windows)]
                 if is_admin()
@@ -597,7 +1335,7 @@ fn run_worker(
                 ctx.busy(Some("Проверка установок"));
                 push_status(&mut ctx, Scan::Deep);
                 // The path the user just pointed at is an install found at last.
-                if auto_patch_found(&mut ctx) {
+                if auto_patch_found(&mut ctx, #[cfg(windows)] &wsl_state) {
                     push_status(&mut ctx, Scan::Deep);
                 }
                 ctx.busy(None);
@@ -611,6 +1349,9 @@ fn run_worker(
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
+            #[cfg(windows)]
+            Cmd::UnpatchInstall(p) => run_legacy_unpatch(&mut ctx, Some(&p)),
+            #[cfg(not(windows))]
             Cmd::UnpatchInstall(p) => {
                 ctx.busy(Some("Снятие патча"));
                 unpatch_single_install(&mut ctx, &p);
@@ -619,7 +1360,7 @@ fn run_worker(
             }
             Cmd::ForgetPath(p) => {
                 ctx.settings.manual_paths.retain(|x| x != &p);
-                ctx.settings.save();
+                save_allows_followup(&mut ctx);
                 push_status(&mut ctx, Scan::System);
             }
             Cmd::SetOwnProxy { text, enable } => {
@@ -627,14 +1368,14 @@ fn run_worker(
                 let enable = enable
                     || ctx.settings.own_proxy_enabled
                     || ctx.last.as_ref().is_some_and(|status| status.own_proxy.is_on());
-                let result = set_own_proxy(&mut ctx, &text, enable);
+                let result = set_own_proxy(&mut ctx, &text, enable).map_err(OwnProxyError::message);
                 push_status(&mut ctx, Scan::System);
                 proxy_saved(&ctx, Cap::OwnProxy, result);
                 ctx.busy(None);
             }
             Cmd::SetCustomDns(text) => {
                 set_custom_dns(&mut ctx, &text);
-                ctx.settings.save();
+                save_allows_followup(&mut ctx);
                 push_status(&mut ctx, Scan::Settings);
             }
             Cmd::SetGroupKey { text, enable } => {
@@ -649,7 +1390,7 @@ fn run_worker(
             Cmd::EnableAll => {
                 ctx.busy(Some("Включаю"));
                 enable_all(&mut ctx);
-                ctx.settings.save();
+                save_allows_followup(&mut ctx);
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
@@ -660,27 +1401,28 @@ fn run_worker(
                     ctx.busy(None);
                     continue;
                 }
-                ctx.settings.client_patch = false;
-                ctx.settings.auto_patch = false;
-                ctx.settings.patch_declined = true;
-                ctx.settings.dns = false;
-                ctx.settings.local_proxy = false;
-                ctx.settings.group_proxy = false;
-                ctx.settings.own_proxy_enabled = false;
-                if !ctx.settings.save() {
-                    ctx.log(Level::Err, "Не удалось сохранить отключение автопатча; откат не начат.");
+                #[cfg(windows)]
+                if let Err(error) = settle_wsl_before_deactivation(&mut ctx) {
+                    ctx.log(Level::Err, format!("Деактивация не начата. {error}"));
                     ctx.busy(None);
                     continue;
                 }
-                let mut errors = crate::deactivate::run(&ctx.settings.manual_paths);
-                #[cfg(windows)]
-                if let Err(error) = crate::windows_shell::startup(Some(false)) {
-                    errors.push(format!("Автозапуск AI Unlocker: {error}"));
+                #[cfg(not(windows))]
+                {
+                    ctx.settings.disable_for_deactivation();
+                    if !ctx.settings.save() {
+                        ctx.log(Level::Err, "Не удалось сохранить отключение автопатча; откат не начат.");
+                        ctx.busy(None);
+                        continue;
+                    }
                 }
+                #[cfg(windows)]
+                let (errors, retained_user_state) = crate::deactivate::run(&mut ctx.settings);
+                #[cfg(not(windows))]
+                let (errors, retained_user_state) = crate::deactivate::run(&ctx.settings.manual_paths);
                 if errors.is_empty() {
-                    let _ = ctx.events.send(Event::Deactivated);
-                    (ctx.wake)();
-                    return;
+                    deactivated = Some(retained_user_state);
+                    break;
                 }
                 for error in errors {
                     ctx.log(Level::Err, error);
@@ -691,21 +1433,18 @@ fn run_worker(
             }
             Cmd::Repair => {
                 ctx.busy(Some("Чиню службу обхода"));
-                repair(&mut ctx);
-                ctx.settings.save();
+                match repair(&mut ctx) {
+                    Ok(()) => { save_allows_followup(&mut ctx); }
+                    Err(error) => ctx.log(Level::Err, error),
+                }
                 push_status(&mut ctx, Scan::System);
                 ctx.busy(None);
             }
             Cmd::ReorderProviders(order) => {
-                ctx.settings.provider_order = order;
-                ctx.settings.save();
-                ctx.log(
-                    Level::Info,
-                    match first_enabled_provider(&ctx.settings) {
-                        Some(n) => format!("Порядок DNS изменён, первый — {}", n),
-                        None => "Порядок DNS изменён.".to_string(),
-                    },
-                );
+                match reorder_providers_notice(&mut ctx, order, save_command_settings) {
+                    Ok(notice) => ctx.log(Level::Info, notice),
+                    Err(error) => ctx.log(Level::Err, error),
+                }
                 // The order is ours alone — nothing on the machine changed, so
                 // there is nothing on the machine to re-read.
                 push_status(&mut ctx, Scan::Settings);
@@ -734,7 +1473,7 @@ fn run_worker(
                         ),
                     );
                 }
-                ctx.settings.save();
+                let allow_reapply = save_allows_followup(&mut ctx);
                 // The switch is shown as flipped **now**: the file is written and
                 // the relay re-reads it within seconds. Rewriting the NRPT rules
                 // is PowerShell and takes a second or more, so it comes after,
@@ -744,13 +1483,28 @@ fn run_worker(
                 let in_rules = crate::resolvers::udp_provider_names()
                     .iter()
                     .any(|n| n.eq_ignore_ascii_case(&name));
-                if in_rules && reapply_dns_rules(&mut ctx) {
+                if allow_reapply && in_rules && reapply_dns_rules(&mut ctx) {
                     // Only when the rules were actually rewritten is there
                     // anything new on the machine to read back.
                     push_status(&mut ctx, Scan::System);
                 }
             }
         }
+    }
+    #[cfg(windows)]
+    if deactivated.is_some() {
+        wsl_state.begin_close();
+        wsl_discovery::cancel_queued_refreshes(&mut ctx, &rx);
+    }
+    finish_worker(&mut ctx, deactivated);
+}
+
+fn finish_worker(ctx: &mut Ctx, deactivated: Option<bool>) {
+    #[cfg(windows)]
+    settle_wsl_worker(ctx);
+    if let Some(retained_user_state) = deactivated {
+        let _ = ctx.events.send(Event::Deactivated { retained_user_state });
+        (ctx.wake)();
     }
 }
 
@@ -870,6 +1624,19 @@ fn first_enabled_provider(s: &Settings) -> Option<&'static str> {
         .find(|n| provider_on(s, n))
 }
 
+fn reorder_providers_notice(
+    ctx: &mut Ctx,
+    order: Vec<String>,
+    save: impl FnOnce(&mut Ctx) -> Result<bool, String>,
+) -> Result<String, String> {
+    ctx.settings.provider_order = order;
+    save(ctx)?;
+    Ok(match first_enabled_provider(&ctx.settings) {
+        Some(n) => format!("Порядок DNS изменён, первый — {}", n),
+        None => "Порядок DNS изменён.".to_string(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
@@ -891,6 +1658,247 @@ fn scan_after(cap: Cap) -> Scan {
         }
         Cap::GroupProxy => Scan::Settings,
     }
+}
+
+#[cfg(windows)]
+fn settings_save_disposition(outcome: crate::settings::SettingsSaveOutcome) -> Result<bool, &'static str> {
+    use crate::settings::SettingsSaveOutcome;
+    match outcome {
+        SettingsSaveOutcome::Saved => Ok(true),
+        SettingsSaveOutcome::OrdinaryNotPublished(_) => Ok(false),
+        SettingsSaveOutcome::GuardRefused(_) => Err("Сохранение настроек остановлено проверкой защиты WSL."),
+        SettingsSaveOutcome::PublishedUnconfirmed(_) => Err("Запись настроек опубликована, но её результат не подтверждён."),
+        SettingsSaveOutcome::Unknown(_) => Err("Результат сохранения настроек не подтверждён."),
+    }
+}
+
+fn save_settings_disposition(settings: &Settings) -> Result<bool, &'static str> {
+    #[cfg(windows)]
+    { settings_save_disposition(settings.save_classified()) }
+    #[cfg(not(windows))]
+    { Ok(settings.save()) }
+}
+
+fn reread_settings() -> Option<Settings> {
+    #[cfg(windows)]
+    { Settings::load_confirmed().ok() }
+    #[cfg(not(windows))]
+    { None }
+}
+
+fn refresh_after_protected_save(ctx: &mut Ctx, reason: &str) -> String {
+    refresh_after_protected_save_with(ctx, reason, false, reread_settings)
+}
+
+fn refresh_after_protected_save_with(
+    ctx: &mut Ctx,
+    reason: &str,
+    released_carrier: bool,
+    reread: impl FnOnce() -> Option<Settings>,
+) -> String {
+    if settle_settings_readback(ctx, reread(), released_carrier) {
+        format!("{reason} Текущие настройки перечитаны.")
+    } else {
+        format!("{reason} Не удалось перечитать текущие настройки.")
+    }
+}
+
+fn settle_settings_readback(ctx: &mut Ctx, current: Option<Settings>, released_carrier: bool) -> bool {
+    #[cfg(windows)]
+    {
+        ctx.settings_readback = current.is_none().then_some(PendingSettingsReadback { released_carrier });
+    }
+    if let Some(current) = current {
+        if released_carrier {
+            ctx.carrier_set_proxy = current.local_proxy;
+        }
+        ctx.settings = current;
+        true
+    } else {
+        // Do not restore a snapshot older than effects or inner saves.
+        if released_carrier {
+            ctx.carrier_set_proxy = true;
+        }
+        false
+    }
+}
+
+fn save_command_settings(ctx: &mut Ctx) -> Result<bool, String> {
+    save_settings_disposition(&ctx.settings)
+        .map_err(|reason| refresh_after_protected_save(ctx, reason))
+}
+
+fn save_allows_followup(ctx: &mut Ctx) -> bool {
+    match save_command_settings(ctx) {
+        Ok(_) => true,
+        Err(error) => {
+            ctx.log(Level::Err, error);
+            false
+        }
+    }
+}
+
+fn save_set_tail_with(
+    ctx: &mut Ctx,
+    previously_owned_carrier: bool,
+    save: impl FnOnce(&Settings) -> Result<bool, &'static str>,
+    reread: impl FnOnce() -> Option<Settings>,
+) -> Result<bool, String> {
+    save(&ctx.settings).map_err(|reason| {
+        let released = previously_owned_carrier && !ctx.carrier_set_proxy && !ctx.settings.local_proxy;
+        refresh_after_protected_save_with(ctx, reason, released, reread)
+    })
+}
+
+fn run_set_command(ctx: &mut Ctx, cap: Cap, on: bool,
+    #[cfg(windows)] wsl_state: &Arc<WslWorkerState>, effect: impl FnOnce(&mut Ctx) -> Result<(), String>) {
+    run_set_command_with(
+        ctx,
+        cap,
+        on,
+        effect,
+        |ctx, previously_owned| save_set_tail_with(ctx, previously_owned, save_settings_disposition, reread_settings),
+        |ctx, scan, error| {
+            if let Some(error) = error {
+                ctx.log(Level::Err, error);
+            }
+            push_status(ctx, scan);
+        },
+        |ctx| auto_patch_found(ctx, #[cfg(windows)] wsl_state),
+    );
+}
+
+fn run_set_command_with(
+    ctx: &mut Ctx,
+    cap: Cap,
+    on: bool,
+    effect: impl FnOnce(&mut Ctx) -> Result<(), String>,
+    save: impl FnOnce(&mut Ctx, bool) -> Result<bool, String>,
+    mut status: impl FnMut(&mut Ctx, Scan, Option<String>),
+    auto_patch: impl FnOnce(&mut Ctx) -> bool,
+) {
+    ctx.busy(Some(cap.title()));
+    let previously_owned = ctx.carrier_set_proxy;
+    let result = effect(ctx).and_then(|()| save(ctx, previously_owned));
+    let allow_auto_patch = result.is_ok();
+    status(ctx, scan_after(cap), result.err());
+    // Preserve the original immediate pass on ordinary I/O failure.
+    if allow_auto_patch && cap == Cap::Watchdog && on && auto_patch(ctx) {
+        status(ctx, Scan::Deep, None);
+    }
+    ctx.busy(None);
+}
+
+#[cfg(windows)]
+fn run_legacy_unpatch(ctx: &mut Ctx, selected: Option<&Path>) {
+    if ctx.wsl.has_owned_operation() || wsl_settlement(&ctx.wsl).result().is_err() {
+        ctx.log(Level::Err, "Снятие патча не начато: операция WSL ещё не завершена или её результат не подтверждён.");
+        return;
+    }
+    let manual = ctx.settings.manual_paths.clone();
+    let expected = ctx.settings.clone();
+    let result = wsl_installation::with_legacy_unpatch_profile(&crate::dns_forwarder::log_dir(), selected,
+        |scope| crate::settings::verified_legacy_unpatch_settings(&expected, scope), || {
+            let mut checked = crate::find_all_installs_checked(&AtomicBool::new(false))?;
+            let upstream_targets = legacy_unpatch_targets(&manual);
+            checked.extend(upstream_targets.iter().cloned());
+            let targets = match selected { Some(path) => vec![path.to_owned()], None => upstream_targets };
+            Ok((targets, checked))
+        }, |scope, targets| run_admitted_unpatch(ctx, scope, selected.is_some(), targets));
+    if let Err(error) = result {
+        ctx.log(Level::Err, format!("Снятие патча не начато: {}", crate::utils::mask_path(&error).replace(char::is_control, " ")));
+    }
+}
+
+#[cfg(windows)]
+fn run_admitted_unpatch(ctx: &mut Ctx, scope: wsl_installation::RollbackSettingsScope,
+    single: bool, targets: &[PathBuf]) -> Result<(), String> {
+    run_admitted_unpatch_with(ctx, scope, single, targets,
+        revert_single_install, disable_client_patch, push_status)
+}
+
+#[cfg(windows)]
+fn run_admitted_unpatch_with(ctx: &mut Ctx, scope: wsl_installation::RollbackSettingsScope,
+    single: bool, targets: &[PathBuf],
+    revert_single: impl FnOnce(&mut Ctx, &Path, &str),
+    revert_all: impl FnOnce(&mut Ctx, &[PathBuf]),
+    refresh_status: impl FnOnce(&mut Ctx, Scan),
+) -> Result<(), String> {
+    let save = |settings: &Settings| settings_save_disposition(settings.save_legacy_unpatch(scope));
+    if single {
+        let [target] = targets else {
+            return Err("Выбранная установка недоступна для снятия патча.".into());
+        };
+        ctx.busy(Some("Снятие патча"));
+        let label = log_single_unpatch_start(ctx, target);
+        let result = after_saving_legacy_unpatch_intent(
+            ctx, true, save, reread_settings, |ctx, _| {
+                revert_single(ctx, target, &label);
+                refresh_status(ctx, Scan::Deep);
+            },
+        );
+        ctx.busy(None);
+        return result;
+    }
+
+    ctx.busy(Some(Cap::ClientPatch.title()));
+    let result = after_saving_legacy_unpatch_intent(
+        ctx, false, save, reread_settings, |ctx, saved| {
+            if !saved {
+                ctx.log(Level::Warn, UNSAVED_PATCH_DECLINE);
+            }
+            revert_all(ctx, targets);
+            if let Err(reason) = save(&ctx.settings) {
+                let error = refresh_after_protected_save(ctx, reason);
+                ctx.log(Level::Err, error);
+            }
+            refresh_status(ctx, scan_after(Cap::ClientPatch));
+        },
+    );
+    ctx.busy(None);
+    result
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_run_admitted_unpatch(settings: Settings, scope: wsl_installation::RollbackSettingsScope,
+    single: bool, targets: &[PathBuf],
+    revert_single: impl FnOnce(&mut Settings, &Path),
+    revert_all: impl FnOnce(&mut Settings, &[PathBuf]),
+    refresh_status: impl FnOnce(&Settings),
+) -> Result<(), String> {
+    let (events, _receiver) = mpsc::channel();
+    let mut ctx = tests::test_worker_context(events, WslController::default(), None);
+    ctx.settings = settings;
+    run_admitted_unpatch_with(&mut ctx, scope, single, targets,
+        |ctx, target, _| revert_single(&mut ctx.settings, target),
+        |ctx, targets| revert_all(&mut ctx.settings, targets),
+        |ctx, _| refresh_status(&ctx.settings),
+    )
+}
+
+const UNSAVED_PATCH_DECLINE: &str =
+    "Настройки не сохранились (файл занят?) — автопатч может вернуть патч. Выключите и «Автопатч».";
+
+#[cfg(windows)]
+fn after_saving_legacy_unpatch_intent(
+    ctx: &mut Ctx,
+    single: bool,
+    save: impl FnOnce(&Settings) -> Result<bool, &'static str>,
+    reread: impl FnOnce() -> Option<Settings>,
+    effect: impl FnOnce(&mut Ctx, bool),
+) -> Result<(), String> {
+    let mut requested = ctx.settings.clone();
+    if !single {
+        requested.client_patch = false;
+    }
+    requested.patch_declined = true;
+    // Ordinary failure is admitted only by the settings owner and the caller
+    // still holds the legacy unpatch namespace lease.
+    let saved = save(&requested)
+        .map_err(|reason| refresh_after_protected_save_with(ctx, reason, false, reread))?;
+    ctx.settings = requested;
+    effect(ctx, saved);
+    Ok(())
 }
 
 fn push_status(ctx: &mut Ctx, scan: Scan) {
@@ -926,8 +1934,17 @@ fn push_status(ctx: &mut Ctx, scan: Scan) {
             })
             .collect();
     }
+    publish_status(ctx, status);
+}
+
+fn publish_status(ctx: &mut Ctx, status: Status) {
+    publish_status_before_wake(ctx, status, || {});
+}
+
+fn publish_status_before_wake(ctx: &mut Ctx, status: Status, before_wake: impl FnOnce()) {
     ctx.last = Some(status.clone());
     let _ = ctx.events.send(Event::Status(Box::new(status)));
+    before_wake();
     (ctx.wake)();
 }
 
@@ -957,6 +1974,8 @@ fn settings_only_status(ctx: &Ctx, prev: Status) -> Status {
         own_proxy_text: own_proxy_display(&ctx.settings),
         vpn: ctx.vpn,
         relay_egress: ctx.relay_egress,
+        #[cfg(windows)]
+        wsl: read_wsl_status(ctx, &prev.installs),
         ..prev
     }
     .with_settings_switches(&ctx.settings)
@@ -1021,6 +2040,8 @@ fn on_off(v: bool) -> State {
 }
 
 fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
+    #[cfg(windows)]
+    { ctx.wsl_desktop_observation = None; }
     let admin = is_admin();
 
     // Every probe below spawns a helper process — two scheduled-task queries, a
@@ -1108,6 +2129,8 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         providers: Vec::new(),
         paid_apps,
         paid_restart_needed,
+        #[cfg(windows)]
+        wsl: read_wsl_status(ctx, &installs),
         installs,
     }
     .with_settings_switches(&ctx.settings)
@@ -1403,13 +2426,13 @@ fn collect_installs(
 // Applying a switch
 // ---------------------------------------------------------------------------
 
-fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
+fn apply(ctx: &mut Ctx, cap: Cap, on: bool) -> Result<(), String> {
     if cap.needs_admin() && !is_admin() {
         ctx.log(
             Level::Err,
             "Нужны права администратора. Нажмите «Перезапустить от имени администратора».",
         );
-        return;
+        return Ok(());
     }
 
     match (cap, on) {
@@ -1434,20 +2457,10 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
                 set_watchdog(ctx, true);
             }
         }
-        (Cap::ClientPatch, false) => {
-            ctx.settings.client_patch = false;
-            // The one wish auto-patch has to respect (G38). Saved before
-            // anything is unpatched, so a watchdog reading the file mid-run
-            // already sees it.
-            ctx.settings.patch_declined = true;
-            if !ctx.settings.save() {
-                ctx.log(
-                    Level::Warn,
-                    "Настройки не сохранились (файл занят?) — автопатч может вернуть патч. Выключите и «Автопатч».",
-                );
-            }
-            disable_client_patch(ctx);
-        }
+        #[cfg(not(windows))]
+        (Cap::ClientPatch, false) => decline_client_patch(ctx),
+        #[cfg(windows)]
+        (Cap::ClientPatch, false) => ctx.log(Level::Err, "Снятие патча требует проверки владельца WSL."),
         (Cap::Watchdog, on) => {
             ctx.settings.auto_patch = on;
             // Auto-patch switched on is the newer wish, and it means "keep
@@ -1478,12 +2491,14 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
             if on {
                 let text = ctx.settings.own_proxy.clone();
                 let result = if text.trim().is_empty() {
-                    Err("Укажите адрес своего прокси в настройках.".into())
+                    Err(OwnProxyError::Effect("Укажите адрес своего прокси в настройках.".into()))
                 } else {
                     set_own_proxy(ctx, &text, true)
                 };
-                if let Err(error) = result {
-                    ctx.log(Level::Err, error);
+                match result {
+                    Ok(()) => {}
+                    Err(OwnProxyError::Effect(error)) => ctx.log(Level::Err, error),
+                    Err(OwnProxyError::Protected(error)) => return Err(error),
                 }
             } else {
                 match upstream::try_clear() {
@@ -1497,8 +2512,12 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
             }
         }
         (Cap::DnsRotation, on) => {
+            let previous = ctx.settings.rotate_providers;
             ctx.settings.rotate_providers = on;
-            ctx.settings.save();
+            if let Err(reason) = save_settings_disposition(&ctx.settings) {
+                ctx.settings.rotate_providers = previous;
+                return Err(refresh_after_protected_save(ctx, reason));
+            }
             reapply_dns_rules(ctx);
             ctx.log(
                 Level::Ok,
@@ -1519,14 +2538,18 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
         (Cap::GroupProxy, on) => {
             if on && !ctx.settings.group_proxy_configured() {
                 ctx.log(Level::Warn, "Добавьте код для прокси из группы.");
-                return;
+                return Ok(());
             }
             if ctx.settings.group_proxy != on {
                 let mut settings = ctx.settings.clone();
                 settings.group_proxy = on;
-                if !settings.save() {
-                    ctx.log(Level::Err, "Не удалось сохранить состояние FREE.");
-                    return;
+                match save_settings_disposition(&settings) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ctx.log(Level::Err, "Не удалось сохранить состояние FREE.");
+                        return Ok(());
+                    }
+                    Err(reason) => return Err(refresh_after_protected_save(ctx, reason)),
                 }
                 ctx.settings = settings;
             }
@@ -1539,13 +2562,15 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
                 },
             );
             if on {
-                ensure_route_carrier(ctx);
+                ensure_route_carrier(ctx)?;
             } else {
                 release_route_carrier(ctx);
             }
         }
     }
+    Ok(())
 }
+
 
 // --- the two buttons --------------------------------------------------------
 
@@ -1562,11 +2587,11 @@ fn enable_all(ctx: &mut Ctx) {
     // and closing it for a no-op is exactly the kind of surprise this button
     // must not have.
     if !patch_is_on(ctx) {
-        apply(ctx, Cap::ClientPatch, true);
+        let _ = apply(ctx, Cap::ClientPatch, true);
     }
     if crate::paid::antigravity_enabled() {
         if watchdog_allowed(admin) && !background::is_watchdog_enabled() {
-            apply(ctx, Cap::Watchdog, true);
+            let _ = apply(ctx, Cap::Watchdog, true);
         }
         ctx.log(
             Level::Ok,
@@ -1589,17 +2614,17 @@ fn enable_all(ctx: &mut Ctx) {
             );
             return;
         }
-        apply(ctx, Cap::Dns, true);
+        let _ = apply(ctx, Cap::Dns, true);
     }
     // A proxy the user set up themselves stays theirs (G33): `enable_local_proxy`
     // says so and leaves ours off, which also keeps the loopback door shut.
     if !endpoint::proxy_env_is_ours() {
-        apply(ctx, Cap::LocalProxy, true);
+        let _ = apply(ctx, Cap::LocalProxy, true);
     }
     // Whether or not the patch found anything to patch: auto-patch is what
     // patches the Antigravity installed after this click (D27).
     if watchdog_allowed(admin) && !background::is_watchdog_enabled() {
-        apply(ctx, Cap::Watchdog, true);
+        let _ = apply(ctx, Cap::Watchdog, true);
     }
     ctx.log(
         Level::Ok,
@@ -1617,19 +2642,20 @@ fn patch_is_on(ctx: &Ctx) -> bool {
 /// task's restart policy gave up on, a relay older than this build, an antivirus
 /// that ate the copy in `%ProgramData%` - and every one of those is fixed by
 /// installing it again and putting its rules and variable back.
-fn repair(ctx: &mut Ctx) {
+
+fn repair(ctx: &mut Ctx) -> Result<(), String> {
     if cfg!(target_os = "windows") && !is_admin() {
         ctx.log(
             Level::Err,
             "Нужны права администратора. Нажмите «Перезапустить от имени администратора».",
         );
-        return;
+        return Ok(());
     }
     // `ensure_running` reinstalls only a copy that differs from this build;
     // a relay that is merely stopped or outdated needs the full `enable`.
     if let Err(e) = background::enable() {
         ctx.log(Level::Err, format!("Служба обхода не запустилась: {}", e));
-        return;
+        return Ok(());
     }
     ctx.log(Level::Ok, "Служба обхода переустановлена и запущена.");
     #[cfg(windows)]
@@ -1641,7 +2667,7 @@ fn repair(ctx: &mut Ctx) {
                 Err(error) => ctx.log(Level::Err, format!("Не удалось применить защиту PAID: {error}")),
             }
             if apps.iter().any(|app| app.is_antigravity()) {
-                return;
+                return Ok(());
             }
         }
     }
@@ -1654,8 +2680,9 @@ fn repair(ctx: &mut Ctx) {
     if with_dns {
         enable_dns(ctx);
     } else {
-        ensure_route_carrier(ctx);
+        ensure_route_carrier(ctx)?;
     }
+    Ok(())
 }
 
 // --- client patch ----------------------------------------------------------
@@ -1673,9 +2700,15 @@ fn settle_decline(ctx: &mut Ctx) {
     if !ctx.settings.decline_unrecorded {
         return;
     }
-    ctx.settings.patch_declined = !ctx.settings.client_patch && !background::is_watchdog_enabled();
-    ctx.settings.decline_unrecorded = false;
-    ctx.settings.save();
+    let patch_declined = !ctx.settings.client_patch && !background::is_watchdog_enabled();
+    #[cfg(windows)]
+    ctx.settings.settle_startup_decline(patch_declined);
+    #[cfg(not(windows))]
+    {
+        ctx.settings.patch_declined = patch_declined;
+        ctx.settings.decline_unrecorded = false;
+        ctx.settings.save();
+    }
 }
 
 /// Auto-patch from the window (D27): every install the last deep scan found
@@ -1689,7 +2722,19 @@ fn settle_decline(ctx: &mut Ctx) {
 /// closes a process only when a binary it holds cannot be written otherwise -
 /// and Desktop restarts its language server by itself and reloads the window,
 /// which is what brings a black window back to life.
-fn auto_patch_found(ctx: &mut Ctx) -> bool {
+fn auto_patch_found(ctx: &mut Ctx, #[cfg(windows)] wsl_state: &Arc<WslWorkerState>) -> bool {
+    auto_patch_found_with(ctx,
+        #[cfg(windows)] wsl_state,
+        #[cfg(windows)] crate::watchdog::wsl_updater_busy,
+        #[cfg(windows)] crate::wsl_runtime::automatic_vendor_update)
+}
+
+fn auto_patch_found_with(
+    ctx: &mut Ctx,
+    #[cfg(windows)] wsl_state: &Arc<WslWorkerState>,
+    #[cfg(windows)] mut updater_busy: impl FnMut() -> std::io::Result<bool>,
+    #[cfg(windows)] mut update_vendor: impl FnMut(&Path, &Settings, &AtomicBool) -> Result<bool, String>,
+) -> bool {
     // Only while the switch is drawn on («при включенной опции»). Its state is
     // the standalone task, which a user without admin rights cannot have and
     // which `disable_dns` takes down with the relay («вернётся вместе с
@@ -1710,7 +2755,52 @@ fn auto_patch_found(ctx: &mut Ctx) -> bool {
                 .collect()
         })
         .unwrap_or_default();
-    patch_found(ctx, found)
+    let patched = patch_found(ctx, found);
+    #[cfg(windows)]
+    {
+        if ctx.settings_readback.is_some() || ctx.wsl.has_owned_operation()
+            || wsl_settlement(&ctx.wsl).result().is_err()
+            || !crate::wsl_runtime::automatic_vendor_update_wanted(&ctx.settings) {
+            return patched;
+        }
+        // A healthy native binary says nothing about the checked WSL archive.
+        // The runtime owner determines which of these roots has prior custody.
+        let roots: Vec<_> = ctx.last.as_ref().map(|status| status.installs.iter()
+            .filter_map(|row| row.path.clone()).collect()).unwrap_or_default();
+        if roots.is_empty() { return patched; }
+        let Some((mut custody, cancellation)) = WslCustody::try_start_automatic(wsl_state) else {
+            return patched;
+        };
+        let mut updated = false;
+        for root in roots {
+            if cancellation.load(Ordering::SeqCst) { break; }
+            match updater_busy() {
+                Ok(false) => {}
+                Ok(true) => break,
+                Err(error) => {
+                    ctx.log(Level::Warn, format!("Автообновление WSL отложено: состояние обновлятора не подтверждено: {}",
+                        crate::utils::mask_path(&error.to_string()).replace(char::is_control, " ")));
+                    break;
+                }
+            }
+            if cancellation.load(Ordering::SeqCst) { break; }
+            match update_vendor(&root, &ctx.settings, &cancellation) {
+                Ok(true) => {
+                    updated = true;
+                    ctx.log(Level::Ok, "Обновлён WSL-хук Desktop.");
+                }
+                Ok(false) => {}
+                Err(error) => ctx.log(Level::Warn, format!("Автообновление WSL отложено: {}",
+                    crate::utils::mask_path(&error).replace(char::is_control, " "))),
+            }
+        }
+        // An actual return settles worker custody. Any durable Pending still
+        // belongs to the runtime owner and requires its explicit recovery.
+        custody.finish_operation(WslSettlement::Confirmed);
+        patched || updated
+    }
+    #[cfg(not(windows))]
+    patched
 }
 
 /// Patches the given installs without closing anything. The shared body of
@@ -1781,7 +2871,7 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
         // What the switch falls back to before the next deep read, and what an
         // older build reading this file takes as the user's wish.
         ctx.settings.client_patch = true;
-        ctx.settings.save();
+        save_allows_followup(ctx);
     }
     // Left raised: every caller re-reads the installs next and lowers it after.
     wrote
@@ -1885,7 +2975,26 @@ fn enable_client_patch(ctx: &mut Ctx) -> bool {
     true
 }
 
-fn disable_client_patch(ctx: &mut Ctx) {
+#[cfg(not(windows))]
+fn decline_client_patch(ctx: &mut Ctx) {
+    ctx.settings.client_patch = false;
+    // Save before unpatching so an observing watchdog sees the decline.
+    ctx.settings.patch_declined = true;
+    if !ctx.settings.save() {
+        ctx.log(Level::Warn, UNSAVED_PATCH_DECLINE);
+    }
+    disable_client_patch(ctx);
+}
+
+fn legacy_unpatch_targets(manual: &[PathBuf]) -> Vec<PathBuf> {
+    let mut targets = crate::find_all_installs();
+    for path in manual {
+        if !targets.contains(path) { targets.push(path.clone()); }
+    }
+    targets
+}
+
+fn disable_client_patch(ctx: &mut Ctx, #[cfg(windows)] targets: &[PathBuf]) {
     ctx.log(Level::Step, "Снятие патча клиента");
 
     // I20: a live watchdog treats an unpatch as an update and puts the patch
@@ -1909,15 +3018,11 @@ fn disable_client_patch(ctx: &mut Ctx) {
 
     patch_binary::kill_affected_processes();
 
-    let mut targets = crate::find_all_installs();
-    for p in ctx.settings.manual_paths.clone() {
-        if !targets.contains(&p) {
-            targets.push(p);
-        }
-    }
+    #[cfg(not(windows))]
+    let targets = legacy_unpatch_targets(&ctx.settings.manual_paths);
 
     // I45: every step runs, each judged on its own. No `?` between them.
-    for inst in &targets {
+    for inst in targets.iter() {
         let where_ = crate::utils::mask_path(&inst.display().to_string());
         // Each file is judged on its own (I45), and a failure is said out loud:
         // a count alone turned "one of two files could not be written" into a
@@ -1980,14 +3085,22 @@ fn disable_client_patch(ctx: &mut Ctx) {
     }
 }
 
-fn unpatch_single_install(ctx: &mut Ctx, inst: &Path) {
-    let where_ = crate::utils::mask_path(&inst.display().to_string());
-    ctx.log(Level::Step, format!("Снятие патча: {}", where_));
+fn log_single_unpatch_start(ctx: &Ctx, inst: &Path) -> String {
+    let label = crate::utils::mask_path(&inst.display().to_string());
+    ctx.log(Level::Step, format!("Снятие патча: {label}"));
+    label
+}
 
+#[cfg(not(windows))]
+fn unpatch_single_install(ctx: &mut Ctx, inst: &Path) {
+    let label = log_single_unpatch_start(ctx, inst);
     // Keep the watchdog from immediately re-patching this install (I20).
     ctx.settings.patch_declined = true;
     ctx.settings.save();
+    revert_single_install(ctx, inst, &label);
+}
 
+fn revert_single_install(ctx: &mut Ctx, inst: &Path, where_: &str) {
     let want_relay = ctx.settings.dns;
     background::disable_watchdog();
     if let Err(e) = background::disable() {
@@ -2273,7 +3386,7 @@ fn stop_relay(ctx: &mut Ctx) {
 
 /// Whether something other than the DNS rules needs the relay running: the
 /// proxy listener and every route it serves live inside it.
-fn routes_want_relay(s: &Settings) -> bool {
+pub(crate) fn routes_want_relay(s: &Settings) -> bool {
     s.local_proxy || routes_want_relay_without_proxy_var(s) || crate::paid::enabled()
 }
 
@@ -2285,29 +3398,35 @@ fn routes_want_relay(s: &Settings) -> bool {
 /// carried nothing - which is exactly how «свой прокси» "did not work" with the
 /// other ways off. Starts the service and points the client at it; the DNS
 /// rules are not touched.
-fn ensure_route_carrier(ctx: &mut Ctx) {
+fn ensure_route_carrier(ctx: &mut Ctx) -> Result<(), String> {
     if cfg!(target_os = "windows") && !is_admin() {
         ctx.log(
             Level::Warn,
             "Служба обхода не запущена: нужны права администратора. Нажмите «Перезапустить от имени администратора».",
         );
-        return;
+        return Ok(());
     }
     if let Err(e) = background::ensure_running() {
         ctx.log(Level::Err, format!("Служба обхода не запустилась: {}", e));
-        return;
+        return Ok(());
     }
     // Wanted, whatever `enable_local_proxy` manages below: the relay writes the
     // variable itself once its listener answers, and the door opens only while
     // this is set (`loopback::is_up`).
-    if !ctx.settings.local_proxy {
+    let already_wanted = ctx.settings.local_proxy;
+    ctx.settings.local_proxy = true;
+    if let Err(reason) = save_settings_disposition(&ctx.settings) {
+        ctx.settings.local_proxy = already_wanted;
+        let error = refresh_after_protected_save(ctx, reason);
+        return Err(format!("Служба обхода подготовлена. {error} Команда настройки локального прокси не запущена."));
+    }
+    if !already_wanted {
         ctx.carrier_set_proxy = true;
     }
-    ctx.settings.local_proxy = true;
-    ctx.settings.save();
     if !endpoint::proxy_env_is_ours() {
         enable_local_proxy(ctx);
     }
+    Ok(())
 }
 
 /// The counterpart: a route went off, and if nothing else wants the service it
@@ -2521,37 +3640,55 @@ fn set_group_key(ctx: &mut Ctx, text: &str, enable: bool) -> Result<(), String> 
     settings.group_proxy = enable || settings.group_proxy_wanted();
     settings.group_key = text.trim().to_string();
     settings.group_key_at = crate::gate::now_unix();
-    if !settings.save() {
-        return Err("Не удалось сохранить код из группы.".into());
+    match save_settings_disposition(&settings) {
+        Ok(true) => {}
+        Ok(false) => return Err("Не удалось сохранить код из группы.".into()),
+        Err(reason) => return Err(refresh_after_protected_save(ctx, reason)),
     }
     ctx.settings = settings;
     if ctx.settings.group_proxy_wanted() {
-        apply(ctx, Cap::GroupProxy, true);
+        apply(ctx, Cap::GroupProxy, true)
+            .map_err(|error| format!("Ключ принят. {error}"))?;
     }
     ctx.log(Level::Ok, "Ключ принят.");
     Ok(())
 }
 
-fn set_own_proxy(ctx: &mut Ctx, text: &str, enable: bool) -> Result<(), String> {
+enum OwnProxyError {
+    Effect(String),
+    Protected(String),
+}
+
+impl OwnProxyError {
+    fn message(self) -> String {
+        match self {
+            Self::Effect(message) | Self::Protected(message) => message,
+        }
+    }
+}
+
+fn set_own_proxy(ctx: &mut Ctx, text: &str, enable: bool) -> Result<(), OwnProxyError> {
     let text = text.trim();
     let mut settings = ctx.settings.clone();
     settings.own_proxy = text.to_string();
     settings.own_proxy_enabled = enable && !text.is_empty();
     if text.is_empty() {
-        upstream::try_clear().map_err(|error| format!("Не удалось убрать свой прокси: {error}"))?;
+        upstream::try_clear().map_err(|error| OwnProxyError::Effect(format!("Не удалось убрать свой прокси: {error}")))?;
         ctx.settings = settings;
-        if !ctx.settings.save() {
-            return Err("Свой прокси отключён, но не удалось удалить его адрес из настроек.".into());
+        if !save_command_settings(ctx).map_err(|error| OwnProxyError::Protected(format!("Свой прокси убран из таблицы маршрутов. {error}")))? {
+            return Err(OwnProxyError::Effect("Свой прокси отключён, но не удалось удалить его адрес из настроек.".into()));
         }
         ctx.log(Level::Ok, "Свой прокси убран.");
         release_route_carrier(ctx);
         return Ok(());
     }
 
-    let up = upstream::parse(text).map_err(|error| format!("Адрес не разобран: {error}"))?;
+    let up = upstream::parse(text).map_err(|error| OwnProxyError::Effect(format!("Адрес не разобран: {error}")))?;
     if !enable {
-        if !settings.save() {
-            return Err("Не удалось сохранить адрес своего прокси.".into());
+        match save_settings_disposition(&settings) {
+            Ok(true) => {}
+            Ok(false) => return Err(OwnProxyError::Effect("Не удалось сохранить адрес своего прокси.".into())),
+            Err(reason) => return Err(OwnProxyError::Protected(refresh_after_protected_save(ctx, reason))),
         }
         ctx.settings = settings;
         ctx.log(Level::Ok, "Адрес своего прокси сохранён.");
@@ -2563,13 +3700,15 @@ fn set_own_proxy(ctx: &mut Ctx, text: &str, enable: bool) -> Result<(), String> 
     // that does not open is stepped around on the connection that finds out, and
     // one that draws a region 400 is benched by the watch (G81). Refusing to save
     // it made the user keep a proxy they wanted out of the table altogether.
-    upstream::save(&up).map_err(|error| format!("Прокси не сохранён: {error}"))?;
+    upstream::save(&up).map_err(|error| OwnProxyError::Effect(format!("Прокси не сохранён: {error}")))?;
     settings.own_proxy_at = crate::gate::now_unix();
     ctx.settings = settings;
-    let saved = ctx.settings.save();
+    let saved = save_command_settings(ctx).map_err(|error| OwnProxyError::Protected(
+        format!("Адрес своего прокси записан в таблицу маршрутов. {error}"),
+    ))?;
     ctx.log(Level::Ok, format!("Свой прокси включён: {}", up.display()));
     // Alone it needs the service and the variable; DNS is not part of it.
-    ensure_route_carrier(ctx);
+    ensure_route_carrier(ctx).map_err(OwnProxyError::Protected)?;
 
     // Whether it carries a request to Google, and nothing else. Its exit country
     // is never traced (D34): through the user's proxy the only traffic is to
@@ -2592,7 +3731,7 @@ fn set_own_proxy(ctx: &mut Ctx, text: &str, enable: bool) -> Result<(), String> 
     if saved {
         Ok(())
     } else {
-        Err("Свой прокси включён, но не удалось сохранить адрес в настройках.".into())
+        Err(OwnProxyError::Effect("Свой прокси включён, но не удалось сохранить адрес в настройках.".into()))
     }
 }
 
@@ -2810,6 +3949,8 @@ mod tests {
             events: tx,
             wake: Box::new(|| {}),
             settings: Settings::load(),
+            #[cfg(windows)]
+            settings_readback: None,
             proxy_var_carried: None,
             proxy_var_retryable: false,
             patched_seen: HashMap::new(),
@@ -2818,6 +3959,16 @@ mod tests {
             last: None,
             dns_probe: (false, false),
             carrier_set_proxy: false,
+            #[cfg(windows)]
+            wsl: WslController::default(),
+            #[cfg(windows)]
+            wsl_custody: None,
+            #[cfg(windows)]
+            wsl_refresh_result: None,
+            #[cfg(windows)]
+            wsl_dispatch_error: None,
+            #[cfg(windows)]
+            wsl_desktop_observation: None,
         };
 
         let t = std::time::Instant::now();
@@ -2839,7 +3990,7 @@ mod tests {
         );
     }
 
-    fn blank_status() -> Status {
+    pub(super) fn blank_status() -> Status {
         Status {
             admin: true,
             installs: Vec::new(),
@@ -2862,7 +4013,589 @@ mod tests {
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
             relay_egress: None,
+            #[cfg(windows)]
+            wsl: WslStatus::default(),
         }
+    }
+
+    #[cfg(windows)]
+    fn test_worker(run: impl FnOnce(Receiver<WorkerRequest>) + Send + 'static) -> Worker {
+        let (tx, rx) = mpsc::channel();
+        Worker {
+            tx,
+            thread: Some(std::thread::spawn(move || run(rx))),
+            wsl_state: Arc::new(WslWorkerState::default()),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_custody_covers_click_and_close_before_worker_dispatch() {
+        let (settled, receipt) = mpsc::channel();
+        let worker = test_worker(move |rx| {
+            let mut apply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(apply.command, Cmd::ApplyWsl));
+            assert!(apply.custody.is_some());
+            let stop = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(stop.command, Cmd::Stop));
+            assert!(apply.custody.as_mut().unwrap().begin_operation().is_err(),
+                "the queued Apply must be rejected at the dispatch gate before spawning");
+            settled.send(()).unwrap();
+        });
+        worker.send(Cmd::ApplyWsl);
+        drop(worker);
+        assert!(receipt.try_recv().is_ok(), "Drop must join the outstanding work");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_custody_keeps_one_cancellation_token_and_excludes_a_competing_apply() {
+        let worker = Arc::new(WslWorkerState::default());
+        let (events, _observed) = mpsc::channel();
+        let mut ctx = test_worker_context(events, WslController::default(), None);
+        let initial = WslCustody::receive(&worker, &Cmd::ApplyWsl).unwrap();
+        let mut started = None;
+        start_wsl_operation(&mut ctx, Some(initial), |ctx, cancellation| {
+            let lifecycle = worker.lifecycle.lock().unwrap();
+            assert!(Arc::ptr_eq(lifecycle.cancellation.as_ref().unwrap(), &cancellation));
+            started = Some(Arc::clone(&cancellation));
+            ctx.wsl = crate::wsl_controller::test_wsl_operation_until_cancelled(cancellation, false);
+            Ok(())
+        }).unwrap();
+
+        let competing = WslCustody::receive(&worker, &Cmd::ApplyWsl).unwrap();
+        assert_eq!(worker.outstanding.load(Ordering::SeqCst), 2);
+        assert!(start_wsl_operation(&mut ctx, Some(competing),
+            |_, _| panic!("competing Apply entered the effect")).is_err());
+        assert_eq!(worker.outstanding.load(Ordering::SeqCst), 1);
+        let started = started.unwrap();
+        assert!(Arc::ptr_eq(worker.lifecycle.lock().unwrap().cancellation.as_ref().unwrap(), &started));
+
+        settle_wsl_before_deactivation(&mut ctx).unwrap();
+        assert!(started.load(Ordering::SeqCst));
+        assert_eq!(worker.outstanding.load(Ordering::SeqCst), 0);
+        assert!(ctx.wsl_custody.is_none());
+        let lifecycle = worker.lifecycle.lock().unwrap();
+        assert!(lifecycle.cancellation.is_none());
+        assert_eq!(lifecycle.operation_requests, 0);
+    }
+
+    #[cfg(windows)]
+    fn healthy_native_wsl_update_context(
+        roots: &[PathBuf], events: Sender<Event>,
+    ) -> Ctx {
+        let mut ctx = test_worker_context(events, WslController::default(), None);
+        ctx.settings.auto_patch = true;
+        ctx.settings.patch_declined = false;
+        ctx.settings.client_patch = true;
+        ctx.settings.wsl = Some(WslPreferences { enabled: true, distros: vec!["fixture".into()] });
+        let status = ctx.last.as_mut().unwrap();
+        status.watchdog = State::On;
+        status.installs = roots.iter().map(|root| InstallRow {
+            path: Some(root.clone()), label: "fixture Desktop", patched: Some(true), manual: false,
+        }).collect();
+        ctx
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_wsl_autopatch_reaches_native_healthy_roots_with_one_cancelled_custody() {
+        let roots = [PathBuf::from("first-fixture"), PathBuf::from("second-fixture")];
+        let (events, _observed) = mpsc::channel();
+        let mut ctx = healthy_native_wsl_update_context(&roots, events);
+        let worker = Arc::new(WslWorkerState::default());
+        let mut calls = Vec::new();
+        assert!(auto_patch_found_with(&mut ctx, &worker, || Ok(false), |root, _, cancellation| {
+            calls.push(root.to_owned());
+            assert_eq!(worker.outstanding.load(Ordering::SeqCst), 1);
+            assert!(std::ptr::eq(worker.lifecycle.lock().unwrap().cancellation.as_deref().unwrap(), cancellation));
+            let mut competing = WslCustody::receive(&worker, &Cmd::ApplyWsl).unwrap();
+            assert!(competing.begin_operation().is_err(), "competing Apply must hold");
+            drop(competing);
+            assert!(worker.begin_close(), "close must observe the active automatic operation");
+            assert!(cancellation.load(Ordering::SeqCst));
+            Ok(true)
+        }));
+        assert_eq!(calls.as_slice(), &roots[..1]);
+        assert_eq!(worker.outstanding.load(Ordering::SeqCst), 0);
+        let lifecycle = worker.lifecycle.lock().unwrap();
+        assert!(lifecycle.cancellation.is_none());
+        assert_eq!(lifecycle.operation_requests, 0);
+        assert!(lifecycle.settlement.result().is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_wsl_autopatch_respects_switches_updater_and_existing_custody() {
+        let roots = [PathBuf::from("fixture-desktop")];
+        let (events, _observed) = mpsc::channel();
+        let mut ctx = healthy_native_wsl_update_context(&roots, events);
+        let worker = Arc::new(WslWorkerState::default());
+        let unexpected = |_: &Path, _: &Settings, _: &AtomicBool| -> Result<bool, String> {
+            panic!("unconfirmed WSL update was dispatched");
+        };
+
+        for (switch_on, auto_patch, declined, wsl_enabled) in [
+            (false, true, false, true), (true, false, false, true),
+            (true, true, true, true), (true, true, false, false),
+        ] {
+            ctx.last.as_mut().unwrap().watchdog = if switch_on { State::On } else { State::Off };
+            ctx.settings.auto_patch = auto_patch;
+            ctx.settings.patch_declined = declined;
+            ctx.settings.wsl.as_mut().unwrap().enabled = wsl_enabled;
+            assert!(!auto_patch_found_with(&mut ctx, &worker, || panic!("disabled intent checked updater"), unexpected));
+        }
+        ctx.settings.wsl.as_mut().unwrap().enabled = true;
+        assert!(!auto_patch_found_with(&mut ctx, &worker, || Ok(true), unexpected));
+
+        let queued_apply = WslCustody::receive(&worker, &Cmd::ApplyWsl).unwrap();
+        assert!(!auto_patch_found_with(&mut ctx, &worker, || panic!("busy worker checked updater"), unexpected));
+        assert_eq!(worker.outstanding.load(Ordering::SeqCst), 1);
+        drop(queued_apply);
+        worker.lifecycle.lock().unwrap().settlement = WslSettlement::Unconfirmed("fixture result".into());
+        assert!(!auto_patch_found_with(&mut ctx, &worker, || panic!("unsettled worker checked updater"), unexpected));
+        assert_eq!(worker.outstanding.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_wsl_autopatch_rechecks_updater_before_each_root_and_fails_closed() {
+        let roots = [PathBuf::from("first-fixture"), PathBuf::from("second-fixture")];
+        let (events, _observed) = mpsc::channel();
+        let mut ctx = healthy_native_wsl_update_context(&roots, events);
+        let worker = Arc::new(WslWorkerState::default());
+        for interruption in [
+            Ok(true),
+            Err(std::io::Error::other("fixture updater directory enumeration failed")),
+        ] {
+            let mut observations = [Ok(false), interruption].into_iter();
+            let mut updated = Vec::new();
+            assert!(auto_patch_found_with(&mut ctx, &worker,
+                || observations.next().expect("one updater check per candidate root"),
+                |root, _, _| { updated.push(root.to_owned()); Ok(true) }));
+            assert_eq!(updated.as_slice(), &roots[..1]);
+            assert!(observations.next().is_none());
+            assert_eq!(worker.outstanding.load(Ordering::SeqCst), 0);
+        }
+
+        assert!(!auto_patch_found_with(&mut ctx, &worker,
+            || { assert!(worker.begin_close()); Ok(false) },
+            |_, _, _| panic!("cancellation during updater check admitted a write")));
+        assert_eq!(worker.outstanding.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_desktop_close_does_not_stop_the_worker() {
+        let (observed, receipt) = mpsc::channel();
+        let worker = test_worker(move |rx| {
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap().command, Cmd::EnableAll));
+            observed.send(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected))).unwrap();
+        });
+        worker.send(Cmd::EnableAll);
+        drop(worker);
+        assert!(receipt.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+
+    #[cfg(windows)]
+    pub(super) fn test_worker_context(events: Sender<Event>, wsl: WslController, custody: Option<WslCustody>) -> Ctx {
+        Ctx {
+            events,
+            wake: Box::new(|| {}),
+            settings: Settings::default(),
+            settings_readback: None,
+            proxy_var_carried: None,
+            proxy_var_retryable: false,
+            patched_seen: HashMap::new(),
+            vpn: Some(VpnSeen::Unmeasured),
+            relay_egress: None,
+            last: Some(blank_status()),
+            dns_probe: (false, false),
+            carrier_set_proxy: false,
+            wsl,
+            wsl_custody: custody,
+            wsl_refresh_result: None,
+            wsl_dispatch_error: None,
+            wsl_desktop_observation: None,
+        }
+    }
+
+
+    #[cfg(windows)]
+    #[test]
+    fn provider_reorder_has_no_success_notice_after_protected_save() {
+        use crate::settings::SettingsSaveOutcome;
+        for outcome in [
+            SettingsSaveOutcome::GuardRefused("synthetic".into()),
+            SettingsSaveOutcome::PublishedUnconfirmed("synthetic".into()),
+        ] {
+            let (events, _) = mpsc::channel();
+            let mut ctx = test_worker_context(events, WslController::default(), None);
+            let previous = vec!["previous".into()];
+            ctx.settings.provider_order = previous.clone();
+            let confirmed = ctx.settings.clone();
+            let requested = vec!["requested".into()];
+            let result = reorder_providers_notice(&mut ctx, requested.clone(), |ctx| {
+                assert_eq!(ctx.settings.provider_order, requested);
+                settings_save_disposition(outcome).map_err(|reason| {
+                    refresh_after_protected_save_with(ctx, reason, false, || Some(confirmed))
+                })
+            });
+            assert!(result.unwrap_err().contains("Текущие настройки перечитаны"));
+            assert_eq!(ctx.settings.provider_order, previous);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn classified_settings_save_protects_only_refusal_and_uncertainty() {
+        use crate::settings::SettingsSaveOutcome;
+        assert_eq!(settings_save_disposition(SettingsSaveOutcome::Saved), Ok(true));
+        assert_eq!(
+            settings_save_disposition(SettingsSaveOutcome::OrdinaryNotPublished("synthetic".into())),
+            Ok(false),
+        );
+        for outcome in [
+            SettingsSaveOutcome::GuardRefused("synthetic".into()),
+            SettingsSaveOutcome::PublishedUnconfirmed("synthetic".into()),
+            SettingsSaveOutcome::Unknown("synthetic".into()),
+        ] {
+            assert!(settings_save_disposition(outcome).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watchdog_dispatch_continues_ordinary_failure_and_stops_protected_followup() {
+        use crate::settings::SettingsSaveOutcome;
+        for protected in [false, true] {
+            let (events, observed) = mpsc::channel();
+            let mut ctx = test_worker_context(events, WslController::default(), None);
+            let mut patched = false;
+            run_set_command_with(
+                &mut ctx,
+                Cap::Watchdog,
+                true,
+                |ctx| {
+                    ctx.dns_probe.1 = true;
+                    Ok(())
+                },
+                |ctx, owned| save_set_tail_with(ctx, owned, |_| {
+                    let outcome = if protected {
+                        SettingsSaveOutcome::GuardRefused("synthetic".into())
+                    } else {
+                        SettingsSaveOutcome::OrdinaryNotPublished("synthetic".into())
+                    };
+                    settings_save_disposition(outcome)
+                }, || None),
+                |ctx, scan, error| {
+                    assert_eq!(error.is_some(), protected);
+                    assert!(matches!(scan, Scan::System));
+                    assert!(ctx.dns_probe.1);
+                },
+                |_| {
+                    patched = true;
+                    false
+                },
+            );
+            assert_eq!(patched, !protected);
+            assert!(matches!(observed.try_recv(), Ok(Event::Busy(Some(_)))));
+            assert!(matches!(observed.try_recv(), Ok(Event::Busy(None))));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_proxy_tail_preserves_release_retry_and_post_effect_settings() {
+        let (events, _) = mpsc::channel();
+        let mut ctx = test_worker_context(events, WslController::default(), None);
+        ctx.settings.group_proxy = false;
+        ctx.settings.local_proxy = false;
+        ctx.carrier_set_proxy = false;
+        let result = save_set_tail_with(&mut ctx, true, |_| Err("synthetic"), || None);
+        assert!(result.is_err());
+        assert!(ctx.carrier_set_proxy);
+        assert!(!ctx.settings.group_proxy);
+        assert!(!ctx.settings.local_proxy);
+
+        // An authoritative read of the disabled state settles ownership.
+        ctx.carrier_set_proxy = false;
+        let current = ctx.settings.clone();
+        assert!(save_set_tail_with(&mut ctx, true, |_| Err("synthetic"), || Some(current)).is_err());
+        assert!(!ctx.carrier_set_proxy);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_unpatch_ordinary_save_failure_keeps_the_admitted_effect() {
+        for single in [false, true] {
+            let (events, _) = mpsc::channel();
+            let mut ctx = test_worker_context(events, WslController::default(), None);
+            ctx.settings.client_patch = true;
+            ctx.settings.patch_declined = false;
+            let mut effect_ran = false;
+            after_saving_legacy_unpatch_intent(
+                &mut ctx, single,
+                |requested| {
+                    assert!(requested.patch_declined);
+                    assert_eq!(requested.client_patch, single);
+                    settings_save_disposition(crate::settings::SettingsSaveOutcome::OrdinaryNotPublished(
+                        "synthetic".into(),
+                    ))
+                },
+                || panic!("ordinary failure should keep the original command flow"),
+                |ctx, saved| {
+                    assert!(!saved);
+                    assert!(ctx.settings.patch_declined);
+                    assert_eq!(ctx.settings.client_patch, single);
+                    effect_ran = true;
+                },
+            ).unwrap();
+            assert!(effect_ran);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_unpatch_unconfirmed_publication_rereads_without_effects() {
+        for single in [false, true] {
+            let (events, observed) = mpsc::channel();
+            let mut ctx = test_worker_context(events, WslController::default(), None);
+            ctx.settings.client_patch = true;
+            ctx.settings.patch_declined = false;
+            let mut published = ctx.settings.clone();
+            published.patch_declined = true;
+            published.client_patch = single;
+            let failure = after_saving_legacy_unpatch_intent(
+                &mut ctx, single,
+                |_| settings_save_disposition(crate::settings::SettingsSaveOutcome::PublishedUnconfirmed(
+                    "synthetic".into(),
+                )),
+                || Some(published),
+                |_, _| panic!("unpatch effects ran after an unconfirmed publication"),
+            );
+            assert!(failure.unwrap_err().contains("настройки перечитаны"));
+            assert!(ctx.settings.patch_declined);
+            assert_eq!(ctx.settings.client_patch, single);
+            assert!(matches!(observed.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn next_settings_command_waits_for_checked_read_after_unconfirmed_save() {
+        let (events, _) = mpsc::channel();
+        let mut ctx = test_worker_context(events, WslController::default(), None);
+        ctx.settings.dns = true;
+        ctx.dns_probe.1 = true;
+        assert!(save_set_tail_with(&mut ctx, false, |_| Err("synthetic"), || None).is_err());
+        assert!(ctx.settings.dns && ctx.dns_probe.1);
+
+        let next = Cmd::Set(Cap::Watchdog, true);
+        assert!(require_confirmed_settings_for_command(&mut ctx, &next, || None).is_err());
+        assert!(require_confirmed_settings_for_command(&mut ctx, &Cmd::RefreshSystem, || {
+            panic!("read-only refresh should remain available");
+        }).is_ok());
+        assert!(ctx.settings_readback.is_some());
+
+        let mut current = ctx.settings.clone();
+        current.dns = false;
+        require_confirmed_settings_for_command(&mut ctx, &next, || Some(current)).unwrap();
+        assert!(!ctx.settings.dns);
+        assert!(ctx.dns_probe.1);
+        assert!(ctx.settings_readback.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_barrier_joins_the_operation_and_drains_deferred_commands_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker { tx, thread: None, wsl_state: Arc::new(WslWorkerState::default()) };
+        let (events, _observed) = mpsc::channel();
+        let mut custody = WslCustody::receive(&worker.wsl_state, &Cmd::ApplyWsl).unwrap();
+        let cancellation = custody.begin_operation().unwrap();
+        let wsl = crate::wsl_controller::test_wsl_operation_until_cancelled(cancellation, false);
+        let mut ctx = test_worker_context(events, wsl, Some(custody));
+        let mut deferred = VecDeque::new();
+        worker.send(Cmd::SetTheme(crate::settings::ThemeMode::Dark));
+        worker.send(Cmd::EnableAll);
+        worker.send(Cmd::Repair);
+        worker.send(Cmd::DeepRefresh);
+        let next = |ctx: &mut Ctx, deferred: &mut VecDeque<_>| receive_worker_command(ctx, &rx, deferred).unwrap();
+        let first = next(&mut ctx, &mut deferred);
+        if !matches!(first.command, Cmd::DeepRefresh) {
+            settle_wsl_before_deactivation(&mut ctx).unwrap();
+        }
+        assert!(matches!(first.command, Cmd::DeepRefresh));
+
+        let (settled, receipt) = mpsc::channel();
+        worker.send(Cmd::QuiesceWsl(settled));
+        let theme = next(&mut ctx, &mut deferred);
+        assert!(matches!(theme.command, Cmd::SetTheme(crate::settings::ThemeMode::Dark)));
+        drop(theme);
+        let first = next(&mut ctx, &mut deferred);
+        assert!(matches!(first.command, Cmd::EnableAll));
+        assert!(!ctx.wsl.has_owned_operation());
+        assert_eq!(worker.wsl_state.outstanding.load(Ordering::SeqCst), 2);
+        drop(first);
+        assert!(matches!(next(&mut ctx, &mut deferred).command, Cmd::Repair));
+        let Cmd::QuiesceWsl(settled) = next(&mut ctx, &mut deferred).command else {
+            panic!("the barrier must follow the commands already deferred");
+        };
+        settled.send(wsl_settlement(&ctx.wsl).result()).unwrap();
+        assert!(receipt.try_recv().unwrap().is_ok());
+        assert_eq!(worker.wsl_state.outstanding.load(Ordering::SeqCst), 0);
+        assert!(worker.quiesce_wsl().is_ok());
+        worker.send(Cmd::DeepRefresh);
+        assert!(matches!(next(&mut ctx, &mut deferred).command, Cmd::DeepRefresh));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_quiesce_retains_the_panic_cause_after_the_custody_count_reaches_zero() {
+        let (tx, _rx) = mpsc::channel();
+        let worker = Worker { tx, thread: None, wsl_state: Arc::new(WslWorkerState::default()) };
+        let (events, _observed) = mpsc::channel();
+        let mut custody = WslCustody::receive(&worker.wsl_state, &Cmd::ApplyWsl).unwrap();
+        let cancellation = custody.begin_operation().unwrap();
+        let wsl = crate::wsl_controller::test_panicked_wsl_operation(cancellation);
+        let mut ctx = test_worker_context(events, wsl, Some(custody));
+        let cause = settle_wsl_before_deactivation(&mut ctx).unwrap_err();
+        assert!(!ctx.wsl.has_owned_operation());
+        assert_eq!(worker.wsl_state.outstanding.load(Ordering::SeqCst), 0);
+        assert!(cause.contains("synthetic WSL settlement failure"));
+        assert_eq!(worker.quiesce_wsl().unwrap_err(), cause);
+        assert_eq!(worker.quiesce_wsl().unwrap_err(), cause);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deactivation_settles_wsl_discovery_before_effects_and_exit() {
+        let (events, observed) = mpsc::channel();
+        let state = Arc::new(WslWorkerState::default());
+        let mut custody = WslCustody::receive(&state, &Cmd::RefreshWsl).unwrap();
+        let cancellation = custody.begin_operation().unwrap();
+        let wsl = crate::wsl_controller::test_wsl_operation_until_cancelled(Arc::clone(&cancellation), true);
+        let mut ctx = test_worker_context(events, wsl, Some(custody));
+        assert!(ctx.wsl.has_owned_operation());
+        settle_wsl_before_deactivation(&mut ctx).unwrap();
+        assert!(cancellation.load(Ordering::SeqCst));
+        assert!(!ctx.wsl.has_owned_operation());
+        assert_eq!(state.outstanding.load(Ordering::SeqCst), 0);
+        assert!(!observed.try_iter().any(|event| matches!(event, Event::Deactivated { .. })));
+        // Stand-in for the caller's effects, after the same production gate.
+        ctx.settings.client_patch = false;
+        finish_worker(&mut ctx, Some(false));
+        assert!(matches!(observed.try_iter().last(), Some(Event::Deactivated { .. })));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_local_check_defers_theme_until_settlement() {
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker { tx, thread: None, wsl_state: Arc::new(WslWorkerState::default()) };
+        let (events, _observed) = mpsc::channel();
+        let mut custody = WslCustody::receive(&worker.wsl_state, &Cmd::CheckWslLocal).unwrap();
+        let cancellation = custody.begin_operation().unwrap();
+        let wsl = crate::wsl_controller::test_wsl_local_proof_until_cancelled(cancellation);
+        let mut ctx = test_worker_context(events, wsl, Some(custody));
+        let mut deferred = VecDeque::new();
+        worker.send(Cmd::SetTheme(crate::settings::ThemeMode::Dark));
+        worker.send(Cmd::DeepRefresh);
+        let next = |ctx: &mut Ctx, deferred: &mut VecDeque<_>| receive_worker_command(ctx, &rx, deferred).unwrap();
+        let first = next(&mut ctx, &mut deferred);
+        if !matches!(first.command, Cmd::DeepRefresh) {
+            settle_wsl_before_deactivation(&mut ctx).unwrap();
+        }
+        assert!(matches!(first.command, Cmd::DeepRefresh));
+
+        let (settled, receipt) = mpsc::channel();
+        worker.send(Cmd::QuiesceWsl(settled));
+        let theme = next(&mut ctx, &mut deferred);
+        assert!(matches!(theme.command, Cmd::SetTheme(crate::settings::ThemeMode::Dark)));
+        assert!(!ctx.wsl.has_owned_operation());
+        drop(theme);
+        let Cmd::QuiesceWsl(settled) = next(&mut ctx, &mut deferred).command else {
+            panic!("expected quiescence request after the deferred theme");
+        };
+        settled.send(Ok(())).unwrap();
+        assert!(receipt.recv().unwrap().is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_apply_only_defers_commands_that_overlap_its_effects() {
+        assert!(!command_overlaps_wsl_operation(&Cmd::DeepRefresh));
+        assert!(command_overlaps_wsl_operation(&Cmd::SetTheme(crate::settings::ThemeMode::System)));
+        assert!(!command_overlaps_wsl_operation(&Cmd::CancelWsl));
+        assert!(command_overlaps_wsl_operation(&Cmd::EnableAll));
+        assert!(command_overlaps_wsl_operation(&Cmd::Set(Cap::Dns, true)));
+        assert!(command_overlaps_wsl_operation(&Cmd::PatchInstall(PathBuf::from("fixture"))));
+        assert!(command_overlaps_wsl_operation(&Cmd::UnpatchInstall(PathBuf::from("fixture"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_apply_accepts_explicit_rollback_without_registering_a_guest() {
+        let mut settings = Settings::default();
+        let status = WslStatus::default();
+        assert!(wsl_apply_eligibility(&status, &settings).is_err());
+        settings.wsl = Some(WslPreferences { enabled: false, distros: vec!["former guest".into()] });
+        assert!(wsl_apply_eligibility(&status, &settings).is_ok());
+        let preferences = settings.wsl.as_mut().unwrap();
+        preferences.enabled = true;
+        preferences.distros.clear();
+        assert!(wsl_apply_eligibility(&status, &settings).is_ok());
+        let status = WslStatus { pending: true, ..status };
+        assert!(wsl_apply_eligibility(&status, &settings).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_only_wsl_preflight_requires_exact_fresh_registered_selection() {
+        use crate::wsl_api::{RegisteredDistro, RegistrationFreshness, RegistrationState, WslRefreshResult};
+
+        let name = "Дистрибутив с пробелом";
+        let mut status = WslStatus {
+            preferences: Some(WslPreferences { enabled: true, distros: vec![name.into()] }),
+            registration_freshness: RegistrationFreshness::Current,
+            refresh_result: Some(WslRefreshResult { attempt: 1, outcome: WslRefreshOutcome::Completed }),
+            distributions: vec![RegisteredDistro {
+                name: name.into(),
+                registration: RegistrationState::Present,
+                selected: true,
+                running: Some(false),
+            }],
+            ..WslStatus::default()
+        };
+        assert_eq!(selected_wsl_registrations(&status).unwrap().unwrap().len(), 1);
+        assert!(local_wsl_selection(&status).is_err());
+        let mut settings = Settings::default();
+        settings.client_patch = true;
+        settings.wsl = status.preferences.clone();
+        assert!(wsl_apply_eligibility(&status, &settings).is_ok());
+        status.pending = true;
+        assert!(wsl_apply_eligibility(&status, &settings).is_err());
+        status.pending = false;
+        status.error = Some("running-state observation incomplete".into());
+        assert!(wsl_apply_eligibility(&status, &settings).is_err());
+        status.error = None;
+        status.distributions[0].running = None;
+        assert!(wsl_apply_eligibility(&status, &settings).is_err());
+        status.distributions[0].running = Some(true);
+        assert_eq!(local_wsl_selection(&status).unwrap()[0].name, name);
+        assert!(!status.can_apply());
+        status.registration_freshness = RegistrationFreshness::Stale;
+        assert!(selected_wsl_registrations(&status).is_err());
+        assert!(wsl_apply_eligibility(&status, &settings).is_err());
+        status.registration_freshness = RegistrationFreshness::Current;
+        status.preferences.as_mut().unwrap().distros.push(name.into());
+        assert!(selected_wsl_registrations(&status).is_err());
+        status.preferences.as_mut().unwrap().distros.pop();
+        status.distributions[0].registration = RegistrationState::Absent;
+        assert!(selected_wsl_registrations(&status).is_err());
+        status.preferences.as_mut().unwrap().enabled = false;
+        assert_eq!(selected_wsl_registrations(&status).unwrap(), None);
     }
 
     /// The regression the `Unmeasured` variant exists for: a tunnel is up and
