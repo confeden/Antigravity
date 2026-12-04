@@ -454,6 +454,7 @@ pub struct View {
     pub overloaded: Option<crate::ls_log::Overload>,
     /// The account's credentials refused (401), inside `RECENT`.
     pub unauthorized: Option<crate::ls_log::Sighting>,
+    pub account_location: Option<crate::ls_log::Sighting>,
     /// Google-side failures (503/429/500) over the answers' horizon, for the report.
     pub server_errors: Option<crate::ls_log::Sighting>,
     /// The relay's record, or `None` when there is none or it has gone stale.
@@ -502,6 +503,7 @@ pub fn classify_forwarder_line(raw: &str) -> Option<(crate::ops::Level, String)>
         || trimmed.contains("PAID обрыв")
         || trimmed.contains("Сервер PAID отклонил")
         || trimmed.contains("Нет связи с сервером PAID")
+        || trimmed.contains(crate::ls_log::ACCOUNT_LOCATION_NOTICE)
         || trimmed.contains("обрыв соединения при ответе модели")
         || trimmed.contains("not started:")
     {
@@ -649,6 +651,7 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
     let mut overloaded: Option<(crate::ls_log::Overload, Instant)> = None;
     let mut server_errors: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut unauthorized: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut account_location: Option<(crate::ls_log::Sighting, Instant)> = None;
     // The first tick scans whatever is already there: a user who hits the gate
     // and *then* opens this window is the case this whole path exists for.
     let mut scan = true;
@@ -704,6 +707,7 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
             verify = h.verify.map(|v| (v, at)).or(verify);
             overloaded = h.overloaded.map(|o| (o, at)).or(overloaded);
             unauthorized = h.unauthorized.map(|s| (s, at)).or(unauthorized);
+            account_location = h.account_location.map(|s| (s, at)).or(account_location);
             server_errors = h.server_errors.map(|s| (s, at)).or(server_errors);
         }
 
@@ -742,6 +746,11 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
             unauthorized: unauthorized.and_then(|(s, at)| {
                 let ago = s.ago + at.elapsed();
                 (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
+            }),
+            account_location: account_location.and_then(|(s, at)| {
+                let ago = s.ago + at.elapsed();
+                (ago <= crate::ls_log::ACCOUNT_LOCATION_RECENT)
+                    .then_some(crate::ls_log::Sighting { ago, ..s })
             }),
             server_errors: server_errors.and_then(|(s, at)| {
                 let ago = s.ago + at.elapsed();
@@ -831,6 +840,7 @@ fn worth_sending(fresh: &View, shown: &View) -> bool {
         || newer(fresh.dropped, shown.dropped)
         || newer(fresh.refused_long, shown.refused_long)
         || newer(fresh.unauthorized, shown.unauthorized)
+        || newer(fresh.account_location, shown.account_location)
         || verify_changed
         || overload_changed
 }
@@ -860,6 +870,7 @@ mod tests {
             overloaded: None,
             server_errors: None,
             unauthorized: None,
+            account_location: None,
             relay: None,
             net_ok: None,
         };
@@ -967,6 +978,7 @@ mod tests {
             overloaded: None,
             server_errors: None,
             unauthorized: None,
+            account_location: None,
             relay: Some(base),
             net_ok: None,
         };
@@ -1069,6 +1081,10 @@ mod tests {
 
     #[test]
     fn forwarder_line_classification_and_delta_reader_skip_secrets() {
+        assert_eq!(
+            classify_forwarder_line(crate::ls_log::ACCOUNT_LOCATION_NOTICE).map(|(l, _)| l),
+            Some(crate::ops::Level::Err)
+        );
         assert_eq!(
             classify_forwarder_line("22:50:57 proxy        PAID отказ [conn=abc123] host=daily-cloudcode-pa.googleapis.com:443 via=eu1-aiu.nova-app.eu:443 stage=pre_connect_status status=503 reason=store_timeout — Сбой проверки лицензии на Витрине (503)").map(|(l, _)| l),
             Some(crate::ops::Level::Err)

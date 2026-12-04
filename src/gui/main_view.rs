@@ -1027,14 +1027,24 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                     ui.label(egui::RichText::new(&h.title).size(22.0).strong());
                 }
             });
-            if h.tone != Tone::Ok {
+            if let Some(detail) = h.detail.strip_suffix(status::GOOGLE_ONE_LABEL)
+                .filter(|_| h.action == Some(Action::GoogleOne))
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(detail.trim_end()).size(13.5).color(colors.text));
+                    if ui.link(egui::RichText::new(status::GOOGLE_ONE_LABEL).size(13.5)).clicked() {
+                        pressed = Some(Action::GoogleOne);
+                    }
+                });
+            } else if h.tone != Tone::Ok {
                 ui.label(egui::RichText::new(&h.detail).size(13.5).color(colors.text));
             }
             let exclusion_path = status::exclusion_path(&f, &h);
-            if h.action.is_some() || exclusion_path.is_some() {
+            let button_action = h.action.filter(|a| *a != Action::GoogleOne);
+            if button_action.is_some() || exclusion_path.is_some() {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if let Some(action) = h.action {
+                    if let Some(action) = button_action {
                         if widgets::primary(ui, action.label(), !busy).clicked() {
                             pressed = Some(action);
                         }
@@ -1135,6 +1145,9 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
             if let Some((_, url)) = &f.verify {
                 crate::utils::open_url_as_user(url);
             }
+        }
+        Some(Action::GoogleOne) => {
+            crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
         }
         None => {}
     }

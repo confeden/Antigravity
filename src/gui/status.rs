@@ -24,6 +24,8 @@ use crate::ops::{Cap, Status};
 
 pub const VPN_TRAFFIC_NOTICE: &str = "Трафик анлокера идёт через VPN.\n\
     Если возникают ошибки, добавьте анлокер в исключения приложения VPN.";
+pub const GOOGLE_ONE_LABEL: &str = "one.google.com";
+pub const GOOGLE_ONE_URL: &str = "https://one.google.com/";
 
 /// How the card is coloured, and how loud it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub enum Action {
     Repair,
     /// Open Google's verification page (`Facts::verify`) in the browser.
     Verify,
+    GoogleOne,
 }
 
 impl Action {
@@ -60,6 +63,7 @@ impl Action {
             Action::Elevate => "Перезапустить от имени администратора",
             Action::Repair => "Починить",
             Action::Verify => "Пройти верификацию в браузере",
+            Action::GoogleOne => GOOGLE_ONE_LABEL,
         }
     }
 }
@@ -147,6 +151,7 @@ pub struct Facts {
     pub overloaded: Option<(Duration, crate::ls_log::OverloadKind, String)>,
     /// The newest 401 in the last ten minutes: how long ago, and how many.
     pub unauthorized: Option<(Duration, usize)>,
+    pub account_location: Option<Duration>,
     /// Whether FREE license (`Cap::GroupProxy`) is active and accepted.
     pub free_active: bool,
     /// Whether Antigravity is currently routed via PAID.
@@ -267,6 +272,7 @@ impl Facts {
                 .as_ref()
                 .map(|o| (aged(o.ago), o.kind, o.model.clone())),
             unauthorized: gate.unauthorized.map(|u| (aged(u.ago), u.count)),
+            account_location: gate.account_location.map(|s| aged(s.ago)),
             free_active: matches!(s.group_proxy, crate::ops::State::On),
             paid_antigravity,
             paid_restart_needed: s.paid_restart_needed.clone(),
@@ -501,6 +507,21 @@ pub fn headline(f: &Facts) -> Headline {
     // Google errors the bypass cannot fix and must not be blamed for: both mean
     // the request got past the gate. Only while nothing has answered since.
     let unanswered = |ago: Duration| f.answer.is_none_or(|a| a > ago);
+    if f.account_location.is_some_and(|ago| {
+        ago <= crate::ls_log::ACCOUNT_LOCATION_RECENT
+            && unanswered(ago)
+            && f.refusal.is_none_or(|(r, _)| r >= ago)
+    }) {
+        return Headline {
+            tone: Tone::Action,
+            title: "Вход для личного аккаунта недоступен".into(),
+            detail: format!(
+                "Google ограничил вход в Antigravity для личных аккаунтов в текущем регионе. \
+                 Статус подписки AI Plus/Pro/Ultra можете проверить на сайте {GOOGLE_ONE_LABEL}"
+            ),
+            action: Some(Action::GoogleOne),
+        };
+    }
     let unauthorized = f
         .unauthorized
         .filter(|(ago, n)| *ago <= crate::gate::RECENT && *n >= UNAUTH_LINES && unanswered(*ago));
@@ -898,6 +919,23 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    #[test]
+    fn account_location_refusal_offers_google_one_until_expired_or_superseded() {
+        let mut facts = Facts {
+            account_location: Some(secs(15 * 60)),
+            ..working()
+        };
+        assert_eq!(headline(&facts).action, Some(Action::GoogleOne));
+        facts.refusal = Some((secs(30), 1));
+        assert_ne!(headline(&facts).action, Some(Action::GoogleOne));
+        facts.refusal = None;
+        facts.answer = Some(secs(45));
+        assert_ne!(headline(&facts).action, Some(Action::GoogleOne));
+        facts.answer = None;
+        facts.account_location = Some(secs(20 * 60 + 1));
+        assert_ne!(headline(&facts).action, Some(Action::GoogleOne));
     }
 
     /// G50, the report that started this: a refusal, then quiet. Quiet is not

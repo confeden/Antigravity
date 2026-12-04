@@ -52,6 +52,13 @@ const REGION_400: &str = "user location is not supported";
 /// refusal: the same word is repeated in the `API Error:` line after it.
 const REGION_403: &str = "\"reason\": \"unsupported_location\"";
 
+const INDIVIDUAL_ACCOUNT: &[u8] =
+    b"your current account is not eligible for gemini code assist for individuals";
+const ACCOUNT_LOCATION: &[u8] = b"not currently available in your location";
+pub const ACCOUNT_LOCATION_RECENT: Duration = Duration::from_secs(20 * 60);
+pub const ACCOUNT_LOCATION_NOTICE: &str =
+    "Google отклонил вход в Antigravity: доступ для личных аккаунтов в текущем регионе ограничен";
+
 /// A model answer, as the language server logs it: the generation call and the
 /// id of the response it got back, on one line. Both halves: `loadCodeAssist`
 /// and `fetchAvailableModels` are logged the same way on a refused session too,
@@ -107,10 +114,14 @@ const MAX_PRODUCTS: usize = 8;
 /// Where each watched file was read up to.
 static OFFSETS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 
-/// The gate host each file last named in a `URL:` line, carried across passes:
-/// a refusal line names no host, and the call it refused was logged in an
-/// earlier chunk more often than not.
-static LAST_HOST: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+#[derive(Default)]
+struct LogContext {
+    host: Option<String>,
+    /// The pretty-printed error can be split across reads between its message and reason.
+    account_location_body: bool,
+}
+
+static LOG_CONTEXT: Mutex<Option<HashMap<PathBuf, LogContext>>> = Mutex::new(None);
 
 /// Whether the first pass has run. Files found on it hold history and are taken
 /// from their end; a file that *appears* later is a new session - an IDE launch,
@@ -129,6 +140,9 @@ pub struct Tally {
     /// How long ago the newest refusal was stamped. `None` when there was none,
     /// or its stamp could not be placed against the clock.
     pub refused_ago: Option<Duration>,
+    pub account_location: usize,
+    /// Account-location JSON reasons included in `refusals` for route attribution.
+    pub account_location_refusals: usize,
     /// Model answers: one line per answer that started streaming.
     pub answers: usize,
     pub answered_ago: Option<Duration>,
@@ -146,7 +160,7 @@ pub struct Tally {
 
 impl Tally {
     pub fn is_empty(&self) -> bool {
-        self.refusals == 0 && self.answers == 0 && self.drops == 0
+        self.refusals == 0 && self.account_location == 0 && self.answers == 0 && self.drops == 0
     }
 
     fn add(&mut self, other: Tally) {
@@ -200,7 +214,10 @@ pub fn poll() -> Vec<(PathBuf, Tally)> {
     let offsets = guard.get_or_insert_with(HashMap::new);
     let now = crate::utils::local_clock();
     let started = FIRST_PASS_DONE.swap(true, std::sync::atomic::Ordering::Relaxed);
-    let mut hosts = LAST_HOST.lock().ok();
+    let Ok(mut contexts) = LOG_CONTEXT.lock() else {
+        return out;
+    };
+    let contexts = contexts.get_or_insert_with(HashMap::new);
     for path in candidate_logs() {
         let first_sight = !offsets.contains_key(&path);
         // A file new since the first pass is read from its start (see above).
@@ -208,14 +225,8 @@ pub fn poll() -> Vec<(PathBuf, Tally)> {
             None if started => Some(0),
             other => other,
         };
-        let mut last_host = hosts
-            .as_mut()
-            .and_then(|h| h.get_or_insert_with(HashMap::new).get(&path).cloned());
-        let (next, tally) = scan(&path, from, now, &mut last_host);
-        if let (Some(h), Some(host)) = (hosts.as_mut(), last_host) {
-            h.get_or_insert_with(HashMap::new)
-                .insert(path.clone(), host);
-        }
+        let context = contexts.entry(path.clone()).or_default();
+        let (next, tally) = scan(&path, from, now, context);
         offsets.insert(path.clone(), next);
         if (!first_sight || started) && !tally.is_empty() {
             out.push((path, tally));
@@ -234,7 +245,7 @@ fn scan(
     path: &Path,
     from: Option<u64>,
     now: Option<crate::utils::LocalClock>,
-    last_host: &mut Option<String>,
+    context: &mut LogContext,
 ) -> (u64, Tally) {
     let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
         return (from.unwrap_or(0), Tally::default());
@@ -244,12 +255,16 @@ fn scan(
         return (len, Tally::default());
     };
     // Shrunk means rotated or restarted, and everything in it is new.
+    if len < from {
+        *context = LogContext::default();
+    }
     let mut start = if len < from { 0 } else { from };
     if len == start {
         return (len, Tally::default());
     }
     if len - start > MAX_READ {
         start = len - MAX_READ;
+        context.account_location_body = false;
     }
     let Ok(mut f) = File::open(path) else {
         return (from, Tally::default());
@@ -270,7 +285,7 @@ fn scan(
         return (start, Tally::default());
     };
     let complete = &buf[..=last_nl];
-    (start + last_nl as u64 + 1, tally(complete, now, last_host))
+    (start + last_nl as u64 + 1, tally(complete, now, context))
 }
 
 /// Refusals and answers in a stretch of complete lines, with the newest of each
@@ -278,15 +293,31 @@ fn scan(
 fn tally(
     chunk: &[u8],
     now: Option<crate::utils::LocalClock>,
-    last_host: &mut Option<String>,
+    context: &mut LogContext,
 ) -> Tally {
     let mut out = Tally::default();
     for line in chunk.split(|b| *b == b'\n') {
         let named = url_host(line);
         if named.is_some() {
-            *last_host = named.clone();
+            context.host = named.clone();
+        }
+        if context.account_location_body
+            && parse_stamp(&String::from_utf8_lossy(line)).is_some()
+        {
+            context.account_location_body = false;
+        }
+        if contains_ci(line, b"\"message\":") {
+            context.account_location_body = is_account_location_message(line);
+        }
+        if is_account_location_error(line) {
+            out.account_location += 1;
+            continue;
         }
         let refusals = count_refusals(line);
+        if context.account_location_body && contains_ci(line, REGION_403.as_bytes()) {
+            context.account_location_body = false;
+            out.account_location_refusals += refusals;
+        }
         let answered = is_answer(line);
         let dropped = is_stream_drop(line);
         if refusals == 0 && !answered && !dropped {
@@ -302,7 +333,7 @@ fn tally(
             out.add(Tally {
                 refusals,
                 refused_ago: ago,
-                refused_host: last_host.clone(),
+                refused_host: context.host.clone(),
                 ..Tally::default()
             });
         }
@@ -310,7 +341,7 @@ fn tally(
             out.add(Tally {
                 drops: 1,
                 dropped_ago: ago,
-                dropped_host: last_host.clone(),
+                dropped_host: context.host.clone(),
                 ..Tally::default()
             });
         }
@@ -318,7 +349,7 @@ fn tally(
             out.add(Tally {
                 answers: 1,
                 answered_ago: ago,
-                answered_host: named.or_else(|| last_host.clone()),
+                answered_host: named.or_else(|| context.host.clone()),
                 ..Tally::default()
             });
         }
@@ -360,6 +391,17 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
         && hay
             .windows(needle.len())
             .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn is_account_location_message(line: &[u8]) -> bool {
+    contains_ci(line, INDIVIDUAL_ACCOUNT) && contains_ci(line, ACCOUNT_LOCATION)
+}
+
+fn is_account_location_error(line: &[u8]) -> bool {
+    // The stamped API Error repeats the JSON body on one line.
+    contains_ci(line, b"api error: {error:{message:")
+        && is_account_location_message(line)
+        && contains_ci(line, b"reason:unsupported_location")
 }
 
 /// Occurrences of the refusal in a chunk of log, case-insensitively. Byte-wise,
@@ -565,6 +607,8 @@ pub struct History {
     pub overloaded: Option<Overload>,
     /// The account's credentials refused (401) inside `recent`.
     pub unauthorized: Option<Sighting>,
+    /// Sign-in refused for the individual account's location.
+    pub account_location: Option<Sighting>,
     /// Every Google-side failure (503, 429, 500, "high traffic") inside
     /// `horizon`: the newest and how many. The report's 12 h line; `overloaded`
     /// is the ten-minute one the card is drawn from.
@@ -644,7 +688,10 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             let server_error =
                 overload.is_some() || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
-            if refusals == 0 && !answered && !dropped && !server_error && !unauthorized {
+            let account_location = is_account_location_error(line.as_bytes());
+            if refusals == 0 && !answered && !dropped && !server_error && !unauthorized
+                && !account_location
+            {
                 continue;
             }
             let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
@@ -680,6 +727,9 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             }
             if unauthorized && ago <= recent {
                 bump(&mut out.unauthorized, ago, 1);
+            }
+            if account_location && ago <= ACCOUNT_LOCATION_RECENT {
+                bump(&mut out.account_location, ago, 1);
             }
             if refusals > 0 {
                 bump(&mut out.refused, ago, refusals);
@@ -1160,8 +1210,31 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert_eq!(count_refusals(b""), 0);
     }
 
+    #[test]
+    fn account_location_error_is_distinct_from_the_region_gate() {
+        let mut context = LogContext::default();
+        let message = "Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.";
+        let body = format!("    \"message\": \"{message}\",\n");
+        let reason = "        \"reason\": \"UNSUPPORTED_LOCATION\",\n";
+        let parsed = format!(
+            "E1204 02:59:28.546543 1136 error_parsing.go:93] API Error: {{Error:{{Message:{message} Details:[{{Reason:UNSUPPORTED_LOCATION}}]}}}}\n"
+        );
+        assert!(tally(body.as_bytes(), None, &mut context).is_empty());
+        let body_hits = tally(reason.as_bytes(), None, &mut context);
+        assert_eq!(body_hits.refusals, 1);
+        assert_eq!(body_hits.account_location_refusals, 1);
+        assert_eq!(body_hits.account_location, 0);
+
+        let chunk = format!("{parsed}{REFUSAL}");
+        let hits = tally(chunk.as_bytes(), None, &mut context);
+        assert_eq!(hits.account_location, 1);
+        assert_eq!(hits.refusals, 1);
+        assert_eq!(tally(reason.as_bytes(), None, &mut context).refusals, 1);
+        assert!(!is_account_location_error(b"Gemini Code Assist for individuals"));
+    }
+
     fn refusals_in(path: &Path, from: Option<u64>) -> (u64, usize) {
-        let (off, t) = scan(path, from, None, &mut None);
+        let (off, t) = scan(path, from, None, &mut LogContext::default());
         (off, t.refusals)
     }
 
@@ -1241,11 +1314,11 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert!(parse_stamp(DESKTOP_OK).is_some());
         assert!(parse_stamp(CLI_OK).is_some());
 
-        let mut host = None;
+        let mut context = LogContext::default();
         let t = tally(
             format!("{DESKTOP_OK}\n{LOAD}\n{REFUSAL}{CLI_OK}\n").as_bytes(),
             Some(clock(9, 18, 18, 57, 0)),
-            &mut host,
+            &mut context,
         );
         assert_eq!(t.answers, 2);
         assert_eq!(t.refusals, 1);
@@ -1263,7 +1336,10 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             t.refused_host.as_deref(),
             Some("daily-cloudcode-pa.googleapis.com")
         );
-        assert_eq!(host.as_deref(), Some("daily-cloudcode-pa.googleapis.com"));
+        assert_eq!(
+            context.host.as_deref(),
+            Some("daily-cloudcode-pa.googleapis.com")
+        );
         // A URL line for some other host is not a gate host and changes nothing.
         assert_eq!(
             url_host(b"I0918 x] URL: https://oauth2.googleapis.com/token"),

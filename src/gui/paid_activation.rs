@@ -578,6 +578,10 @@ impl PaidActivation {
                                     ui.ctx().copy_text(pin.code.clone());
                                 }
                             });
+                            ui.label(
+                                "Введите этот код в Настройках AI Unlocker на другом устройстве, \
+                                 чтобы подключить его к вашей лицензии. Код сменяется в полночь по МСК.",
+                            );
                         }
                         Some(Ok(_)) => { ui.label("Код истёк. Запросите новый код."); }
                         Some(Err(error)) => { ui.label(error); }

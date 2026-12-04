@@ -184,7 +184,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 67 = Allow a PAID CONNECT reply to arrive after the gateway's Store retries and destination dial.
 /// 68 = Stop existing group proxy tunnels when FREE is switched off.
 /// 69 = Multi-node PAID failover, RU1 load-ranked directory, and sticky route pinning.
-pub const RELAY_VERSION: u32 = 69;
+/// 70 = Distinguish individual account sign-in location denials in the journal.
+pub const RELAY_VERSION: u32 = 70;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -869,13 +870,22 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
         let file = path
             .file_name()
             .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-        if t.refusals > 0 {
+        if t.account_location > 0 {
+            log_proxy(&format!(
+                "{} — проверьте подписку AI Plus/Pro/Ultra на one.google.com (x{} в {})",
+                ls_log::ACCOUNT_LOCATION_NOTICE,
+                t.account_location,
+                file
+            ));
+        }
+        let generic_refusals = t.refusals - t.account_location_refusals;
+        if generic_refusals > 0 {
             // The host, when the log named one: a refusal about a name we do
             // not route at all is a different story from one on a gate host,
             // and the line said neither (three field reports, 2026-09-21).
             log_proxy(&format!(
                 "region-400 x{} в {}{} — Antigravity упёрся в гейт",
-                t.refusals,
+                generic_refusals,
                 file,
                 t.refused_host
                     .as_deref()
