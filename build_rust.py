@@ -1236,6 +1236,9 @@ def make_universal_macho(slice_paths, out_path):
         _, cputype, cpusubtype = struct.unpack_from("<III", d, 0)
         slices.append((cputype, cpusubtype, d))
 
+    if sorted(cputype for cputype, _, _ in slices) != [0x01000007, 0x0100000C]:
+        raise ValueError("Universal 2 requires one x86_64 and one arm64 Mach-O")
+
     header_size = 8 + len(slices) * 20
     offset = ((header_size + align - 1) // align) * align
     entries = []
@@ -1433,7 +1436,7 @@ def verify_macos_app_bundle(app_dir, expected_identifier="com.confeden.ai-unlock
 
 
 def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=False, log_list=None, timings=None):
-    """Cross-builds the arm64 Mach-O in WSL and returns the installer archive or None."""
+    """Cross-builds both macOS architectures in WSL and returns one Universal 2 archive."""
     import tarfile
     t0 = time.monotonic()
 
@@ -1480,8 +1483,10 @@ def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
         wsl_home_lines = [l.strip()[9:] for l in out.splitlines() if l.strip().startswith("WSL_HOME=")]
         wsl_home = wsl_home_lines[-1] if wsl_home_lines else ""
         has_intel = any(l.strip() == "HAS_INTEL=1" for l in out.splitlines())
-        arch_label = "universal2 (arm64 + x86_64)" if has_intel else "arm64 only"
-        _log(f"[INFO] Сборка macOS-версии ({arch_label}) в WSL ({distro}, {sdk.rsplit('/', 1)[-1]})...", log_list)
+        if not has_intel:
+            _log(f"[WARNING] Для Universal 2 нужна цель {MACOS_INTEL_TARGET}.", log_list)
+            return None
+        _log(f"[INFO] Сборка macOS Universal 2 (arm64 + x86_64) в WSL ({distro}, {sdk.rsplit('/', 1)[-1]})...", log_list)
 
         # Same shape as the Linux build: cargo's own exit status counts, JSON to a
         # file for the cache prune, only the log's tail comes back.
@@ -1518,22 +1523,19 @@ def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
 
         binary = "%s/%s/release/ag_unlocker" % (target_dir, MACOS_TARGET)
         intel_binary = "%s/%s/release/ag_unlocker" % (target_dir, MACOS_INTEL_TARGET)
-        universal_built = False
-        if has_intel:
-            intel_cmd = (
-                '. "$HOME/.cargo/env"; export PATH="$HOME/.local/bin:$PATH"; '
-                'cd "%s" || exit 1; T="%s"; '
-                + WSL_NICE + remap + jobs_env +
-                'export AG_FULL_VERSION="%s" SDKROOT="%s" MACOSX_DEPLOYMENT_TARGET="%s"; '
-                '$_NICE cargo zigbuild --release --bin ag_unlocker --target %s --target-dir "$T" %s '
-                '>"$T/messages-macos-x64.json" 2>"$T/build-macos-x64.log"; rc=$?; '
-                'if [ $rc -ne 0 ]; then tail -n 30 "$T/build-macos-x64.log"; fi; exit $rc'
-            ) % (repo_wsl, MACOS_CACHE, version, sdk, MACOS_DEPLOYMENT_TARGET, MACOS_INTEL_TARGET, CARGO_JSON)
-            intel_res = _wsl_run(distro, intel_cmd, capture=True)
-            if intel_res.returncode == 0:
-                universal_built = True
-            else:
-                _log("[WARNING] Intel (x86_64) macOS-сборка не удалась — собираю только arm64.", log_list)
+        intel_cmd = (
+            '. "$HOME/.cargo/env"; export PATH="$HOME/.local/bin:$PATH"; '
+            'cd "%s" || exit 1; T="%s"; '
+            + WSL_NICE + remap + jobs_env +
+            'export AG_FULL_VERSION="%s" SDKROOT="%s" MACOSX_DEPLOYMENT_TARGET="%s"; '
+            '$_NICE cargo zigbuild --release --bin ag_unlocker --target %s --target-dir "$T" %s '
+            '>"$T/messages-macos-x64.json" 2>"$T/build-macos-x64.log"; rc=$?; '
+            'if [ $rc -ne 0 ]; then tail -n 30 "$T/build-macos-x64.log"; fi; exit $rc'
+        ) % (repo_wsl, MACOS_CACHE, version, sdk, MACOS_DEPLOYMENT_TARGET, MACOS_INTEL_TARGET, CARGO_JSON)
+        intel_res = _wsl_run(distro, intel_cmd, capture=True)
+        if intel_res.returncode != 0:
+            _log(f"[WARNING] Intel (x86_64) macOS-сборка не удалась: {intel_res.stdout or ''}", log_list)
+            return None
 
         name = f"AG_{version}_macos"
         bundle = os.path.join(output_dir, name)
@@ -1544,30 +1546,16 @@ def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
         macos_dir = os.path.join(contents_dir, "MacOS")
         os.makedirs(macos_dir, exist_ok=True)
         shipped = os.path.join(macos_dir, "ag_unlocker")
-        if universal_built:
-            arm_tmp = shipped + ".arm64"
-            x64_tmp = shipped + ".x86_64"
-            c1 = _wsl_run(distro, 'cp "%s" "%s"' % (binary, _win_to_wsl_path(arm_tmp)))
-            c2 = _wsl_run(distro, 'cp "%s" "%s"' % (intel_binary, _win_to_wsl_path(x64_tmp)))
-            if c1.returncode == 0 and c2.returncode == 0:
-                make_universal_macho([arm_tmp, x64_tmp], shipped)
-                os.remove(arm_tmp)
-                os.remove(x64_tmp)
-            else:
-                shutil.rmtree(bundle, ignore_errors=True)
-                return None
-        else:
-            copied = _wsl_run(distro, 'cp "%s" "%s"' % (binary, _win_to_wsl_path(shipped)))
-            if copied.returncode != 0:
-                _log(f"[WARNING] Mach-O не скопирован в бандл: {(copied.stdout or '').strip()}", log_list)
-                shutil.rmtree(bundle, ignore_errors=True)
-                return None
-        signed = macho_is_signed(shipped)
-        if not signed:
-            _log("[WARNING] macOS-бинарник %s - на arm64 он не запустится; бандл не собран."
-                 % ("не arm64 Mach-O" if signed is None else "без подписи (LC_CODE_SIGNATURE)"), log_list)
-            shutil.rmtree(bundle, ignore_errors=True)
+        arm_tmp = shipped + ".arm64"
+        x64_tmp = shipped + ".x86_64"
+        c1 = _wsl_run(distro, 'cp "%s" "%s"' % (binary, _win_to_wsl_path(arm_tmp)))
+        c2 = _wsl_run(distro, 'cp "%s" "%s"' % (intel_binary, _win_to_wsl_path(x64_tmp)))
+        if c1.returncode != 0 or c2.returncode != 0:
+            _log("[WARNING] Не удалось скопировать обе архитектуры в macOS-бандл.", log_list)
             return None
+        make_universal_macho([arm_tmp, x64_tmp], shipped)
+        os.remove(arm_tmp)
+        os.remove(x64_tmp)
 
         has_icon = write_macos_icns("icon.ico", os.path.join(contents_dir, "Resources", "AppIcon.icns"))
         major, minor, patch, *build = version.replace("_", ".").split(".")
@@ -1892,7 +1880,7 @@ def main(argv=None):
                     distro,
                     'T="%s"; python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); '
                     'import build_rust; build_rust.prune_wsl_caches(sys.argv[2], '
-                    '[\'messages-linux.json\', \'messages-macos.json\'])" "%s" "$T"'
+                    '[\'messages-linux.json\', \'messages-macos.json\', \'messages-macos-x64.json\'])" "%s" "$T"'
                     % (WSL_CACHE, repo_wsl),
                 )
                 said = (pruned.stdout or "").strip().splitlines()
