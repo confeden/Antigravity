@@ -8,6 +8,15 @@ use std::time::{Duration, Instant};
 pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 const FRESH_FOR: Duration = Duration::from_secs(25 * 60);
 
+const GEMINI_PROBE_HOSTS: &[&str] = &[
+    "gemini.google.com",
+    "generativelanguage.googleapis.com",
+    "aistudio.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "aisandbox-pa.googleapis.com",
+    "waa-pa.clients6.google.com",
+];
+
 pub enum Probe {
     Reachable(Duration),
     Refused,
@@ -143,8 +152,13 @@ pub fn addresses(host: &str) -> Vec<Ipv4Addr> {
     if s.configuration.as_ref() != Some(&configuration) {
         return Vec::new();
     }
-    let Some(entries) = s.hosts.get(host) else {
-        return Vec::new();
+    let entries = match s.hosts.get(host) {
+        Some(entries) if entries.iter().any(|e| e.usable()) => entries,
+        _ if crate::proxy::is_gemini_web_host(host) => match s.hosts.get("gemini.google.com") {
+            Some(entries) => entries,
+            None => return Vec::new(),
+        },
+        _ => return Vec::new(),
     };
     let mut usable: Vec<_> = entries.iter().filter(|e| e.usable()).collect();
     usable.sort_by_key(|e| (!e.proven, e.latency));
@@ -182,6 +196,9 @@ fn check_all() {
     let pin = crate::net::pin_interface();
     std::thread::scope(|scope| {
         for host in crate::dns::core_namespaces() {
+            scope.spawn(move || check_host(host, pin, generation));
+        }
+        for host in GEMINI_PROBE_HOSTS {
             scope.spawn(move || check_host(host, pin, generation));
         }
     });

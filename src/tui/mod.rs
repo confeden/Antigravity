@@ -445,6 +445,7 @@ impl App {
             KeyCode::Char('a') => self.act_if_offered(Action::EnableAll),
             KeyCode::Char('r') => self.act_if_offered(Action::Repair),
             KeyCode::Char('v') => self.act_if_offered(Action::Verify),
+            KeyCode::Char('g') => self.act_if_offered(Action::GoogleOne),
             KeyCode::Char('o') if crate::gui::report::ENABLED => self.save_report(),
             KeyCode::Char('x') | KeyCode::Delete => {
                 if let Some(Row::Install(i)) = row {
@@ -606,6 +607,9 @@ impl App {
                         "Если браузер не открылся, откройте ссылку вручную: {url}"
                     ));
                 }
+            }
+            Action::GoogleOne => {
+                crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
             }
         }
     }
@@ -1100,6 +1104,7 @@ impl App {
             Some(Action::EnableAll) => " · a — включить всё",
             Some(Action::Repair) => " · r — починить",
             Some(Action::Verify) => " · v — пройти верификацию",
+            Some(Action::GoogleOne) => " · g — открыть one.google.com",
             _ => "",
         };
         let report = if crate::gui::report::ENABLED {

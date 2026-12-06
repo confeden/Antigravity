@@ -314,17 +314,19 @@ fn ensure_pool(key: &GroupKey) {
 
 /// The server new tunnels go to: its number (for logs) and its `host:port`
 /// (its identity — indices shift when the key and so the pool changes).
-fn pick_server(key: &GroupKey) -> (usize, String) {
+fn pick_server(key: &GroupKey, skip: Option<&str>) -> Option<(usize, String)> {
     ensure_pool(key);
     let mut state = group_state().lock().unwrap();
     if state.servers.is_empty() {
-        return (0, format!("{}:{}", key.host, key.port));
+        let bootstrap = format!("{}:{}", key.host, key.port);
+        return (skip != Some(bootstrap.as_str())).then_some((0, bootstrap));
     }
+    let eligible = |server: &Server| skip.is_none_or(|skip| server.name() != skip);
     let cands: Vec<Cand> = state
         .servers
         .iter()
         .map(|s| Cand {
-            ok: s.ok && s.tunnel_ok && !s.benched(),
+            ok: eligible(s) && s.ok && s.tunnel_ok && !s.benched(),
             cpu: s.cpu,
         })
         .collect();
@@ -334,7 +336,7 @@ fn pick_server(key: &GroupKey) -> (usize, String) {
         ACTIVE.load(Ordering::SeqCst),
         unit_random(),
     )
-    .unwrap_or(0);
+    .or_else(|| state.servers.iter().position(eligible))?;
     let name = state.servers[pick].name();
     if state.current != Some(pick) {
         let cpu = state.servers[pick]
@@ -350,7 +352,7 @@ fn pick_server(key: &GroupKey) -> (usize, String) {
             cpu
         ));
     }
-    (pick, name)
+    Some((pick, name))
 }
 
 /// How long a server whose exit drew region-400 sits out of the walk.
@@ -643,9 +645,9 @@ fn open_agu2(
         .unwrap_or_default();
 
     if !status.contains(" 200") {
-        // An HTTP answer that is not 200 is the server's refusal of the key;
-        // a closed connection above is not, and does not count.
-        if status.starts_with("HTTP/") {
+        // Additional hosts can be denied by the server's destination policy.
+        // Only replies on core hosts are evidence that the key was refused.
+        if status.starts_with("HTTP/") && crate::proxy::is_gate_host(target_host) {
             note_refused(key);
         }
         return Err(format!("сервер группы отказал: {}", status));
@@ -1025,22 +1027,51 @@ pub(crate) fn tls_pump_report(
     }
 }
 
-pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpStream> {
-    if !crate::settings::group_proxy_enabled() || crate::paid::enabled() || !available() {
+fn enabled_for_host(host: &str) -> bool {
+    if crate::settings::group_proxy_enabled() {
+        return true;
+    }
+    !crate::proxy::is_gate_host(host)
+        && crate::dns_forwarder::log_dir()
+            .join("free-gemini-enabled")
+            .is_file()
+}
+
+pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Result<(), TcpStream> {
+    let core = crate::proxy::is_gate_host(host);
+    if !enabled_for_host(host) || (core && !available()) {
         return Err(client);
     }
 
     if let Some(key) = get_active_key() {
         let route = group_route();
-        // The chosen server, then — if it fails — the next choice once.
-        for _ in 0..2 {
-            if !crate::settings::group_proxy_enabled() {
+        let attempts = if same_gemini_exit { 1 } else { 2 };
+        let mut previous = None;
+        for _ in 0..attempts {
+            if !enabled_for_host(host) {
                 return Err(client);
             }
-            let (idx, server) = pick_server(&key);
+            let (idx, server) = if same_gemini_exit {
+                ensure_pool(&key);
+                let state = group_state().lock().unwrap();
+                let Some((idx, server)) = state
+                    .servers
+                    .iter()
+                    .enumerate()
+                    .find(|(_, server)| server.host == "ag-proxy4.nova-app.eu" && !server.benched())
+                else {
+                    return Err(client);
+                };
+                (idx, server.name())
+            } else {
+                let Some(selected) = pick_server(&key, previous.as_deref()) else {
+                    break;
+                };
+                selected
+            };
             match open_agu2(&key, &server, false, host) {
                 Ok((tls, sock, leftover)) => {
-                    if !crate::settings::group_proxy_enabled() {
+                    if !enabled_for_host(host) {
                         return Err(client);
                     }
                     let _active = ActiveGuard::new();
@@ -1064,7 +1095,7 @@ pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpSt
                             return true;
                         }
                         check_at = now + Duration::from_millis(250);
-                        crate::settings::group_proxy_enabled()
+                        enabled_for_host(host)
                     });
                     return Ok(());
                 }
@@ -1075,21 +1106,22 @@ pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpSt
                         idx + 1,
                         scrub(&why)
                     ));
-                    let pool = group_state().lock().unwrap().servers.len();
-                    set_tunnel_ok(&server, false);
-                    if pool < 2 {
-                        break;
+                    if core {
+                        set_tunnel_ok(&server, false);
                     }
+                    previous = Some(server);
                 }
             }
         }
-        route.health.note(false);
+        if core {
+            route.health.note(false);
+        }
     }
     Err(client)
 }
 
 pub fn probe_health() {
-    if crate::paid::enabled() {
+    if !crate::settings::group_proxy_enabled() {
         return;
     }
     let key = match get_active_key() {
@@ -1315,13 +1347,13 @@ fn poll_pool(key: &GroupKey) {
         let ok = probe_via(key, &name, false).is_ok();
         set_tunnel_ok(&name, ok);
     }
-    pick_server(key);
+    let _ = pick_server(key, None);
 }
 
 /// One request to Google through the group server: proof the tunnel carries
 /// TLS end to end, not just that the CONNECT was accepted.
 fn probe_once(key: &GroupKey, force_refresh: bool) -> Result<(), String> {
-    let (_, server) = pick_server(key);
+    let (_, server) = pick_server(key, None).ok_or("нет сервера группы")?;
     let r = probe_via(key, &server, force_refresh);
     set_tunnel_ok(&server, r.is_ok());
     r.map_err(|e| scrub(&e))

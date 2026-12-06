@@ -1,4 +1,4 @@
-//! Windows containment and launch settings for paid IDE/application routing.
+﻿//! Windows containment and launch settings for paid IDE/application routing.
 
 use std::fs;
 use std::io;
@@ -8,7 +8,10 @@ use std::time::Duration;
 use crate::paid::{PaidApp, PaidAppStatus};
 
 const GROUP: &str = "AI Unlocker Paid IDE";
-const CLAUDE_FAMILY: &str = "Claude_pzs8sxrjxfjjc";
+const CLAUDE_FAMILIES: [&str; 2] = [
+    "Claude_pzs8sxrjxfjjc",
+    "AnthropicPBC.Claude_fnn82j28hfe8t",
+];
 
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -41,6 +44,9 @@ fn clean_ps_error(stderr: &str, status: std::process::ExitStatus) -> String {
     if msg.contains("Claude Desktop PAID policy failed verification.") {
         return "Windows не подтвердила сохранение настройки PAID для Claude Desktop.".into();
     }
+    if msg.contains("Claude Desktop package has no application entry.") {
+        return "Windows не нашла точку запуска в пакете Claude Desktop.".into();
+    }
     if msg.is_empty() {
         format!("Настройка Windows завершилась со статусом {status}")
     } else {
@@ -50,7 +56,7 @@ fn clean_ps_error(stderr: &str, status: std::process::ExitStatus) -> String {
 
 fn ps(script: &str) -> Result<(), String> {
     let output = crate::utils::powershell_within(
-        &format!("$ErrorActionPreference='Stop'; {script}"),
+        &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}"),
         Duration::from_secs(75),
     )
     .ok_or("Windows не ответила при настройке режима PAID")?;
@@ -352,10 +358,47 @@ fn configure_gemini_desktop(enable: bool) -> Result<(), String> {
             let _ = crate::asar::rewrite_asar_entry(&asar, "src/main.js", |raw| {
                 patch_gemini_main_bytes(raw, false)
             });
-            let _ = set_electron_asar_integrity_fuse(&exe, true);
+            // Do not re-enable ASAR integrity fuse #4 after `rewrite_asar_entry`:
+            // re-serializing the ASAR header alters its SHA-256 vs the hash baked
+            // into Gemini.exe resources, causing an immediate fatal startup abort.
         }
     }
     Ok(())
+}
+
+/// Configures Gemini Desktop (Electron app) to route its traffic through the
+/// local FREE proxy when `PaidApp::GeminiDesktop` is not active in PAID mode.
+pub fn configure_gemini_desktop_free(enable: bool, port: u16) -> Result<(), String> {
+    if enable && crate::paid::is_app_active(PaidApp::GeminiDesktop) {
+        let _ = std::fs::remove_file(crate::dns_forwarder::log_dir().join("free-gemini-enabled"));
+        return Ok(());
+    }
+    if !enable && crate::paid::is_app_active(PaidApp::GeminiDesktop) {
+        let _ = std::fs::remove_file(crate::dns_forwarder::log_dir().join("free-gemini-enabled"));
+        return Ok(());
+    }
+    apply_gemini_desktop_free(enable, port)
+}
+
+fn apply_gemini_desktop_free(enable: bool, port: u16) -> Result<(), String> {
+    let marker = crate::dns_forwarder::log_dir().join("free-gemini-enabled");
+    if enable {
+        if gemini_install_dirs().is_empty() {
+            let _ = std::fs::remove_file(&marker);
+            return Ok(());
+        }
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&marker, format!("{{\"port\":{port}}}"))
+            .map_err(|e| format!("не удалось записать free-gemini-enabled: {e}"))?;
+        crate::dns::invalidate_cache();
+        configure_gemini_desktop(true)
+    } else {
+        let _ = std::fs::remove_file(&marker);
+        crate::dns::invalidate_cache();
+        configure_gemini_desktop(false)
+    }
 }
 
 fn find_claude_code() -> Option<PathBuf> {
@@ -365,31 +408,64 @@ fn find_claude_code() -> Option<PathBuf> {
         candidates.push(h.join(r".local\bin\claude.exe"));
         candidates.push(h.join(r".claude\local\claude.exe"));
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join(r"npm\claude.cmd"));
-    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let l = PathBuf::from(local);
         candidates.push(l.join(r"Programs\claude\claude.exe"));
         candidates.push(l.join(r"Microsoft\WinGet\Links\claude.exe"));
     }
-    find_executable(&candidates, &["claude.exe", "claude.cmd"])
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("claude.exe")));
+    find_claude_code_exe(candidates).or_else(|| {
+        let npm = std::env::var_os("APPDATA")
+            .map(|home| PathBuf::from(home).join(r"npm\claude.cmd"));
+        npm.into_iter()
+            .chain(std::env::split_paths(&path).map(|dir| dir.join("claude.cmd")))
+            .find(|candidate| candidate.is_absolute() && candidate.is_file())
+    })
 }
 
-fn claude_msix_exe() -> Result<PathBuf, String> {
+fn find_claude_code_exe(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|candidate| {
+        candidate.is_absolute()
+            && is_standalone_claude_code_exe(candidate)
+            && candidate.is_file()
+            && candidate
+                .canonicalize()
+                .is_ok_and(|target| is_standalone_claude_code_exe(&target))
+    })
+}
+
+/// The native executable behind a Claude Code launcher: `claude.exe` itself, or
+/// the binary an npm install keeps in `node_modules\@anthropic-ai\claude-code\bin`
+/// next to `claude.cmd`. Older JS-only npm packages have none.
+fn claude_code_native_exe(found: &Path) -> Option<PathBuf> {
+    if found.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        return Some(found.to_path_buf());
+    }
+    let npm = found
+        .parent()?
+        .join(r"node_modules\@anthropic-ai\claude-code\bin\claude.exe");
+    npm.is_file().then_some(npm)
+}
+
+fn claude_msix_exes() -> Result<Vec<PathBuf>, String> {
+    let families = CLAUDE_FAMILIES.map(quote).join(",");
     let script = format!(
         r#"
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
-$pkg=Get-AppxPackage -Name Claude | Where-Object {{ $_.PackageFamilyName -eq {} -and $_.InstallLocation }} | Select-Object -First 1
-if ($pkg) {{
+$families=@({families})
+$packages=Get-AppxPackage -Name '*Claude*' | Where-Object {{ $families -contains $_.PackageFamilyName }}
+foreach ($pkg in $packages) {{
     $entry=(Get-AppxPackageManifest -Package $pkg).Package.Applications.Application |
-        Where-Object {{ $_.Id -eq 'Claude' -and $_.EntryPoint -eq 'Windows.FullTrustApplication' }} |
+        Where-Object {{ $_.Executable -and [IO.Path]::GetFileName($_.Executable) -ieq 'Claude.exe' }} |
         Select-Object -First 1
-    if ($entry -and $entry.Executable) {{ Join-Path $pkg.InstallLocation $entry.Executable }}
+    if (!$pkg.InstallLocation -or !$entry -or !$entry.Executable) {{
+        throw 'Claude Desktop package has no application entry.'
+    }}
+    Join-Path $pkg.InstallLocation $entry.Executable
 }}
-"#,
-        quote(CLAUDE_FAMILY)
+"#
     );
     let output = crate::utils::powershell_within(&script, Duration::from_secs(8))
         .ok_or("Windows не ответила при поиске Claude Desktop")?;
@@ -397,11 +473,14 @@ if ($pkg) {{
         return Err(clean_ps_error(&String::from_utf8_lossy(&output.stderr), output.status));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let exe = PathBuf::from(stdout.trim());
-    if !exe.is_absolute() || !exe.is_file() {
+    let exes: Vec<_> = stdout.lines().map(PathBuf::from).collect();
+    if exes.is_empty() {
         return Err("Не найден установленный MSIX-пакет Claude Desktop".into());
     }
-    Ok(exe)
+    if exes.iter().any(|exe| !exe.is_absolute() || !exe.is_file()) {
+        return Err("Не удалось найти исполняемый файл установленного Claude Desktop".into());
+    }
+    Ok(exes)
 }
 
 const CLAUDE_MACHINE_POLICY: &str = r"
@@ -765,26 +844,24 @@ fn configure_codex_cli(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn find_executable(candidates: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
-    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
-        return Some(found.clone());
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
 #[derive(Default)]
 struct MsixPackages {
     claude: Option<String>,
     chatgpt: Option<String>,
+}
+
+fn is_claude_msix_package(full_name: &str) -> bool {
+    let Some((name, metadata)) = full_name.split_once('_') else {
+        return false;
+    };
+    let Some((_, publisher)) = metadata.rsplit_once("__") else {
+        return false;
+    };
+    CLAUDE_FAMILIES.iter().any(|family| {
+        family.split_once('_').is_some_and(|(known_name, known_publisher)| {
+            name.eq_ignore_ascii_case(known_name) && publisher.eq_ignore_ascii_case(known_publisher)
+        })
+    })
 }
 
 fn discover_msix_packages() -> MsixPackages {
@@ -808,7 +885,7 @@ fn discover_msix_packages() -> MsixPackages {
         let Some(pkg) = line.trim().rsplit('\\').next() else {
             continue;
         };
-        if out.claude.is_none() && pkg.starts_with("Claude_") && pkg.ends_with("__pzs8sxrjxfjjc") {
+        if out.claude.is_none() && is_claude_msix_package(pkg) {
             out.claude = Some(pkg.to_string());
         } else if out.chatgpt.is_none()
             && (pkg.starts_with("OpenAI.Codex_") || pkg.starts_with("OpenAI.ChatGPT"))
@@ -914,6 +991,35 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
         filter = quote(&filter),
         checks = checks.join("; "),
     )
+}
+
+fn close_gemini_desktop() {
+    let mut graceful = std::process::Command::new("taskkill");
+    graceful.args(["/IM", "Gemini.exe"]);
+    crate::utils::no_window(&mut graceful)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok();
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(200));
+        if running_for(&[PaidApp::GeminiDesktop]).is_ok_and(|v| v.is_empty()) {
+            return;
+        }
+    }
+    let mut force = std::process::Command::new("taskkill");
+    force.args(["/F", "/T", "/IM", "Gemini.exe"]);
+    crate::utils::no_window(&mut force)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(200));
+        if running_for(&[PaidApp::GeminiDesktop]).is_ok_and(|v| v.is_empty()) {
+            return;
+        }
+    }
 }
 
 pub fn running_for(apps: &[PaidApp]) -> Result<Vec<&'static str>, String> {
@@ -1089,7 +1195,10 @@ pub fn paid_apps_needing_restart() -> Vec<&'static str> {
 
 fn require_admin() -> Result<(), String> {
     if !crate::utils::is_admin() {
-        Err("Перезапустите AI Unlocker от администратора, чтобы применить правила Windows".into())
+        Err(format!(
+            "Для применения правил Windows нужны права администратора. {}",
+            crate::utils::ELEVATION_PROFILE_NOTE
+        ))
     } else {
         Ok(())
     }
@@ -1326,7 +1435,7 @@ pub fn transition_apps(desired: &[PaidApp]) -> Result<(), String> {
     let args = format!("--set-paid-apps {arg} \"{err_arg}\"");
     let script = build_elevated_worker_script(&exe, &args);
     let output = crate::utils::powershell_within(
-        &format!("$ErrorActionPreference='Stop'; {script}"),
+        &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}"),
         Duration::from_secs(75),
     );
     let worker_err = fs::read_to_string(&err_path).ok();
@@ -1370,7 +1479,7 @@ fn lock_transition() -> Result<fs::File, String> {
     Ok(file)
 }
 
-const POLICY_SCHEMA: u32 = 2;
+const POLICY_SCHEMA: u32 = 3;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PolicyState {
@@ -1379,6 +1488,8 @@ struct PolicyState {
     port: u16,
     apps: Vec<String>,
     ide_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    package_families: Vec<String>,
 }
 
 impl PolicyState {
@@ -1391,6 +1502,10 @@ impl PolicyState {
             && self.port != 0
             && self.apps.len() == apps.len()
             && apps.iter().all(|app| self.apps.iter().any(|id| id == app.id()))
+            && (!apps.contains(&PaidApp::ClaudeDesktop)
+                || CLAUDE_FAMILIES
+                    .iter()
+                    .all(|family| self.package_families.iter().any(|covered| covered == family)))
     }
 }
 
@@ -1409,6 +1524,7 @@ pub fn kill_switch_configured(apps: &[PaidApp]) -> bool {
 struct StrictTargets {
     programs: Vec<PathBuf>,
     desktop_programs: Vec<PathBuf>,
+    loopback_programs: Vec<PathBuf>,
     packages: Vec<&'static str>,
     ides: Vec<Ide>,
     ide_programs: Vec<PathBuf>,
@@ -1420,6 +1536,7 @@ impl StrictTargets {
         let mut targets = Self {
             programs: Vec::new(),
             desktop_programs: Vec::new(),
+            loopback_programs: Vec::new(),
             packages: Vec::new(),
             ides: Vec::new(),
             ide_programs: Vec::new(),
@@ -1448,6 +1565,7 @@ impl StrictTargets {
             }
             listeners.push(agy.clone());
             targets.ide_programs.push(agy);
+            targets.loopback_programs.extend(targets.ide_programs.iter().cloned());
             targets.programs.extend(targets.ide_programs.iter().cloned());
             targets.hub = Some(crate::paid_ide_hub::Hub::find(settings, listeners)?);
         }
@@ -1474,21 +1592,30 @@ impl StrictTargets {
                 if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityCli) {
                     targets.desktop_programs.extend(programs.iter().cloned());
                 }
+                targets.loopback_programs.extend(programs.iter().cloned());
                 targets.programs.extend(programs);
             }
         }
 
         if apps.contains(&PaidApp::ClaudeDesktop) {
-            let exe = claude_msix_exe()?;
-            let root = exe.parent().ok_or("Не найден каталог Claude Desktop")?;
-            collect_programs(root, &mut targets.programs).map_err(|error| error.to_string())?;
-            targets.packages.push(CLAUDE_FAMILY);
+            for exe in claude_msix_exes()? {
+                let root = exe.parent().ok_or("Не найден каталог Claude Desktop")?;
+                collect_programs(root, &mut targets.programs).map_err(|error| error.to_string())?;
+            }
+            targets.packages.extend(CLAUDE_FAMILIES);
         }
         if apps.contains(&PaidApp::ClaudeCode) {
-            let exe = find_claude_code()
-                .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
-                .ok_or("Для защиты PAID требуется отдельный нативный claude.exe")?;
-            targets.programs.push(exe);
+            match find_claude_code().as_deref().and_then(claude_code_native_exe) {
+                Some(exe) => targets.programs.push(exe),
+                None => {
+                    // Without a native binary there is no program to pin the
+                    // firewall to (node.exe would be far too broad). The proxy
+                    // settings still apply; the other apps must not depend on it.
+                    let msg = "Claude Code: нативный claude.exe не найден (для npm-версии нужен пакет с bin\\claude.exe) — защита брандмауэром для него пропущена. Установка: irm https://claude.ai/install.ps1 | iex";
+                    crate::portable_log::write("paid", msg);
+                    crate::dns_forwarder::log_proxy(msg);
+                }
+            }
         }
         if apps.contains(&PaidApp::CodexCli) {
             codex_cli_path()
@@ -1504,6 +1631,7 @@ impl StrictTargets {
         }
         targets.programs = dedup_paths_canonical(targets.programs);
         targets.desktop_programs = dedup_paths_canonical(targets.desktop_programs);
+        targets.loopback_programs = dedup_paths_canonical(targets.loopback_programs);
         Ok(targets)
     }
 
@@ -1531,6 +1659,7 @@ impl StrictTargets {
             port,
             apps: apps.iter().map(|app| app.id().to_string()).collect(),
             ide_port: self.hub.as_ref().map(|hub| hub.port),
+            package_families: self.packages.iter().map(|family| (*family).into()).collect(),
         };
         let state = serde_json::to_string(&state).map_err(|error| error.to_string())?;
         let marker = policy_file();
@@ -1541,7 +1670,13 @@ impl StrictTargets {
         };
         crate::patch_ide::write_atomic(&marker, "pending").map_err(|error| error.to_string())?;
         if let Err(error) = crate::paid_firewall::install(
-            &self.programs, &self.packages, &crate::background::installed_exe(), port, ipc, desktop_extra,
+            &self.programs,
+            &self.packages,
+            &crate::background::installed_exe(),
+            port,
+            ipc,
+            desktop_extra,
+            &self.loopback_programs,
         ) {
             let restore = match previous {
                 Some(text) => crate::patch_ide::write_atomic(&marker, &text)
@@ -1611,11 +1746,45 @@ fn configure_app_proxies(
     }
     let codex_cli = apps.contains(&PaidApp::CodexCli);
     if previous.contains(&PaidApp::CodexCli) != codex_cli || (refresh && codex_cli) {
-        configure_codex_cli(codex_cli)?;
+        if let Err(error) = configure_codex_cli(codex_cli) {
+            // The shell hook only serves Codex CLI; do not take every other app down with it
+            // unless Codex CLI is the only app that was asked for.
+            if !codex_cli || apps.len() <= 1 {
+                return Err(error);
+            }
+            let msg = format!("Codex CLI: не удалось настроить профиль PowerShell, пропускаю ({error})");
+            crate::portable_log::write("paid", &msg);
+            crate::dns_forwarder::log_proxy(&msg);
+        }
     }
     let gemini_desktop = apps.contains(&PaidApp::GeminiDesktop);
-    if previous.contains(&PaidApp::GeminiDesktop) != gemini_desktop || (refresh && gemini_desktop) {
-        configure_gemini_desktop(gemini_desktop)?;
+    let free_proxy_up = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], crate::proxy::port())),
+        Duration::from_millis(250),
+    )
+    .is_ok();
+    let free_active =
+        crate::settings::free_bypass_wanted() || crate::proxy::bound() || free_proxy_up;
+    if previous.contains(&PaidApp::GeminiDesktop) != gemini_desktop
+        || (refresh && gemini_desktop)
+        || (free_active && !gemini_desktop && !crate::dns::is_nrpt_applied())
+        || (free_active
+            && !gemini_desktop
+            && !crate::dns_forwarder::log_dir()
+                .join("free-gemini-enabled")
+                .is_file())
+    {
+        if gemini_desktop {
+            let _ = std::fs::remove_file(crate::dns_forwarder::log_dir().join("free-gemini-enabled"));
+            crate::dns::invalidate_cache();
+            configure_gemini_desktop(true)?;
+        } else {
+            apply_gemini_desktop_free(free_active, crate::proxy::port())?;
+        }
+        if crate::settings::free_bypass_wanted() {
+            let _ = crate::dns::setup_dns_nrpt();
+            crate::dns::flush_client_cache();
+        }
     }
     Ok(())
 }
@@ -1731,11 +1900,14 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     let had_gemini = previous.contains(&PaidApp::GeminiDesktop);
     let want_gemini = desired.contains(&PaidApp::GeminiDesktop);
     if had_gemini != want_gemini && !running_for(&[PaidApp::GeminiDesktop])?.is_empty() {
-        return Err(if want_gemini {
-            "Закройте приложение Gemini перед настройкой защиты PAID.".into()
-        } else {
-            "Закройте приложение Gemini перед отключением PAID.".into()
-        });
+        close_gemini_desktop();
+        if !running_for(&[PaidApp::GeminiDesktop])?.is_empty() {
+            return Err(if want_gemini {
+                "Закройте приложение Gemini перед настройкой защиты PAID.".into()
+            } else {
+                "Закройте приложение Gemini перед отключением PAID.".into()
+            });
+        }
     }
 
     let was_ag = previous.iter().any(|app| app.is_antigravity());
@@ -2006,6 +2178,66 @@ try {{
     }
 
     #[test]
+    fn claude_desktop_discovery_matches_both_package_families() {
+        assert!(is_claude_msix_package("Claude_18.19841.1.0_x64__pzs8sxrjxfjjc"));
+        assert!(is_claude_msix_package(
+            "AnthropicPBC.Claude_2.37337.1.0_x64__fnn82j28hfe8t"
+        ));
+        assert!(!is_claude_msix_package("Claude_18.19841.1.0_x64__fnn82j28hfe8t"));
+        assert!(!is_claude_msix_package("Other.Claude_1.0.0.0_x64__fnn82j28hfe8t"));
+    }
+
+    #[test]
+    fn claude_desktop_policy_requires_both_package_families() {
+        let mut state: PolicyState = serde_json::from_str(&format!(
+            r#"{{"schema":{POLICY_SCHEMA},"port":53130,"apps":["claude-desktop"]}}"#
+        ))
+        .unwrap();
+        let apps = [PaidApp::ClaudeDesktop];
+        assert!(!state.covers(&apps));
+        state.package_families.push(CLAUDE_FAMILIES[0].into());
+        assert!(!state.covers(&apps));
+        state.package_families.push(CLAUDE_FAMILIES[1].into());
+        assert!(state.covers(&apps));
+    }
+
+    #[test]
+    #[ignore = "requires an installed Claude Desktop MSIX"]
+    fn live_claude_desktop_discovery_finds_protection_targets() {
+        let discovered = discover_msix_packages();
+        assert!(discovered.claude.is_some());
+        let exes = claude_msix_exes().unwrap();
+        let targets = StrictTargets::find(&[PaidApp::ClaudeDesktop]).unwrap();
+        assert_eq!(targets.packages, CLAUDE_FAMILIES);
+        for exe in exes {
+            let key = canonical_dedup_key(&exe);
+            assert!(targets.programs.iter().any(|path| canonical_dedup_key(path) == key));
+        }
+        crate::paid_firewall::verify_app_ids(&targets.programs).expect("FwpmGetAppIdFromFileName0");
+    }
+
+    #[test]
+    fn claude_code_discovery_skips_shims_and_desktop_executables() {
+        let dir = std::env::temp_dir().join(format!("ag_claude_discovery_{}", std::process::id()));
+        let shim = dir.join(r"npm\claude.cmd");
+        let store = dir.join(r"WindowsApps\Claude\app\Claude.exe");
+        let desktop = dir.join(r"AnthropicClaude\app-1\Claude.exe");
+        let cli = dir.join(r".local\bin\claude.exe");
+        for file in [&shim, &store, &desktop, &cli] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, []).unwrap();
+        }
+
+        let unsupported = [shim, store, desktop];
+        let only_unsupported = find_claude_code_exe(unsupported.clone());
+        let with_cli = find_claude_code_exe(unsupported.into_iter().chain([cli.clone()]));
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(only_unsupported, None);
+        assert_eq!(with_cli, Some(cli));
+    }
+
+    #[test]
     fn claude_code_proxy_enable_and_restore_preserves_other_settings() {
         let dir = std::env::temp_dir().join(format!("ag_claude_paid_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2237,6 +2469,7 @@ public static class Program {{
             port: 53130,
             apps: vec!["codex-cli".into()],
             ide_port: None,
+            package_families: Vec::new(),
         };
         assert!(!legacy_policy.covers(&[PaidApp::CodexCli]));
         let current_policy = PolicyState {

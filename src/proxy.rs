@@ -1,4 +1,4 @@
-use std::fs;
+﻿use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -495,6 +495,144 @@ pub fn is_gate_host(host: &str) -> bool {
         || h == "aicode.googleapis.com"
 }
 
+/// Browser / desktop Gemini & AI Studio hosts routed through FREE routes when
+/// connected via the local proxy, excluding OAuth (`accounts.google.com`) and
+/// general Google APIs (`www.googleapis.com`).
+pub fn is_gemini_web_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "gemini.google.com"
+            | "gemini.google"
+            | "gemini.gstatic.com"
+            | "bard.google.com"
+            | "generativeai.google"
+            | "aistudio.google.com"
+            | "ai.studio"
+            | "ai.google.dev"
+            | "makersuite.google.com"
+            | "waa-pa.clients6.google.com"
+            | "aisandbox-pa.googleapis.com"
+            | "generativelanguage.googleapis.com"
+            | "notebooklm.google.com"
+            | "notebooklm.google"
+            | "jules.google.com"
+            | "jules.google"
+            | "deepmind.com"
+            | "deepmind.google"
+            | "aiplatform.googleapis.com"
+            | "s-aiplatform.googleapis.com"
+    ) || (h.starts_with("alkali") && h.ends_with(".clients6.google.com"))
+}
+
+/// Auxiliary Google auth/account hosts needed by Gemini Desktop so session
+/// checks leave through the same non-RU exit as `gemini.google.com` instead of
+/// leaking RU location via direct tunnel (causing region error 1060).
+pub fn is_gemini_auth_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "accounts.google.com"
+            | "ogs.google.com"
+            | "play.google.com"
+            | "apis.google.com"
+            | "people-pa.clients6.google.com"
+            | "peoplestack-pa.clients6.google.com"
+    )
+}
+
+/// All hosts that should be routed through the FREE gate-route table instead of
+/// a plain direct ISP tunnel.
+pub fn is_free_routed_host(host: &str) -> bool {
+    is_gate_host(host) || is_gemini_web_host(host)
+}
+
+fn is_antigravity_support_host(host: &str) -> bool {
+    [
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+        "www.gstatic.com",
+        "storage.googleapis.com",
+        "lh3.googleusercontent.com",
+        "play.googleapis.com",
+    ]
+    .iter()
+    .any(|name| host.eq_ignore_ascii_case(name))
+}
+
+fn free_gemini_active() -> bool {
+    crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file()
+}
+
+fn is_google_domain(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "google.com"
+            | "googleapis.com"
+            | "gstatic.com"
+            | "googleusercontent.com"
+            | "withgoogle.com"
+            | "ai.studio"
+            | "ai.google.dev"
+            | "generativeai.google"
+            | "deepmind.com"
+    ) || h.ends_with(".google.com")
+        || h.ends_with(".googleapis.com")
+        || h.ends_with(".gstatic.com")
+        || h.ends_with(".googleusercontent.com")
+        || h.ends_with(".withgoogle.com")
+        || h.ends_with(".google")
+}
+
+fn is_gemini_proxy_host(host: &str) -> bool {
+    is_gemini_web_host(host) || (is_gemini_auth_host(host) && free_gemini_active())
+}
+
+#[cfg(windows)]
+fn is_gemini_desktop_client(client: &TcpStream) -> bool {
+    crate::portcheck::client_image(client).is_some_and(|img| {
+        img.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Gemini.exe"))
+    })
+}
+
+#[cfg(not(windows))]
+fn is_gemini_desktop_client(_client: &TcpStream) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_antigravity_group_client(client: &TcpStream) -> bool {
+    crate::portcheck::client_image(client).is_some_and(|image| {
+        if is_desktop_proxy_client(&image) {
+            return true;
+        }
+        let name = image
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        name == "agy.exe"
+            || (name.starts_with("language_server")
+                && name.ends_with(".exe")
+                && image.components().any(|part| {
+                    part.as_os_str()
+                        .to_str()
+                        .is_some_and(|part| part.eq_ignore_ascii_case("antigravity"))
+                }))
+    })
+}
+
+#[cfg(not(windows))]
+fn is_antigravity_group_client(_client: &TcpStream) -> bool {
+    false
+}
+
 /// Sends a gate host through the user's own proxy, when they gave us one and it
 /// is currently working. `Err` hands the client back untouched for the next
 /// route to try - nothing has been said to it yet.
@@ -506,7 +644,12 @@ pub fn is_gate_host(host: &str) -> bool {
 /// to the probe, because "bytes moved" is not the same question as "it worked"
 /// and reading it that way once already let an outage run.
 fn try_own_proxy(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
-    if port != 443 || !is_gate_host(host) || !upstream::available() {
+    if port != 443
+        || (!is_free_routed_host(host)
+            && !is_gemini_proxy_host(host)
+            && !(free_gemini_active() && is_google_domain(host) && is_gemini_desktop_client(&client)))
+        || !upstream::available()
+    {
         return Err(client);
     }
     let Some(up) = upstream::configured() else {
@@ -599,7 +742,7 @@ fn connect_gate_direct(host: &str, port: u16, budget: Duration) -> Result<TcpStr
 }
 
 /// Connects to `host:port` inside `budget`, walking every address the name
-/// resolves to and giving each a slice rather than the remainder.
+/// resolves to in system order and giving each a slice rather than the remainder.
 fn connect_bounded(host: &str, port: u16, budget: Duration) -> Result<TcpStream, String> {
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
@@ -611,7 +754,7 @@ fn connect_bounded(host: &str, port: u16, budget: Duration) -> Result<TcpStream,
 /// Walks `addrs` inside `budget`, a slice each, leaving through `pin` when it is
 /// not 0.
 fn connect_addrs(
-    mut addrs: Vec<std::net::SocketAddr>,
+    addrs: Vec<std::net::SocketAddr>,
     budget: Duration,
     pin: u32,
 ) -> Result<TcpStream, String> {
@@ -619,11 +762,6 @@ fn connect_addrs(
     if addrs.is_empty() {
         return Err("имя не разрешается".to_string());
     }
-    // IPv4 first. Every substituted address is IPv4 - the providers' proxies
-    // are - while an AAAA answer for the same name is genuine Google, and on a
-    // machine with global IPv6 the resolver may list it first. Connecting there
-    // would reach the gate from the blocked region with the DNS layer "working".
-    addrs.sort_by_key(|a| a.is_ipv6());
     // A slice per address, at least a second each, so three addresses get a
     // real attempt inside a four-second budget.
     let slice = (budget / addrs.len().max(1) as u32).max(Duration::from_secs(1));
@@ -716,7 +854,12 @@ fn vpn_usable() -> bool {
 pub fn route_usable(kind: routes::Kind, host: &str) -> bool {
     match kind {
         routes::Kind::Own => upstream::available(),
-        routes::Kind::Group => crate::settings::group_proxy_enabled() && crate::group::available(),
+        routes::Kind::Group => {
+            crate::group::available()
+                && (crate::settings::group_proxy_enabled()
+                    || ((is_gemini_proxy_host(host) || is_google_domain(host))
+                        && free_gemini_active()))
+        }
         // The window's switch, checked at the one place the route is offered
         // from. Off means the route is simply not usable, which the table
         // already knows how to deal with - it is the same answer an exit that
@@ -792,10 +935,17 @@ pub(crate) fn probe_dns_endpoint(host: &str, ip: Ipv4Addr, pin: u32) -> crate::d
                 let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
                 let mut tls = ClientConnection::new(probe_config(), name).map_err(|e| e.to_string())?;
                 let mut stream = rustls::Stream::new(&mut tls, &mut sock);
-                write!(stream, "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{{}}")
-                    .map_err(dns_probe_io_error)?;
-                let response = read_dns_probe(&mut stream)?;
-                classify_dns_probe(&response, started.elapsed())
+                if is_gemini_web_host(host) {
+                    write!(stream, "HEAD / HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+                        .map_err(dns_probe_io_error)?;
+                    let response = read_head_probe(&mut stream)?;
+                    classify_head_probe(&response, started.elapsed())
+                } else {
+                    write!(stream, "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{{}}")
+                        .map_err(dns_probe_io_error)?;
+                    let response = read_dns_probe(&mut stream)?;
+                    classify_dns_probe(&response, started.elapsed())
+                }
             })();
             // Cancels the deadline even on TLS/HTTP failure; no detached timers.
             let _ = tx.send(());
@@ -862,6 +1012,40 @@ fn dns_probe_chunks(mut raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
         if &raw[size..end] != b"\r\n" { return Err("invalid probe chunk boundary".into()); }
         out.extend_from_slice(&raw[..size]);
         raw = &raw[end..];
+    }
+}
+
+/// Reads only the HTTP status line and headers for a `HEAD` probe (no body).
+fn read_head_probe(reader: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    loop {
+        if raw.len() >= 16 * 1024 { return Err("DNS HEAD probe response is too large".into()); }
+        let mut buf = [0; 1024];
+        let n = reader.read(&mut buf).map_err(dns_probe_io_error)?;
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok(raw[..end + 4].to_vec());
+        }
+        if n == 0 {
+            if raw.is_empty() {
+                return Err("empty DNS HEAD probe response".into());
+            }
+            return Ok(raw);
+        }
+    }
+}
+
+fn classify_head_probe(response: &[u8], latency: Duration) -> Result<crate::dns_route::Probe, String> {
+    let text = String::from_utf8_lossy(response).to_ascii_lowercase();
+    let status = text.lines().next().and_then(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next().filter(|v| v.starts_with("http/"))?;
+        parts.next()?.parse::<u16>().ok()
+    }).ok_or("ответ не похож на HTTP")?;
+    if status < 500 {
+        Ok(crate::dns_route::Probe::Reachable(latency))
+    } else {
+        Err(format!("Google HTTP {status}"))
     }
 }
 
@@ -1232,7 +1416,7 @@ fn handshake(
 /// (`cfg(not(relay))`) and always falls through to the DNS route.
 #[cfg(relay)]
 fn try_relay_route(client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
-    if port == 443 && relay::relay_available() && is_gate_host(host) {
+    if port == 443 && relay::relay_available() && is_free_routed_host(host) {
         relay::relay_tunnel(client, host, port)
     } else {
         Err(client)
@@ -1245,8 +1429,13 @@ fn try_relay_route(client: TcpStream, _host: &str, _port: u16) -> Result<(), Tcp
 }
 
 fn try_group(client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
-    if port == 443 && is_gate_host(host) && crate::group::available() {
-        crate::group::tunnel(client, host, port)
+    if port == 443
+        && (is_free_routed_host(host)
+            || is_gemini_proxy_host(host)
+            || (free_gemini_active() && is_google_domain(host) && is_gemini_desktop_client(&client)))
+        && crate::group::available()
+    {
+        crate::group::tunnel(client, host, !is_gate_host(host))
     } else {
         Err(client)
     }
@@ -1257,7 +1446,7 @@ fn try_group(client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> 
 /// source has no such module and falls through to the relay and the DNS route.
 #[cfg(exits)]
 fn try_builtin_exit(client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
-    if port == 443 && is_gate_host(host) && exits::available() {
+    if port == 443 && is_free_routed_host(host) && exits::available() {
         exits::tunnel(client, host, port)
     } else {
         Err(client)
@@ -1315,7 +1504,7 @@ fn forward_paid(
     client.set_read_timeout(None).ok();
     if let Ok(peer) = client.try_clone() {
         if let Err(error) = crate::paid::serve(peer, host, port, http, app) {
-            if !error.starts_with("PAID отказ") {
+            if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
                 crate::dns_forwarder::log_proxy(&error);
             }
             client.write_all(RESP_BAD_GATEWAY).ok();
@@ -1344,6 +1533,46 @@ fn serve(mut client: TcpStream, _if_index: u32) {
 }
 
 fn serve_free_connect(mut client: TcpStream, host: &str, port: u16) {
+    if port == 443
+        && free_gemini_active()
+        && (is_google_domain(host) || is_gemini_web_host(host))
+        && is_gemini_desktop_client(&client)
+        && crate::group::get_active_key().is_some()
+    {
+        // Keep the Google page, sign-in and assets on the same egress.
+        if let Err(mut client) = crate::group::tunnel(client, host, true) {
+            crate::dns_forwarder::log_proxy(&format!(
+                "Gemini FREE: маршрут группы недоступен для {host}"
+            ));
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+        return;
+    }
+
+    if port == 443 && is_antigravity_support_host(host) && crate::settings::group_proxy_enabled() {
+        if let Err(mut client) = crate::group::tunnel(client, host, false) {
+            crate::dns_forwarder::log_proxy(&format!(
+                "Antigravity FREE: маршрут группы недоступен для {host}"
+            ));
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+        return;
+    }
+
+    if port == 443
+        && !is_free_routed_host(host)
+        && is_google_domain(host)
+        && crate::settings::group_proxy_enabled()
+        && is_antigravity_group_client(&client)
+    {
+        // Let a newly allowed Google host use the group without a client update.
+        // Hosts that the group still declines keep their ordinary direct route.
+        client = match crate::group::tunnel(client, host, false) {
+            Ok(()) => return,
+            Err(client) => client,
+        };
+    }
+
     // Four routes for a gate host, each handing the client back untouched if it
     // cannot serve it, in the order the route table puts them (routes.rs):
     //
@@ -1362,9 +1591,27 @@ fn serve_free_connect(mut client: TcpStream, host: &str, port: u16) {
     // decided before `200 Connection Established` goes out, so falling from
     // one to the next costs the client nothing (I35), and a tunnel already
     // open keeps its route whatever the table says next.
-    if port == 443 && is_gate_host(host) {
+    if port == 443 && is_free_routed_host(host) {
         let _gate = routes::begin_gate_connection(&client, host);
         serve_gate(client, host, port);
+        return;
+    }
+
+    if port == 443
+        && (is_gemini_proxy_host(host)
+            || (free_gemini_active() && is_google_domain(host) && is_gemini_desktop_client(&client)))
+    {
+        let mut c = client;
+        c = match try_own_proxy(c, host, port) {
+            Ok(()) => return,
+            Err(returned) => returned,
+        };
+        c = match try_group(c, host, port) {
+            Ok(()) => return,
+            Err(returned) => returned,
+        };
+        c.set_read_timeout(None).ok();
+        tunnel(c, host, port);
         return;
     }
 
@@ -1742,6 +1989,21 @@ fn serve_paid(mut client: TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn connect_addrs_preserves_address_family_order() {
+        let ipv6 = TcpListener::bind("[::1]:0").unwrap();
+        let ipv4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let v6 = ipv6.local_addr().unwrap();
+        let v4 = ipv4.local_addr().unwrap();
+
+        for addrs in [vec![v6, v4], vec![v4, v6]] {
+            let first = addrs[0];
+            let stream = connect_addrs(addrs, Duration::from_secs(2), 0).unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), first);
+        }
+    }
 
     #[test]
     fn free_port_routes_active_paid_app_to_paid() {

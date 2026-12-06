@@ -156,7 +156,12 @@ pub fn kill_holder(bin_path: &Path) {
     crate::utils::no_window(&mut cmd).output().ok();
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub fn kill_holder(bin_path: &Path) {
+    crate::macos::kill_processes(Some(bin_path), &[]);
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn kill_holder(bin_path: &Path) {
     let name = bin_path
         .file_name()
@@ -1135,7 +1140,12 @@ fn kill_platform_processes() {
 /// platform suffix is (`language_server_linux_x64`), it is caught. The `agy` CLI
 /// and the two language-server basenames are killed; the editor shell is left
 /// running, same rule as Windows.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn kill_platform_processes() {
+    crate::macos::kill_processes(None, &["language_server", "/agy"]);
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn kill_platform_processes() {
     // -f matches against the whole command line, so a full install path still
     // matches; the patterns are the binary basenames the patcher targets.

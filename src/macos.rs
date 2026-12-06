@@ -116,15 +116,186 @@ pub fn resign(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Takes the quarantine flag off `path` (recursively for a directory). Best
-/// effort: a file that never had one makes `xattr` fail, which is fine.
+/// Takes the quarantine flag off `path` (recursively for a directory) via
+/// `removexattr(..., XATTR_NOFOLLOW)` so system attributes like
+/// `com.apple.macl` / `provenance` are untouched.
 pub fn strip_quarantine(path: &Path) {
-    let _ = Command::new("/usr/bin/xattr")
-        .args(["-dr", "com.apple.quarantine"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    const XATTR_NOFOLLOW: libc::c_int = 0x0001;
+    fn remove_one(p: &Path) {
+        let Ok(c_path) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else {
+            return;
+        };
+        let attr = c"com.apple.quarantine";
+        // SAFETY: both pointers are NUL-terminated C strings; XATTR_NOFOLLOW avoids
+        // following symlinks out of the bundle.
+        unsafe {
+            libc::removexattr(c_path.as_ptr(), attr.as_ptr(), XATTR_NOFOLLOW);
+        }
+    }
+    remove_one(path);
+    if path.is_dir() {
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                remove_one(&p);
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+}
+
+/// External backup path in `~/Library/Application Support/AGUnlocker/patch-backups/`
+/// so `.ag_backup` files are never written inside signed `.app` bundles.
+pub fn backup_path(target: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    let name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    application_support()
+        .join("AGUnlocker")
+        .join("patch-backups")
+        .join(format!("{name}.ag_backup"))
+}
+
+/// Safely terminates processes matching `exact_path` (if `Some`) or any of
+/// `name_patterns` (by executable path) using XNU `proc_listallpids` +
+/// `proc_pidpath`, never killing the current process or any of its ancestors
+/// (e.g. an IDE/terminal that launched the unlocker).
+pub fn kill_processes(exact_path: Option<&Path>, name_patterns: &[&str]) {
+    const PROC_PIDTBSDINFO: libc::c_int = 3;
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+    #[repr(C)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        _rest: [u8; 116],
+    }
+
+    extern "C" {
+        fn proc_listallpids(buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+        fn proc_pidinfo(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            arg: u64,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    fn pid_path(pid: libc::c_int) -> Option<PathBuf> {
+        let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+        let len = unsafe {
+            proc_pidpath(
+                pid,
+                buf.as_mut_ptr().cast(),
+                PROC_PIDPATHINFO_MAXSIZE as u32,
+            )
+        };
+        if len <= 0 {
+            return None;
+        }
+        buf.truncate(len as usize);
+        Some(PathBuf::from(String::from_utf8_lossy(&buf).into_owned()))
+    }
+
+    fn parent_pid(pid: libc::c_int) -> Option<libc::c_int> {
+        let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
+        let size = std::mem::size_of::<ProcBsdInfo>() as libc::c_int;
+        let ret = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if ret < 20 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        Some(info.pbi_ppid as libc::c_int)
+    }
+
+    let mut protected = std::collections::HashSet::new();
+    let mut cur = unsafe { libc::getpid() };
+    for _ in 0..64 {
+        if cur <= 1 || !protected.insert(cur) {
+            break;
+        }
+        let Some(ppid) = parent_pid(cur) else {
+            break;
+        };
+        cur = ppid;
+    }
+
+    let needed = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return;
+    }
+    let mut pids = vec![0i32; (needed as usize) + 64];
+    let bytes = unsafe {
+        proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
+        )
+    };
+    if bytes <= 0 {
+        return;
+    }
+    let count = (bytes as usize) / std::mem::size_of::<i32>();
+    let target_canon = exact_path.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
+    let mut matched = Vec::new();
+    for &pid in &pids[..count.min(pids.len())] {
+        if pid <= 1 || protected.contains(&pid) {
+            continue;
+        }
+        let Some(exe) = pid_path(pid) else {
+            continue;
+        };
+        let is_match = if let Some(ref target) = target_canon {
+            fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone()) == *target
+        } else {
+            let s = exe.to_string_lossy();
+            name_patterns.iter().any(|pat| s.contains(pat))
+        };
+        if is_match {
+            matched.push((pid, exe));
+        }
+    }
+
+    for (pid, _) in &matched {
+        unsafe {
+            libc::kill(*pid, libc::SIGTERM);
+        }
+    }
+    if matched.is_empty() {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    for (pid, exe) in &matched {
+        if pid_path(*pid).as_ref() == Some(exe) {
+            unsafe {
+                libc::kill(*pid, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// The hint for a write into a bundle that macOS refused. Since Ventura a

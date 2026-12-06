@@ -1574,9 +1574,6 @@ fn enable_all(ctx: &mut Ctx) {
         );
         return;
     }
-    // Nothing but a line in settings.json, so it needs nobody's permission.
-    // The service they ride on is brought up below, with DNS.
-    ctx.settings.group_proxy = ctx.settings.group_proxy_configured();
     let dns_on =
         dns::is_nrpt_applied() && background::is_running() && !background::relay_is_outdated();
     if !dns_on {
@@ -2080,6 +2077,16 @@ fn enable_dns(ctx: &mut Ctx) {
     }
     ctx.log(Level::Ok, "Локальная служба DNS запущена.");
 
+    #[cfg(windows)]
+    if !crate::paid::is_app_active(crate::paid::PaidApp::GeminiDesktop) {
+        if let Err(e) = crate::paid_windows::configure_gemini_desktop_free(
+            true,
+            crate::proxy::port(),
+        ) {
+            ctx.log(Level::Warn, format!("Gemini Desktop (FREE): {e}"));
+        }
+    }
+
     match dns::setup_dns_nrpt() {
         Ok(outcome) => {
             dns::invalidate_cache();
@@ -2454,13 +2461,24 @@ fn enable_local_proxy(ctx: &mut Ctx) {
     let url = proxy::url_at(port);
 
     match endpoint::apply_proxy(&url, "") {
-        Ok(_) => ctx.log(Level::Ok, "Локальный прокси включён."),
+        Ok(_) => {
+            #[cfg(windows)]
+            match crate::paid_windows::configure_gemini_desktop_free(true, port) {
+                Ok(()) => {}
+                Err(e) => ctx.log(Level::Warn, format!("Gemini Desktop (FREE): {e}")),
+            }
+            ctx.log(Level::Ok, "Локальный прокси включён.");
+        }
         Err(e) => ctx.log(Level::Err, format!("Не удалось включить: {}", e)),
     }
 }
 
 fn disable_local_proxy(ctx: &mut Ctx) {
     let url = proxy::proxy_url();
+    #[cfg(windows)]
+    if let Err(e) = crate::paid_windows::configure_gemini_desktop_free(false, 0) {
+        ctx.log(Level::Warn, format!("Gemini Desktop (FREE): {e}"));
+    }
     // I45 again: `remove_proxy` collects its own failures and joins them, so a
     // half-failed removal still takes off everything it can.
     match endpoint::remove_proxy(&url, "") {

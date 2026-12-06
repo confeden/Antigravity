@@ -65,6 +65,19 @@ const AG_NRPT_CORE: &[&str] = &[
     "aicode.googleapis.com",
 ];
 
+const GEMINI_NRPT_FREE: &[&str] = &[
+    "gemini.google.com",
+    "gemini.google",
+    "gemini.gstatic.com",
+    "aistudio.google.com",
+    "makersuite.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "aisandbox-pa.googleapis.com",
+    "waa-pa.clients6.google.com",
+    "generativelanguage.googleapis.com",
+    "notebooklm.google.com",
+];
+
 /// The names an NRPT rule always points at the relay - and therefore the ones
 /// the relay keeps a fresh answer for. Warming anything else would put queries
 /// on a third party for names Windows never sends here.
@@ -324,9 +337,13 @@ pub fn is_nrpt_applied() -> bool {
     }
 
     let installed = installed_namespaces();
+    let free_gemini = crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file();
     let applied = AG_NRPT_CORE
         .iter()
-        .all(|ns| installed.iter().any(|i| i == &ns.to_lowercase()));
+        .all(|ns| installed.iter().any(|i| i == &ns.to_lowercase()))
+        && (!free_gemini || installed.iter().any(|i| i == "gemini.google.com"));
 
     if let Ok(mut cache) = NRPT_CACHE.lock() {
         *cache = Some(applied);
@@ -577,7 +594,13 @@ pub fn setup_dns_nrpt() -> Result<DnsOutcome, String> {
     // doing when the rules went in.
     let (_, client) = egress::vpn_verdict(egress.as_ref());
 
-    let namespaces: Vec<&str> = AG_NRPT_CORE.to_vec();
+    let mut namespaces: Vec<&str> = AG_NRPT_CORE.to_vec();
+    if crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file()
+    {
+        namespaces.extend_from_slice(GEMINI_NRPT_FREE);
+    }
 
     // Before ours go in: a leftover rule from another tool on the same name wins
     // silently and would make everything below pointless for that name.

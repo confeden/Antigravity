@@ -93,6 +93,9 @@ fn written_dirs(inst: &Path) -> Vec<PathBuf> {
         .filter(|t| t.is_file())
         .filter_map(|t| t.parent().map(Path::to_path_buf))
         .collect();
+    #[cfg(target_os = "macos")]
+    let app = crate::macos::resources_dir(inst).join("app");
+    #[cfg(not(target_os = "macos"))]
     let app = inst.join("resources").join("app");
     for js in [
         app.join("out").join("main.js"),

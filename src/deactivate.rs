@@ -24,9 +24,12 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
         return errors;
     }
     #[cfg(windows)]
-    if crate::paid::enabled() {
-        if let Err(error) = crate::paid_windows::clean() {
-            return vec![error];
+    {
+        let _ = crate::paid_windows::configure_gemini_desktop_free(false, 0);
+        if crate::paid::enabled() {
+            if let Err(error) = crate::paid_windows::clean() {
+                return vec![error];
+            }
         }
     }
     std::thread::scope(|scope| {

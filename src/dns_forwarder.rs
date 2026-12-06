@@ -184,6 +184,7 @@ pub const LISTEN_PORT: u16 = 53;
 /// 67 = Allow a PAID CONNECT reply to arrive after the gateway's Store retries and destination dial.
 /// 68 = Stop existing group proxy tunnels when FREE is switched off.
 /// 69 = Multi-node PAID failover, RU1 load-ranked directory, and sticky route pinning.
+/// 70 = Distinguish individual account sign-in location denials in the journal.
 pub const RELAY_VERSION: u32 = 71;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
@@ -590,6 +591,9 @@ fn free_checks_paused_for(
 
 pub(crate) fn free_checks_paused() -> bool {
     use crate::paid::PaidApp;
+    if log_dir().join("free-gemini-enabled").is_file() {
+        return false;
+    }
     let active_paid = crate::paid::active_apps();
     if active_paid.is_empty() {
         return false;
@@ -869,13 +873,22 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
         let file = path
             .file_name()
             .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-        if t.refusals > 0 {
+        if t.account_location > 0 {
+            log_proxy(&format!(
+                "{} — проверьте подписку AI Plus/Pro/Ultra на one.google.com (x{} в {})",
+                ls_log::ACCOUNT_LOCATION_NOTICE,
+                t.account_location,
+                file
+            ));
+        }
+        let generic_refusals = t.refusals - t.account_location_refusals;
+        if generic_refusals > 0 {
             // The host, when the log named one: a refusal about a name we do
             // not route at all is a different story from one on a gate host,
             // and the line said neither (three field reports, 2026-09-21).
             log_proxy(&format!(
                 "region-400 x{} в {}{} — Antigravity упёрся в гейт",
-                t.refusals,
+                generic_refusals,
                 file,
                 t.refused_host
                     .as_deref()
@@ -1612,18 +1625,30 @@ fn serve_queries(sock: &UdpSocket) {
 /// layer "working" (P40); an HTTPS record can carry address hints of its own.
 /// Anything else is relayed as before.
 fn own_answer(query: &[u8], name: &str) -> Option<Vec<u8>> {
-    if !proxy::is_gate_host(name) {
-        return None;
+    if proxy::is_gate_host(name) {
+        return match dns_client::question_type(query)? {
+            1 => {
+                let ip = loopback::answer_for(name)?;
+                note_loopback(name);
+                dns_client::synth_reply(query, Some(ip), loopback::ANSWER_TTL)
+            }
+            28 | 64 | 65 => dns_client::synth_reply(query, None, loopback::ANSWER_TTL),
+            _ => None,
+        };
     }
-    match dns_client::question_type(query)? {
-        1 => {
-            let ip = loopback::answer_for(name)?;
-            note_loopback(name);
-            dns_client::synth_reply(query, Some(ip), loopback::ANSWER_TTL)
-        }
-        28 | 64 | 65 => dns_client::synth_reply(query, None, loopback::ANSWER_TTL),
-        _ => None,
+    if proxy::is_gemini_web_host(name) && log_dir().join("free-gemini-enabled").is_file() {
+        return match dns_client::question_type(query)? {
+            // Suppress AAAA/SVCB/HTTPS so browsers stay on IPv4 SNI-proxy routes
+            // instead of mixing IPv6 and IPv4 egresses (which triggers /sorry).
+            28 | 64 | 65 => dns_client::synth_reply(query, None, loopback::ANSWER_TTL),
+            1 => {
+                let ip = crate::dns_route::addresses(name).into_iter().next()?;
+                dns_client::synth_reply(query, Some(ip), 60)
+            }
+            _ => None,
+        };
     }
+    None
 }
 
 /// Logs that a gate host is being answered with our own address - once, and

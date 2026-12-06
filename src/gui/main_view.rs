@@ -136,6 +136,10 @@ impl ViewState {
 }
 
 pub fn view(app: &mut App, ui: &mut egui::Ui) {
+    #[cfg(windows)]
+    if app.main_view.page != Page::Overview {
+        app.paid_activation.dismiss_device_popup();
+    }
     let colors = theme::palette(ui);
     footer_panel(colors).show(ui, |ui| footer(app, ui));
 
@@ -635,7 +639,10 @@ fn free_license_block(
     let free_active = saved && matches!(state, Some(State::On));
     let free_rejected = saved && matches!(state, Some(State::Partial(_)));
     let enabled = !app.is_busy() && app.main_view.saving_proxy.is_none();
-    license_header(ui, "FREE", free_active);
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
+        license_header(ui, "FREE", free_active);
+    });
     ui.add_space(3.0);
     if saved && !free_rejected {
         app.main_view.free_cmd_copied = false;
@@ -772,25 +779,26 @@ fn free_license_block(
 }
 
 fn get_free_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    if ui.visuals().dark_mode {
+        return widgets::compact_accent(ui, "Получить FREE", enabled);
+    }
     if !enabled {
         return ui.add_enabled(enabled, egui::Button::new("Получить FREE"));
     }
-    let time = ui.input(|input| input.time);
-    let pulse = ((time * std::f64::consts::TAU / 3.2).sin() * 0.5 + 0.5) as f32;
     let glow = |alpha| egui::Color32::from_rgba_unmultiplied(39, 245, 178, alpha);
     let response = ui.add(
         egui::Button::new(egui::RichText::new("Получить FREE").color(egui::Color32::WHITE))
             .fill(egui::Color32::from_rgb(18, 92, 74))
-            .stroke(egui::Stroke::new(1.0, glow((150.0 + 75.0 * pulse) as u8))),
+            .stroke(egui::Stroke::new(1.0, glow(190))),
     );
     if ui.is_rect_visible(response.rect) {
+        let alpha = if response.hovered() { 74 } else { 46 };
         ui.painter().rect_stroke(
             response.rect.expand(1.0),
             egui::CornerRadius::same(5),
-            egui::Stroke::new(2.0, glow((28.0 + 46.0 * pulse) as u8)),
+            egui::Stroke::new(2.0, glow(alpha)),
             egui::StrokeKind::Outside,
         );
-        ui.ctx().request_repaint_after(Duration::from_millis(65));
     }
     response
 }
@@ -805,18 +813,11 @@ fn paid_license_block(
     let colors = theme::palette(ui);
     let paid_active =
         paid && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
-    if !paid && !app.paid_activation.eligible() {
-        ui.horizontal(|ui| {
-            license_header(ui, "PAID", paid_active);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Подключить по коду").clicked() {
-                    app.main_view.open(Page::Settings);
-                }
-            });
-        });
-    } else {
+    ui.horizontal_wrapped(|ui| {
+        ui.set_min_height(28.0);
         license_header(ui, "PAID", paid_active);
-    }
+        app.paid_activation.view_device_usage(ui);
+    });
     ui.add_space(3.0);
     app.paid_activation.view_compact(ui, found_paid);
     if let Some((color, text)) = paid_status_line(app, colors, paid) {
@@ -896,6 +897,7 @@ fn elevate_button(app: &mut App, ui: &mut egui::Ui) {
         false,
         !app.is_busy(),
     )
+    .on_hover_text(crate::utils::ELEVATION_PROFILE_NOTE)
     .clicked()
     {
         app.request_elevation();
@@ -1015,7 +1017,9 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Модель ответила").size(22.0).strong());
                         if let Some(ago) = f.answer {
-                            ui.label(egui::RichText::new(format!("Последний ответ {}", status::ago_text(ago))).size(12.5).color(colors.muted));
+                            let label = crate::utils::local_hms_ago(ago)
+                                .map_or_else(|| status::ago_text(ago), |t| format!("в {t}"));
+                            ui.label(egui::RichText::new(label).size(12.5).color(colors.muted));
                         }
                     });
                     if let Some(route) = f.route.as_deref().filter(|r| !r.is_empty()) {
@@ -1026,14 +1030,24 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                     ui.label(egui::RichText::new(&h.title).size(22.0).strong());
                 }
             });
-            if h.tone != Tone::Ok {
+            if let Some(detail) = h.detail.strip_suffix(status::GOOGLE_ONE_LABEL)
+                .filter(|_| h.action == Some(Action::GoogleOne))
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(detail.trim_end()).size(13.5).color(colors.text));
+                    if ui.link(egui::RichText::new(status::GOOGLE_ONE_LABEL).size(13.5)).clicked() {
+                        pressed = Some(Action::GoogleOne);
+                    }
+                });
+            } else if h.tone != Tone::Ok {
                 ui.label(egui::RichText::new(&h.detail).size(13.5).color(colors.text));
             }
             let exclusion_path = status::exclusion_path(&f, &h);
-            if h.action.is_some() || exclusion_path.is_some() {
+            let button_action = h.action.filter(|a| *a != Action::GoogleOne);
+            if button_action.is_some() || exclusion_path.is_some() {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if let Some(action) = h.action {
+                    if let Some(action) = button_action {
                         if widgets::primary(ui, action.label(), !busy).clicked() {
                             pressed = Some(action);
                         }
@@ -1134,6 +1148,9 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
             if let Some((_, url)) = &f.verify {
                 crate::utils::open_url_as_user(url);
             }
+        }
+        Some(Action::GoogleOne) => {
+            crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
         }
         None => {}
     }
@@ -1347,7 +1364,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 widgets::hint(
                     ui,
-                    "FREE поддерживается только для Antigravity. Для остальных IDE и маршрута PAID активируйте PAID на вкладке «Обзор».",
+                    "FREE поддерживается для Antigravity и Gemini. Для остальных IDE и маршрута PAID активируйте PAID на вкладке «Обзор».",
                 );
             }
             #[cfg(windows)]
@@ -1676,7 +1693,12 @@ fn paid_group_section(
     ui.horizontal(|ui| {
         product_icon(state, ui, group);
         section_title(ui, title);
-        widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
+        if group == crate::paid::PaidGroup::Gemini {
+            widgets::badge(ui, "FREE", colors.chrome, colors.muted);
+            widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
+        } else {
+            widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("Найдено {found} из {}", items.len()))
@@ -1709,9 +1731,17 @@ fn paid_group_section(
                     } else if !item.found {
                         "Приложение не найдено"
                     } else if !paid_eligible && !item.active {
-                        "Нужна выданная лицензия PAID"
+                        if item.app.supports_free() {
+                            "Нужна выданная лицензия PAID (сейчас используется FREE)"
+                        } else {
+                            "Нужна выданная лицензия PAID"
+                        }
                     } else if item.active {
-                        "Отключить PAID для этого приложения"
+                        if item.app.supports_free() {
+                            "Переключить на маршрут FREE"
+                        } else {
+                            "Отключить PAID для этого приложения"
+                        }
                     } else if item.app == crate::paid::PaidApp::CodexCli {
                         "Включить PAID для Codex CLI в новых сеансах PowerShell"
                     } else {
@@ -2577,6 +2607,29 @@ mod panel_tests {
     use super::*;
 
     #[test]
+    fn idle_free_button_does_not_schedule_repaint() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(theme);
+            for frame in 0..4 {
+                let input = egui::RawInput {
+                    time: Some(f64::from(frame) / 60.0),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    let button = get_free_button(ui, true);
+                    assert!(ui.is_rect_visible(button.rect));
+                });
+                let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                output.drop_without_applying_deltas();
+                if frame == 3 {
+                    assert_eq!(delay, Duration::MAX);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn chatgpt_icon_uses_readable_theme_color_before_the_group() {
         use crate::paid::{PaidApp, PaidAppStatus, PaidGroup};
         use crate::settings::ThemeMode;
@@ -3200,6 +3253,11 @@ mod panel_tests {
             started: true,
             expires_at: Some(1_798_313_247),
             reason: None,
+            device_usage: Some(crate::paid::DeviceUsage {
+                active_devices: 2,
+                device_capacity: 4,
+                primary_device: false,
+            }),
         });
         let mut app = App {
             screen: super::super::Screen::Main,
@@ -3273,7 +3331,12 @@ mod panel_tests {
         let free_status = find_text("Лицензия FREE: активна");
         let paid_status = find_text("Лицензия PAID выдана");
         let free_action = find_text("Отключить FREE");
-        assert!((free_status.pos.y - paid_status.pos.y).abs() <= 1.0);
+        assert!(
+            (free_status.pos.y - paid_status.pos.y).abs() <= 1.0,
+            "FREE y={}, PAID y={}",
+            free_status.pos.y,
+            paid_status.pos.y
+        );
         assert_eq!(
             free_status.galley.job.sections[0].format.font_id,
             paid_status.galley.job.sections[0].format.font_id,
@@ -3287,6 +3350,7 @@ mod panel_tests {
             "{joined}"
         );
         assert!(joined.contains("Включить PAID"), "{joined}");
+        assert!(joined.contains("Подключено 2/4 устройств"), "{joined}");
         assert!(joined.contains("Открыть Витрину"), "{joined}");
         assert!(!joined.contains("Скопировать код PAID"), "{joined}");
         assert!(!joined.contains("Код FREE"), "{joined}");
@@ -3346,7 +3410,7 @@ mod panel_tests {
         for (reason, expected) in [
             (
                 crate::paid::LicenseReason::DeviceLimit,
-                "Все места заняты другими устройствами. Активировать этот ПК (отключится самое раннее) или расширить число устройств можно в любое время в Витрине.",
+                "Все слоты лицензии заняты. Отключите одно из устройств в Витрине или добавьте слот.",
             ),
             (
                 crate::paid::LicenseReason::Expired,
@@ -3358,6 +3422,7 @@ mod panel_tests {
                 started: true,
                 expires_at: Some(1_798_313_247),
                 reason: Some(reason),
+                device_usage: None,
             });
             let mut content_bottom = 0.0f32;
             let mut panel_bottom = 0.0f32;
@@ -3516,6 +3581,8 @@ mod panel_tests {
         let init_joined = init_texts.join("\n");
         assert!(bounds_in(&out_init, "Получить FREE").is_some(), "{init_joined}");
         assert!(bounds_in(&out_init, "Отправить команду в ТГ").is_none(), "{init_joined}");
+        assert!(bounds_in(&out_init, "Открыть Витрину").is_some(), "{init_joined}");
+        assert!(!init_joined.contains("Подключить по коду"), "{init_joined}");
         assert!(!init_joined.contains("Активировать лицензию"), "{init_joined}");
         out_init.drop_without_applying_deltas();
 

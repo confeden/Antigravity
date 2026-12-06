@@ -224,6 +224,7 @@ impl Engine {
         identity: FWPM_FILTER_CONDITION0,
         port: u16,
         ipc_port: Option<u16>,
+        allow_loopback_ports: bool,
     ) -> Result<(), String> {
         // Independent blocks express the inverse of one allowed tuple. No
         // permit filter overrides a different policy (for example, a VPN kill switch).
@@ -243,29 +244,31 @@ impl Engine {
             self.block(FWPM_LAYER_ALE_AUTH_CONNECT_V4, &mut [identity, rejected])?;
         }
 
-        // Missing tuples are blocked as ranges. Repeating a condition on the
-        // same field in WFP is OR, so two inequalities would block every port.
-        let allowed = ipc_port.map_or([port, port], |ipc| [port.min(ipc), port.max(ipc)]);
-        let bounds = [
-            (0, u32::from(allowed[0])),
-            (u32::from(allowed[0]) + 1, u32::from(allowed[1])),
-            (u32::from(allowed[1]) + 1, 65_536),
-        ];
-        for (start, end) in bounds {
-            if start < end {
-                let mut range = FWP_RANGE0 {
-                    valueLow: port_value(start as u16),
-                    valueHigh: port_value((end - 1) as u16),
-                };
-                let rejected = condition(
-                    FWPM_CONDITION_IP_REMOTE_PORT,
-                    FWP_MATCH_RANGE,
-                    FWP_RANGE_TYPE,
-                    FWP_CONDITION_VALUE0_0 {
-                        rangeValue: &mut range,
-                    },
-                );
-                self.block(FWPM_LAYER_ALE_AUTH_CONNECT_V4, &mut [identity, rejected])?;
+        if !allow_loopback_ports {
+            // Missing tuples are blocked as ranges. Repeating a condition on the
+            // same field in WFP is OR, so two inequalities would block every port.
+            let allowed = ipc_port.map_or([port, port], |ipc| [port.min(ipc), port.max(ipc)]);
+            let bounds = [
+                (0, u32::from(allowed[0])),
+                (u32::from(allowed[0]) + 1, u32::from(allowed[1])),
+                (u32::from(allowed[1]) + 1, 65_536),
+            ];
+            for (start, end) in bounds {
+                if start < end {
+                    let mut range = FWP_RANGE0 {
+                        valueLow: port_value(start as u16),
+                        valueHigh: port_value((end - 1) as u16),
+                    };
+                    let rejected = condition(
+                        FWPM_CONDITION_IP_REMOTE_PORT,
+                        FWP_MATCH_RANGE,
+                        FWP_RANGE_TYPE,
+                        FWP_CONDITION_VALUE0_0 {
+                            rangeValue: &mut range,
+                        },
+                    );
+                    self.block(FWPM_LAYER_ALE_AUTH_CONNECT_V4, &mut [identity, rejected])?;
+                }
             }
         }
         self.block(FWPM_LAYER_ALE_AUTH_CONNECT_V6, &mut [identity])?;
@@ -409,9 +412,10 @@ pub(super) fn install(
     port: u16,
     ide_ipc: Option<IdeIpc<'_>>,
     desktop_extra: Option<DesktopExtraProxy<'_>>,
+    loopback_programs: &[PathBuf],
 ) -> Result<(), String> {
     let relay_owners = [AppId::from_path(relay)?];
-    let programs: Vec<(AppId, Option<u16>)> = programs
+    let programs: Vec<(AppId, Option<u16>, bool)> = programs
         .iter()
         .map(|path| {
             let ipc = ide_ipc.as_ref().filter(|ipc| ipc.programs.contains(path));
@@ -419,20 +423,30 @@ pub(super) fn install(
                 .as_ref()
                 .filter(|extra| extra.programs.contains(path))
                 .map(|extra| extra.port);
-            Ok((AppId::from_path(path)?, ipc.map(|rule| rule.port).or(extra)))
+            let allow_loopback = loopback_programs.contains(path);
+            Ok((
+                AppId::from_path(path)?,
+                ipc.map(|rule| rule.port).or(extra),
+                allow_loopback,
+            ))
         })
         .collect::<Result<_, String>>()?;
     let engine = Engine::open(SUBLAYER, true)?;
     engine.transaction(|| {
         engine.add_sublayer()?;
         engine.clear_filters()?;
-        for (program, second_port) in &programs {
-            engine.allow_only_proxy(program.condition(FWP_MATCH_EQUAL), port, *second_port)?;
+        for (program, second_port, allow_loopback) in &programs {
+            engine.allow_only_proxy(
+                program.condition(FWP_MATCH_EQUAL),
+                port,
+                *second_port,
+                *allow_loopback,
+            )?;
         }
 
         for package in packages {
             let sid = PackageSid::from_name(package)?;
-            engine.allow_only_proxy(sid.condition(), port, None)?;
+            engine.allow_only_proxy(sid.condition(), port, None, false)?;
         }
 
         engine.reserve_listener(&relay_owners, port)?;
@@ -507,9 +521,10 @@ mod tests {
                     own.condition(FWP_MATCH_EQUAL),
                     allowed_addr.port(),
                     Some(ipc_addr.port()),
+                    false,
                 )?;
                 let sid = PackageSid::from_name("AIUnlocker.Test_0000000000000")?;
-                engine.allow_only_proxy(sid.condition(), allowed_addr.port(), None)?;
+                engine.allow_only_proxy(sid.condition(), allowed_addr.port(), None, false)?;
                 engine.reserve_listener(&[own], allowed_addr.port())
             })
             .unwrap();

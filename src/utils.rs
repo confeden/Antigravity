@@ -523,6 +523,8 @@ pub fn reveal_in_explorer(path: &Path) {
     }
 }
 
+pub const ELEVATION_PROFILE_NOTE: &str = "Если Windows запрашивает пароль другого пользователя, например доменного администратора, AI Unlocker откроется в его профиле. Настройки и программы вашего обычного профиля могут быть недоступны. Обратитесь к системному администратору, чтобы настроить AI Unlocker для вашей рабочей учётной записи.";
+
 /// Starts this exe again through the shell's `runas` verb, i.e. behind a UAC
 /// prompt, and reports whether the new process was actually launched.
 ///
@@ -651,6 +653,19 @@ impl LocalClock {
             self.second_of_day % 60
         )
     }
+}
+
+/// Formats `(now - ago)` in local wall-clock `HH:MM:SS`.
+pub fn local_hms_ago(ago: std::time::Duration) -> Option<String> {
+    let c = local_clock()?;
+    let delta = (ago.as_secs() % 86_400) as i64;
+    let secs = (c.second_of_day as i64 - delta).rem_euclid(86_400) as u32;
+    Some(format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    ))
 }
 
 /// `GetLocalTime`, because this is the only place in the tool that needs a

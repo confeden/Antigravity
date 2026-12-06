@@ -14,10 +14,18 @@ use crate::patch_binary::RepatchOutcome;
 /// edit, and the revert restores from it.
 const JS_BAK: &str = ".ag_backup";
 
-fn backup_path(target: &Path) -> PathBuf {
+fn legacy_backup_path(target: &Path) -> PathBuf {
     let mut s = target.as_os_str().to_os_string();
     s.push(JS_BAK);
     PathBuf::from(s)
+}
+
+fn backup_path(target: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if crate::macos::bundle_of(target).is_some() {
+        return crate::macos::backup_path(target);
+    }
+    legacy_backup_path(target)
 }
 
 /// Copies `target` to its `.ag_backup` once - never overwriting an existing one,
@@ -27,8 +35,11 @@ fn backup_path(target: &Path) -> PathBuf {
 /// silent.
 fn backup_once(target: &Path) {
     let bak = backup_path(target);
-    if bak.exists() {
+    if bak.exists() || legacy_backup_path(target).exists() {
         return;
+    }
+    if let Some(parent) = bak.parent() {
+        let _ = fs::create_dir_all(parent);
     }
     if let Err(e) = fs::copy(target, &bak) {
         eprintln!("  [WARN] бэкап {} не создан: {}", target.display(), e);
@@ -64,7 +75,14 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 /// this prefers it. Without a backup the rewritten body cannot be recovered;
 /// report that failure and retain the marker for the next attempt.
 fn restore_js(target: &Path) -> Result<bool, String> {
-    let bak = backup_path(target);
+    let bak = {
+        let preferred = backup_path(target);
+        if preferred.exists() {
+            preferred
+        } else {
+            legacy_backup_path(target)
+        }
+    };
     if bak.exists() {
         let data = fs::read(&bak).map_err(|e| format!("не прочитать бэкап: {}", e))?;
         let text = String::from_utf8_lossy(&data).into_owned();

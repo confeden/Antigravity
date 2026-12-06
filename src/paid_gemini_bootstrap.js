@@ -9,6 +9,7 @@
     const aiuDir = aiuLocal && aiuPath.join(aiuLocal, 'AGUnlocker');
     const aiuMarker = aiuDir && aiuPath.join(aiuDir, 'paid-proxy-enabled');
     const aiuPolicy = aiuDir && aiuPath.join(aiuDir, 'paid-wfp-state.json');
+    const aiuFreeMarker = aiuDir && aiuPath.join(aiuDir, 'free-gemini-enabled');
 
     let aiuPort = null;
     try {
@@ -22,8 +23,14 @@
                 }
             }
         }
+        if (aiuPort === null && aiuApp && aiuFreeMarker && aiuFs.existsSync(aiuFreeMarker)) {
+            const freePolicy = JSON.parse(aiuFs.readFileSync(aiuFreeMarker, 'utf8'));
+            if (Number.isInteger(freePolicy.port) && freePolicy.port >= 1 && freePolicy.port <= 65535) {
+                aiuPort = freePolicy.port;
+            }
+        }
     } catch (error) {
-        console.error('AI Unlocker: could not read Gemini PAID config', error);
+        console.error('AI Unlocker: could not read Gemini proxy config', error);
     }
 
     if (aiuPort !== null && aiuApp) {
@@ -48,6 +55,66 @@
         aiuApp.whenReady().then(() => {
             if (aiuSession && aiuSession.defaultSession) protect(aiuSession.defaultSession);
         }).catch(error => console.error('AI Unlocker: could not configure Gemini session proxy', error));
+
+        const isInternalGeminiUrl = raw => {
+            try {
+                const u = new URL(String(raw));
+                if (u.protocol !== 'https:') return false;
+                const h = u.hostname.toLowerCase();
+                return h === 'gemini.google.com'
+                    || h === 'gemini.google'
+                    || h === 'aistudio.google.com'
+                    || h === 'makersuite.google.com'
+                    || h === 'notebooklm.google.com'
+                    || h === 'notebooklm.google'
+                    || h === 'jules.google.com'
+                    || h === 'jules.google'
+                    || h === 'ai.studio';
+            } catch (_) {
+                return false;
+            }
+        };
+
+        const openInElectronWindow = url => {
+            try {
+                const BW = aiuElectron && aiuElectron.BrowserWindow;
+                if (!BW || typeof BW.getAllWindows !== 'function') return false;
+                const wins = BW.getAllWindows().filter(w => w && !w.isDestroyed());
+                const win = wins[0];
+                if (!win) return false;
+                win.loadURL(url).catch(() => {});
+                if (typeof win.show === 'function') win.show();
+                if (typeof win.focus === 'function') win.focus();
+                return true;
+            } catch (_) {
+                return false;
+            }
+        };
+
+        const aiuShell = aiuElectron && aiuElectron.shell;
+        if (aiuShell && typeof aiuShell.openExternal === 'function') {
+            const origOpenExternal = aiuShell.openExternal;
+            aiuShell.openExternal = function (url, options) {
+                if (isInternalGeminiUrl(url) && openInElectronWindow(url)) {
+                    return Promise.resolve();
+                }
+                return origOpenExternal.call(this, url, options);
+            };
+        }
+
+        aiuApp.on('web-contents-created', (_event, contents) => {
+            if (!contents || typeof contents.setWindowOpenHandler !== 'function') return;
+            const origSetHandler = contents.setWindowOpenHandler.bind(contents);
+            const wrapHandler = handler => details => {
+                if (details && isInternalGeminiUrl(details.url)) {
+                    contents.loadURL(details.url).catch(() => {});
+                    return { action: 'deny' };
+                }
+                return typeof handler === 'function' ? handler(details) : { action: 'allow' };
+            };
+            origSetHandler(wrapHandler(null));
+            contents.setWindowOpenHandler = handler => origSetHandler(wrapHandler(handler));
+        });
     }
 }
 /* End AI Unlocker paid Gemini proxy */

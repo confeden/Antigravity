@@ -1,4 +1,4 @@
-//! Paid gateway transport. Relay ports preserve each EU gateway's TLS identity via SNI.
+﻿//! Paid gateway transport. Relay ports preserve each EU gateway's TLS identity via SNI.
 
 use std::collections::HashMap;
 use std::fs;
@@ -51,6 +51,47 @@ const ROUTE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const ROUTER_GRACE: Duration = Duration::from_millis(400);
 const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
+
+pub enum DeviceError {
+    Unreachable,
+    Other(String),
+}
+
+impl From<String> for DeviceError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for DeviceError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl From<DeviceError> for String {
+    fn from(error: DeviceError) -> Self {
+        match error {
+            DeviceError::Unreachable => connection_note(),
+            DeviceError::Other(message) => message,
+        }
+    }
+}
+
+pub fn connection_note() -> String {
+    let message = "Связь с серверами PAID не установлена. Вероятно, ваш провайдер или VPN мешают соединению.";
+    match std::env::current_exe() {
+        Ok(exe) => format!(
+            "{message} Отключите VPN или добавьте в его исключения эту программу:\n{}",
+            exe.display()
+        ),
+        Err(error) => format!(
+            "{message} Отключите VPN. Не удалось определить путь к программе: {error}"
+        ),
+    }
+}
+
 static CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn next_conn_id() -> String {
@@ -78,6 +119,7 @@ pub enum LicenseReason {
     DeviceLimit,
     Expired,
     Revoked,
+    AuthorizationRequired,
     #[serde(other)]
     Unknown,
 }
@@ -86,7 +128,7 @@ impl LicenseReason {
     pub fn user_message(self) -> Option<&'static str> {
         match self {
             Self::DeviceLimit => Some(
-                "Все места заняты другими устройствами. Активировать этот ПК (отключится самое раннее) или расширить число устройств можно в любое время в Витрине.",
+                "Все слоты лицензии заняты. Отключите одно из устройств в Витрине или добавьте слот.",
             ),
             Self::Expired => Some(
                 "Срок действия вашей лицензии PAID закончился. Вы можете продлить её действие на любое число устройств.",
@@ -94,17 +136,42 @@ impl LicenseReason {
             Self::Revoked => Some(
                 "Лицензия PAID отозвана. Проверьте статус заказа в личном кабинете Витрины.",
             ),
+            Self::AuthorizationRequired => Some(AUTHORIZATION_REQUIRED),
             Self::Unknown => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DeviceUsage {
+    pub active_devices: u8,
+    pub device_capacity: u8,
+    pub primary_device: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ConnectCode {
+    pub code: String,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct License {
     pub eligible: bool,
+    #[serde(default)]
     pub started: bool,
     pub expires_at: Option<u64>,
     pub reason: Option<LicenseReason>,
+    pub device_usage: Option<DeviceUsage>,
+}
+
+impl License {
+    fn from_reply(reply: serde_json::Value) -> Result<Self, String> {
+        let mut license: Self =
+            serde_json::from_value(reply).map_err(|_| "Витрина вернула неизвестный статус")?;
+        license.reason = license.reason.filter(|r| *r != LicenseReason::Unknown);
+        Ok(license)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,6 +183,8 @@ pub struct LicenseCache {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub reason: Option<LicenseReason>,
+    #[serde(default)]
+    pub device_usage: Option<DeviceUsage>,
 }
 
 impl LicenseCache {
@@ -125,12 +194,17 @@ impl LicenseCache {
             started: self.started,
             expires_at: self.expires_at,
             reason: self.reason,
+            device_usage: self.device_usage,
         }
     }
 }
 
 fn license_cache_path() -> PathBuf {
     crate::dns_forwarder::log_dir().join("paid-license-cache.json")
+}
+
+pub fn has_saved_license() -> bool {
+    license_cache_path().is_file()
 }
 
 pub fn load_license_cache(device_code: &str) -> Option<LicenseCache> {
@@ -208,8 +282,11 @@ impl Device {
     }
 
     pub fn load() -> Result<Self, String> {
-        let data =
-            fs::read(Self::path()).map_err(|err| format!("Не найден код устройства: {err}"))?;
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|err| format!("Не найден код устройства: {err}"))?;
         let device: Self = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         if device.code.len() != 12
             || !device
@@ -228,19 +305,24 @@ impl Device {
     }
 
     pub fn load_or_create() -> Result<Self, String> {
-        let path = Self::path();
+        Self::load_or_create_at(&Self::path())
+    }
+
+    fn load_or_create_at(path: &Path) -> Result<Self, String> {
         if path.try_exists().map_err(|err| err.to_string())? {
-            return Self::load();
+            return Self::load_from(path);
         }
         let device = Self::generate()?;
-        fs::create_dir_all(crate::dns_forwarder::log_dir()).map_err(|err| err.to_string())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
         let scratch = path.with_extension(format!("{}.tmp", std::process::id()));
         let data = serde_json::to_vec(&device).map_err(|err| err.to_string())?;
         fs::write(&scratch, data).map_err(|err| err.to_string())?;
-        if let Err(error) = fs::hard_link(&scratch, &path) {
+        if let Err(error) = fs::hard_link(&scratch, path) {
             fs::remove_file(scratch).map_err(|cleanup| format!("{error}; {cleanup}"))?;
             if error.kind() == io::ErrorKind::AlreadyExists {
-                return Self::load();
+                return Self::load_from(path);
             }
             return Err(error.to_string());
         }
@@ -248,28 +330,15 @@ impl Device {
         Ok(device)
     }
 
-    pub fn register(&self) -> Result<(), String> {
+    pub fn register(&self) -> Result<(), DeviceError> {
         self.api("register").map(|_| ())
     }
 
-    pub fn check(&self) -> Result<License, String> {
-        let reply = self.api("status")?;
-        let reason = reply
-            .get("reason")
-            .filter(|v| !v.is_null())
-            .and_then(|v| serde_json::from_value::<LicenseReason>(v.clone()).ok())
-            .filter(|r| *r != LicenseReason::Unknown);
-        Ok(License {
-            eligible: reply["eligible"]
-                .as_bool()
-                .ok_or("Витрина вернула неизвестный статус")?,
-            started: reply["started"].as_bool().unwrap_or(false),
-            expires_at: reply["expires_at"].as_u64(),
-            reason,
-        })
+    pub fn check(&self) -> Result<License, DeviceError> {
+        License::from_reply(self.api("status")?).map_err(DeviceError::from)
     }
 
-    fn api(&self, action: &str) -> Result<serde_json::Value, String> {
+    fn api(&self, action: &str) -> Result<serde_json::Value, DeviceError> {
         let conn_id = next_conn_id();
         let body = serde_json::to_vec(self).map_err(|err| err.to_string())?;
         let mut request = format!(
@@ -281,7 +350,8 @@ impl Device {
         )
         .into_bytes();
         request.extend(body);
-        let mut reply = request_gateway(&request, API_REPLY_TIMEOUT)?;
+        let mut reply = request_gateway(&request, API_REPLY_TIMEOUT)
+            .map_err(|_| DeviceError::Unreachable)?;
         let length = reply.length.ok_or("Шлюз не указал размер ответа")?;
         if length > 8192 {
             return Err("Слишком большой ответ шлюза".into());
@@ -290,11 +360,13 @@ impl Device {
         reply
             .stream()
             .read_exact(&mut data)
-            .map_err(|err| err.to_string())?;
+            .map_err(|_| DeviceError::Unreachable)?;
         let data: serde_json::Value =
             serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         if reply.status == 200 {
             Ok(data)
+        } else if action == "status" && reply.status == 403 {
+            Ok(serde_json::json!({"eligible": false, "reason": "authorization_required"}))
         } else {
             Err(data["error"]
                 .as_str()
@@ -303,27 +375,44 @@ impl Device {
         }
     }
 
-    pub fn connect_with_pin(&self, raw_pin: &str) -> Result<License, String> {
+    pub fn connect_with_pin(&self, raw_pin: &str) -> Result<License, DeviceError> {
         let pin = normalize_connect_pin(raw_pin)?;
-        let addrs: Vec<SocketAddr> = (STOREFRONT_CONNECT_HOST, 443)
+        let raw = Self::storefront_connect_request(serde_json::json!({
+            "pin": pin,
+            "code": self.code,
+            "proof": self.proof,
+        }))?;
+        parse_connect_http_response(&raw).map_err(DeviceError::from)
+    }
+
+    pub fn issue_connect_code(&self) -> Result<ConnectCode, DeviceError> {
+        let raw = Self::storefront_connect_request(serde_json::json!({
+            "action": "issue",
+            "code": self.code,
+            "proof": self.proof,
+        }))?;
+        let (status, data) = parse_storefront_http_response(&raw)?;
+        if status != 200 {
+            return Err(data["error"]
+                .as_str()
+                .unwrap_or("Не удалось получить код подключения")
+                .into());
+        }
+        let pin: ConnectCode = serde_json::from_value(data)
+            .map_err(|_| "Витрина вернула некорректный код подключения")?;
+        if pin.code.len() != 8 || !pin.code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Витрина вернула некорректный код подключения".into());
+        }
+        Ok(pin)
+    }
+
+    fn storefront_connect_request(payload: serde_json::Value) -> Result<Vec<u8>, DeviceError> {
+        let mut addrs = (STOREFRONT_CONNECT_HOST, 443)
             .to_socket_addrs()
-            .map_err(|err| format!("Не удалось найти {STOREFRONT_CONNECT_HOST}: {err}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("Не удалось найти {STOREFRONT_CONNECT_HOST}"));
-        }
-        let mut last_err = String::from("Не удалось подключиться к Витрине");
-        let mut connected = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Err(err) => last_err = format!("Ошибка подключения к Витрине: {err}"),
-            }
-        }
-        let stream = connected.ok_or(last_err)?;
+            .map_err(|_| DeviceError::Unreachable)?;
+        let stream = addrs
+            .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(10)).ok())
+            .ok_or(DeviceError::Unreachable)?;
         stream
             .set_read_timeout(Some(API_REPLY_TIMEOUT))
             .map_err(|err| err.to_string())?;
@@ -336,21 +425,16 @@ impl Device {
         let conn = ClientConnection::new(tls_config(), server_name).map_err(|err| err.to_string())?;
         let mut tls = rustls::StreamOwned::new(conn, stream);
 
-        let body = serde_json::to_vec(&serde_json::json!({
-            "pin": pin,
-            "code": self.code,
-            "proof": self.proof,
-        }))
-        .map_err(|err| err.to_string())?;
+        let body = serde_json::to_vec(&payload).map_err(|err| err.to_string())?;
         let req = format!(
             "POST {STOREFRONT_CONNECT_PATH} HTTP/1.1\r\nHost: {STOREFRONT_CONNECT_HOST}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         tls.write_all(req.as_bytes())
             .and_then(|()| tls.write_all(&body))
             .and_then(|()| tls.flush())
-            .map_err(|err| format!("Ошибка отправки запроса в Витрину: {err}"))?;
+            .map_err(|_| DeviceError::Unreachable)?;
 
         let mut raw = Vec::with_capacity(4096);
         let mut buf = [0u8; 2048];
@@ -371,10 +455,13 @@ impl Device {
                 {
                     break;
                 }
-                Err(err) => return Err(format!("Ошибка чтения ответа Витрины: {err}")),
+                Err(_) => return Err(DeviceError::Unreachable),
             }
         }
-        parse_connect_http_response(&raw)
+        if raw.is_empty() {
+            return Err(DeviceError::Unreachable);
+        }
+        Ok(raw)
     }
 }
 
@@ -416,7 +503,7 @@ fn decode_chunked_body(mut src: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
+fn parse_storefront_http_response(raw: &[u8]) -> Result<(u16, serde_json::Value), String> {
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("Витрина вернула неполный HTTP-ответ".into());
     };
@@ -443,15 +530,13 @@ fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
     };
     let data: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| format!("Витрина вернула некорректный ответ ({status})"))?;
+    Ok((status, data))
+}
+
+fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
+    let (status, data) = parse_storefront_http_response(raw)?;
     if status == 200 {
-        Ok(License {
-            eligible: data["eligible"]
-                .as_bool()
-                .ok_or("Витрина вернула неизвестный статус")?,
-            started: data["started"].as_bool().unwrap_or(false),
-            expires_at: data["expires_at"].as_u64(),
-            reason: None,
-        })
+        License::from_reply(data)
     } else if status == 400 || status == 404 {
         Err("Код не найден, проверьте корректность (8 цифр)".into())
     } else {
@@ -556,7 +641,7 @@ impl PaidApp {
     }
 
     pub fn supports_free(self) -> bool {
-        self.is_antigravity()
+        self.is_antigravity() || self == Self::GeminiDesktop
     }
 
     pub fn paid_implemented(self) -> bool {
@@ -886,6 +971,25 @@ fn parse_routes_json(bytes: &[u8]) -> Option<RouteDirectory> {
     Some((with_default_nodes(healthy), Duration::from_secs(ttl_secs)))
 }
 
+fn order_resolved_ips(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<IpAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        if ip.is_unspecified() {
+            continue;
+        }
+        match ip {
+            IpAddr::V4(_) if !v4.contains(&ip) => v4.push(ip),
+            IpAddr::V6(_) if !v6.contains(&ip) => v6.push(ip),
+            _ => {}
+        }
+    }
+    v4.extend(v6);
+    v4.truncate(4);
+    v4
+}
+
 fn parse_dns_routes(query: &[u8], reply: &[u8]) -> Option<RouteDirectory> {
     let mut nodes = Vec::new();
     let mut ttl = 300;
@@ -973,7 +1077,7 @@ fn fetch_routes_from_router() -> Option<RouteDirectory> {
         let Ok(addrs) = (RELAY, port).to_socket_addrs() else {
             continue;
         };
-        for ip in addrs.take(4).map(|a| a.ip()) {
+        for ip in order_resolved_ips(addrs) {
             let Ok(mut reply) = request_at(
                 SocketAddr::new(ip, port),
                 &format!("{RELAY}:{port}"),
@@ -1174,16 +1278,13 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
         let addresses = match dns_cache.get(&hop.connect_host) {
             Some(addrs) => addrs.clone(),
             None => {
-                let resolved: Vec<IpAddr> = (hop.connect_host.as_str(), hop.port)
-                    .to_socket_addrs()?
-                    .take(4)
-                    .map(|addr| addr.ip())
-                    .collect();
+                let resolved = order_resolved_ips((hop.connect_host.as_str(), hop.port).to_socket_addrs()?);
                 dns_cache.insert(hop.connect_host.clone(), resolved.clone());
                 resolved
             }
         };
         let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
+        let mut last_v4_err: Option<io::Error> = None;
         for &ip in &addresses {
             match request_at(
                 SocketAddr::new(ip, hop.port),
@@ -1202,10 +1303,15 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
                     }
                     return Ok(reply);
                 }
-                Err(error) => last = error,
+                Err(error) => {
+                    if ip.is_ipv4() {
+                        last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
+                    }
+                    last = error;
+                }
             }
         }
-        Err(last)
+        Err(last_v4_err.unwrap_or(last))
     });
     match res {
         Ok(reply) => Ok(reply),
@@ -1360,6 +1466,8 @@ pub(crate) fn classify_gateway_refusal(
         .unwrap_or_else(|| format!("http_{status}"));
     let summary = if status == 503 || reason.starts_with("store_") {
         "Сбой проверки лицензии на Витрине (503)".to_string()
+    } else if status == 403 && reason == "destination_forbidden" && is_blocked_telemetry_host(host) {
+        "Телеметрия заблокирована сервером PAID (403)".to_string()
     } else if status == 403 && matches!(reason.as_str(), "destination_forbidden" | "non_public_destination") {
         "Хост запрещён политикой сервера PAID (403)".to_string()
     } else if status == 403 && reason == "device_limit" {
@@ -1413,6 +1521,11 @@ pub fn serve(
     http: Option<&[u8]>,
     app: Option<PaidApp>,
 ) -> Result<(), String> {
+    if is_blocked_telemetry_host(host) {
+        let line = format!("Телеметрия заблокирована: {host}:{port}");
+        crate::dns_forwarder::log_proxy(&line);
+        return Err(line);
+    }
     let conn_id = next_conn_id();
     let device = Device::load()?;
     let request = format!(
@@ -1468,8 +1581,35 @@ fn serve_with_reply(
     )
 }
 
-fn is_logged_paid_ai_host(host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.');
+/// Telemetry hosts that are never needed for a model answer. PAID refuses them
+/// locally (no gateway round-trip) and the log shows that as a normal event.
+/// `*.gitlab-o11y.com` is GitLab Observability, the OTLP ingest Antigravity
+/// reports to (e.g. `67713089.otel.gitlab-o11y.com:14318`); the numeric prefix
+/// is a per-project id, hence the mask. `play.googleapis.com` (Clearcut) is
+/// deliberately not here: other routes treat it as a support host.
+pub(crate) fn is_blocked_telemetry_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "gitlab-o11y.com",
+        "sentry.io",
+        "app-measurement.com",
+        "google-analytics.com",
+        "firebaselogging-pa.googleapis.com",
+        "crashlyticsreports-pa.googleapis.com",
+        "applicationinsights.azure.com",
+        "dc.services.visualstudio.com",
+        "events.data.microsoft.com",
+        "datadoghq.com",
+        "segment.io",
+        "posthog.com",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|s| h == *s || (h.len() > s.len() && h.ends_with(s) && h.as_bytes()[h.len() - s.len() - 1] == b'.'))
+        || h.split('.').any(|label| label == "otel" || label == "otlp")
+}
+
+fn is_logged_paid_ai_host(host: &str) -> bool {    let host = host.trim().trim_end_matches('.');
     [
         "gemini.google.com",
         "api.anthropic.com",
@@ -1875,6 +2015,7 @@ mod tests {
     fn paid_app_capabilities_match_free_and_implementation_status() {
         assert!(PaidApp::AntigravityDesktop.is_antigravity());
         assert!(PaidApp::AntigravityIde.supports_free());
+        assert!(PaidApp::GeminiDesktop.supports_free());
         assert!(!PaidApp::ClaudeCode.is_antigravity());
         assert!(!PaidApp::ClaudeCode.supports_free());
         assert!(PaidApp::ClaudeCode.paid_implemented());
@@ -1898,6 +2039,23 @@ mod tests {
     }
 
     #[test]
+    fn device_keeps_existing_identity_when_opened_after_update() {
+        let dir = std::env::temp_dir().join(format!("ag-paid-device-{}", next_conn_id()));
+        let path = dir.join("paid-device.json");
+        fs::create_dir_all(&dir).unwrap();
+        let old = serde_json::json!({"code": "7G9KD3KW3N67", "proof": "1".repeat(64)});
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let device = Device::load_or_create_at(&path).unwrap();
+        assert_eq!(serde_json::to_value(device).unwrap(), old);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn license_cache_round_trips_and_checks_device_code() {
         let dir = std::env::temp_dir().join(format!(
             "ag-unlocker-paid-cache-{}",
@@ -1911,6 +2069,11 @@ mod tests {
             started: true,
             expires_at: Some(1_798_313_247),
             reason: Some(LicenseReason::DeviceLimit),
+            device_usage: Some(DeviceUsage {
+                active_devices: 2,
+                device_capacity: 4,
+                primary_device: false,
+            }),
         };
         save_license_cache_to(&path, &cache).unwrap();
         assert_eq!(
@@ -1945,10 +2108,10 @@ mod tests {
             Some(&lim),
         );
         assert!(
-            line_lim.contains("Все места заняты другими устройствами"),
+            line_lim.contains("Все слоты лицензии заняты"),
             "{line_lim}"
         );
-        assert!(fail_lim.summary.contains("расширить число устройств можно в любое время в Витрине"));
+        assert!(fail_lim.summary.contains("Отключите одно из устройств в Витрине или добавьте слот"));
 
         let exp = serde_json::json!({"reason": "expired", "conn_id": "exp1"});
         let (line_exp, fail_exp) = classify_gateway_refusal(
@@ -2490,6 +2653,26 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_mask_matches_o11y_and_otel_only() {
+        assert!(is_blocked_telemetry_host("67713089.otel.gitlab-o11y.com"));
+        assert!(is_blocked_telemetry_host("GITLAB-O11Y.com."));
+        assert!(is_blocked_telemetry_host("o1.ingest.sentry.io"));
+        assert!(is_blocked_telemetry_host("otel.example.org"));
+        assert!(!is_blocked_telemetry_host("evilsentry.io"));
+        assert!(!is_blocked_telemetry_host("daily-cloudcode-pa.googleapis.com"));
+        assert!(!is_blocked_telemetry_host("oauth2.googleapis.com"));
+        assert!(!is_blocked_telemetry_host("play.googleapis.com"));
+        let (line, _) = classify_gateway_refusal(
+            "c1", "67713089.otel.gitlab-o11y.com", 14318, "r", 403,
+            Some(&serde_json::json!({"reason": "destination_forbidden"})),
+        );
+        assert!(line.contains("Телеметрия заблокирована"));
+        assert_eq!(
+            crate::gate::classify_forwarder_line(&line).map(|(l, _)| l),
+            Some(crate::ops::Level::Ok)
+        );
+    }
+    #[test]
     fn is_logged_paid_ai_host_matches_gemini_claude_openai() {
         assert!(is_logged_paid_ai_host("gemini.google.com"));
         assert!(is_logged_paid_ai_host("GEMINI.GOOGLE.COM."));
@@ -2548,6 +2731,30 @@ mod tests {
         assert_eq!(
             parse_connect_http_response(err_resp).unwrap_err(),
             "Too fast"
+        );
+    }
+
+    #[test]
+    fn order_resolved_ips_prefers_ipv4_and_filters_unspecified() {
+        let addrs: Vec<SocketAddr> = vec![
+            "[::]:443".parse().unwrap(),
+            "[2a0a:2b41:5:e436::]:443".parse().unwrap(),
+            "0.0.0.0:443".parse().unwrap(),
+            "185.218.0.129:443".parse().unwrap(),
+            "185.218.0.129:443".parse().unwrap(),
+            "2.26.99.131:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+        ];
+        let ordered = order_resolved_ips(addrs);
+        assert_eq!(
+            ordered,
+            vec![
+                "185.218.0.129".parse::<IpAddr>().unwrap(),
+                "2.26.99.131".parse::<IpAddr>().unwrap(),
+                "2a0a:2b41:5:e436::".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ]
         );
     }
 }

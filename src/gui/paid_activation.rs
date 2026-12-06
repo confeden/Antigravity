@@ -5,10 +5,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::paid::PaidApp;
+use crate::paid::{connection_note, DeviceError, PaidApp};
 
 const STOREFRONT_BASE_URL: &str = "https://nova.gratis/store/";
+const STOREFRONT_EXTEND_URL: &str = "https://nova.gratis/store/#extend=1";
 const STATUS_CHECK_EVERY: Duration = Duration::from_secs(240 * 60);
+const DEVICE_USAGE_CHECK_EVERY: Duration = Duration::from_secs(20);
 const AWAITING_ISSUE_CHECK_EVERY: Duration = Duration::from_secs(3);
 const AWAITING_ISSUE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const POST_ENABLE_TIMER_CHECK_DELAY: Duration = Duration::from_secs(15);
@@ -36,6 +38,7 @@ fn now_unix() -> u64 {
 enum Action {
     Register,
     ConnectPin,
+    IssuePin,
     Check,
     Inspect,
     Apply,
@@ -51,6 +54,7 @@ struct Transition {
 enum ResultValue {
     Registered,
     Connected(crate::paid::Device, crate::paid::License),
+    ConnectCode(crate::paid::ConnectCode),
     License(crate::paid::License),
     Inspected(Vec<&'static str>),
     Applied,
@@ -60,7 +64,7 @@ enum ResultValue {
 pub(super) struct PaidActivation {
     device: Option<crate::paid::Device>,
     license: crate::paid::License,
-    pending: Option<(Action, Receiver<Result<ResultValue, String>>)>,
+    pending: Option<(Action, Receiver<Result<ResultValue, DeviceError>>)>,
     pending_transition: Option<Transition>,
     confirm: Option<(Vec<PaidApp>, bool, Vec<&'static str>)>,
     next_check: Option<Instant>,
@@ -72,7 +76,10 @@ pub(super) struct PaidActivation {
     pin_input: String,
     pending_pin: Option<String>,
     pin_note: Option<(bool, String)>,
+    device_popup_open: bool,
+    issued_pin: Option<Result<crate::paid::ConnectCode, String>>,
     note: Option<String>,
+    gateway_note: Option<String>,
     pending_logs: Vec<String>,
     applied: bool,
 }
@@ -80,6 +87,12 @@ pub(super) struct PaidActivation {
 impl PaidActivation {
     pub(super) fn new() -> Self {
         if !crate::paid::Device::exists() {
+            if crate::paid::has_saved_license() {
+                return Self {
+                    note: Some(crate::paid::AUTHORIZATION_REQUIRED.into()),
+                    ..Self::default()
+                };
+            }
             return Self::default();
         }
         match crate::paid::Device::load() {
@@ -95,8 +108,9 @@ impl PaidActivation {
                     ..Self::default()
                 }
             }
-            Err(note) => Self {
-                note: Some(note),
+            Err(error) => Self {
+                note: Some(crate::paid::AUTHORIZATION_REQUIRED.into()),
+                pending_logs: vec![error],
                 ..Self::default()
             },
         }
@@ -137,6 +151,10 @@ impl PaidActivation {
     fn status_check_interval(&self) -> Duration {
         if self.waiting_for_expiry() {
             POST_ENABLE_TIMER_CHECK_DELAY
+        } else if (self.license.eligible && self.license.device_usage.is_some())
+            || self.license.reason == Some(crate::paid::LicenseReason::DeviceLimit)
+        {
+            DEVICE_USAGE_CHECK_EVERY
         } else {
             STATUS_CHECK_EVERY
         }
@@ -161,19 +179,16 @@ impl PaidActivation {
         }
         match crate::paid::Device::load_or_create() {
             Ok(device) => {
-                let code = device.code.clone();
                 self.device = Some(device);
                 self.note = None;
                 self.awaiting_issue_until = Some(Instant::now() + AWAITING_ISSUE_WINDOW);
-                if self.license.eligible {
-                    crate::utils::open_url_as_user(&storefront_url_with_code(&code));
-                    self.next_check = Some(Instant::now() + Duration::from_secs(5));
-                } else {
-                    self.open_store_after_register = true;
-                    self.launch(Action::Register, ctx);
-                }
+                self.open_store_after_register = true;
+                self.launch(Action::Register, ctx);
             }
-            Err(error) => self.note = Some(error),
+            Err(error) => {
+                self.pending_logs.push(error);
+                self.note = Some(crate::paid::AUTHORIZATION_REQUIRED.into());
+            }
         }
     }
 
@@ -182,6 +197,7 @@ impl PaidActivation {
             match action {
                 Action::Register => return Some("Открываем Витрину…"),
                 Action::ConnectPin => return Some("Подключаем устройство к лицензии…"),
+                Action::IssuePin => return Some("Получаем код подключения…"),
                 Action::Inspect => return Some("Проверяем открытые IDE…"),
                 Action::Apply => {
                     let enabling = self
@@ -201,7 +217,7 @@ impl PaidActivation {
     }
 
     pub(super) fn status_message(&self) -> Option<&str> {
-        self.note.as_deref()
+        self.gateway_note.as_deref().or(self.note.as_deref())
     }
 
     pub(super) fn take_applied(&mut self) -> bool {
@@ -255,7 +271,10 @@ impl PaidActivation {
                 self.pending_pin = Some(pin);
                 self.launch(Action::ConnectPin, ctx);
             }
-            Err(error) => self.pin_note = Some((true, error)),
+            Err(error) => {
+                self.pending_logs.push(error);
+                self.pin_note = Some((true, crate::paid::AUTHORIZATION_REQUIRED.into()));
+            }
         }
     }
 
@@ -279,11 +298,13 @@ impl PaidActivation {
             .spawn(move || {
                 let result = match action {
                     Action::Inspect => crate::paid_windows::running_for(&inspect_apps)
-                        .map(ResultValue::Inspected),
+                        .map(ResultValue::Inspected)
+                        .map_err(DeviceError::from),
                     Action::Apply => crate::paid_windows::transition_apps(&apply_apps)
-                        .map(|()| ResultValue::Applied),
+                        .map(|()| ResultValue::Applied)
+                        .map_err(DeviceError::from),
                     Action::Register => device
-                        .ok_or("Сначала получите код устройства".to_string())
+                        .ok_or_else(|| DeviceError::from("Сначала получите код устройства"))
                         .and_then(|device| device.register().map(|()| ResultValue::Registered)),
                     Action::ConnectPin => match (device, pin) {
                         (Some(device), Some(pin)) => device
@@ -292,8 +313,11 @@ impl PaidActivation {
                         _ => Err("Не удалось подготовить подключение".into()),
                     },
                     Action::Check => device
-                        .ok_or("Сначала получите код устройства".to_string())
+                        .ok_or_else(|| DeviceError::from(crate::paid::AUTHORIZATION_REQUIRED))
                         .and_then(|device| device.check().map(ResultValue::License)),
+                    Action::IssuePin => device
+                        .ok_or_else(|| DeviceError::from(crate::paid::AUTHORIZATION_REQUIRED))
+                        .and_then(|device| device.issue_connect_code().map(ResultValue::ConnectCode)),
                 };
                 let _ = tx.send(result);
                 ctx.request_repaint();
@@ -302,7 +326,12 @@ impl PaidActivation {
             Ok(_) => self.pending = Some((action, rx)),
             Err(error) => {
                 self.pending_transition = None;
-                self.note = Some(error.to_string());
+                if matches!(action, Action::IssuePin) {
+                    self.issued_pin = Some(Err("Не удалось запросить код подключения".into()));
+                    self.pending_logs.push(error.to_string());
+                } else {
+                    self.note = Some(error.to_string());
+                }
             }
         }
     }
@@ -319,6 +348,11 @@ impl PaidActivation {
             let now = Instant::now();
             match result {
                 Ok(ResultValue::License(license)) => {
+                    self.gateway_note = None;
+                    if license.device_usage != self.license.device_usage || !license.eligible {
+                        self.issued_pin = None;
+                        self.device_popup_open = false;
+                    }
                     self.license = license;
                     self.checked_once = true;
                     self.last_check = Some(now);
@@ -330,6 +364,7 @@ impl PaidActivation {
                             started: license.started,
                             expires_at: license.expires_at,
                             reason: license.reason,
+                            device_usage: license.device_usage,
                         });
                     }
                     if license.eligible {
@@ -342,7 +377,11 @@ impl PaidActivation {
                         self.next_check = Some(now + STATUS_CHECK_EVERY);
                     }
                 }
+                Ok(ResultValue::ConnectCode(pin)) => {
+                    self.issued_pin = Some(Ok(pin));
+                }
                 Ok(ResultValue::Registered) => {
+                    self.gateway_note = None;
                     let open_store = std::mem::take(&mut self.open_store_after_register);
                     self.note = self.device.as_ref().map(|device| {
                         let _ = crate::utils::set_clipboard_text(&device.code);
@@ -361,6 +400,7 @@ impl PaidActivation {
                         started: license.started,
                         expires_at: license.expires_at,
                         reason: license.reason,
+                        device_usage: license.device_usage,
                     });
                     self.device = Some(device);
                     self.license = license;
@@ -390,7 +430,25 @@ impl PaidActivation {
                         self.next_check = Some(now + POST_ENABLE_TIMER_CHECK_DELAY);
                     }
                 }
-                Err(error) if matches!(action, Action::Check) => {
+                Err(DeviceError::Unreachable) => match action {
+                    Action::Check => {
+                        self.last_check = Some(now);
+                        self.next_check = Some(now + self.status_check_interval());
+                        self.gateway_note.get_or_insert_with(connection_note);
+                    }
+                    Action::Register => {
+                        self.open_store_after_register = false;
+                        self.gateway_note.get_or_insert_with(connection_note);
+                    }
+                    Action::ConnectPin => self.pin_note = Some((true, connection_note())),
+                    Action::IssuePin => {
+                        self.issued_pin = Some(Err(connection_note()));
+                        self.next_check = Some(now);
+                    }
+                    Action::Inspect | Action::Apply => unreachable!(),
+                },
+                Err(DeviceError::Other(error)) if matches!(action, Action::Check) => {
+                    self.gateway_note = None;
                     self.last_check = Some(now);
                     self.next_check = Some(now + self.status_check_interval());
                     crate::dns_forwarder::log_proxy(&format!(
@@ -403,7 +461,11 @@ impl PaidActivation {
                     self.pending_logs
                         .push(format!("Проверка срока лицензии PAID: {error}"));
                 }
-                Err(error) => {
+                Err(DeviceError::Other(error)) if matches!(action, Action::IssuePin) => {
+                    self.issued_pin = Some(Err(error));
+                    self.next_check = Some(now);
+                }
+                Err(DeviceError::Other(error)) => {
                     if matches!(action, Action::Register) {
                         self.open_store_after_register = false;
                     }
@@ -418,6 +480,7 @@ impl PaidActivation {
                     if matches!(action, Action::ConnectPin) {
                         self.pin_note = Some((true, error));
                     } else {
+                        self.gateway_note = None;
                         self.note = Some(error);
                     }
                 }
@@ -431,7 +494,8 @@ impl PaidActivation {
         if self.device.is_some()
             && self.pending.is_none()
             && self.confirm.is_none()
-            && (focused || awaiting || self.waiting_for_expiry())
+            && (focused || awaiting || self.waiting_for_expiry()
+                || (self.license.eligible && self.license.device_usage.is_some()))
         {
             let should_check = if regained && awaiting {
                 true
@@ -447,6 +511,107 @@ impl PaidActivation {
                 ctx.request_repaint_after(next.saturating_duration_since(now));
             }
         }
+    }
+
+    pub(super) fn dismiss_device_popup(&mut self) {
+        self.device_popup_open = false;
+    }
+
+    #[cfg(windows)]
+    pub(super) fn view_device_usage(&mut self, ui: &mut egui::Ui) {
+        let Some(usage) = self.license.device_usage.filter(|_| self.license.eligible) else {
+            return;
+        };
+        let colors = crate::gui::theme::palette(ui);
+        ui.label(
+            egui::RichText::new(format!(
+                "Подключено {}/{} устройств",
+                usage.active_devices, usage.device_capacity,
+            ))
+            .color(colors.ok),
+        );
+        let may_issue = usage.primary_device || usage.active_devices == 1;
+        let can_issue = may_issue && usage.active_devices < usage.device_capacity;
+        let expand = usage.device_capacity == 1 || (may_issue && !can_issue);
+        let label = if expand {
+            "Расширить лицензию"
+        } else {
+            "Подключить устройство"
+        };
+        let button = ui.add(
+            egui::Button::new("")
+                .small()
+                .fill(colors.soft)
+                .stroke(egui::Stroke::new(1.0, colors.ok))
+                .min_size(egui::vec2(22.0, 24.0)),
+        );
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        let painter = ui.painter();
+        let center = button.rect.center();
+        let plus = egui::Stroke::new(1.5, colors.ok);
+        painter.hline((center.x - 4.0)..=(center.x + 4.0), center.y, plus);
+        painter.vline(center.x, (center.y - 4.0)..=(center.y + 4.0), plus);
+        let inner = (button.rect.left() + 4.0)..=(button.rect.right() - 4.0);
+        painter.hline(
+            inner.clone(),
+            button.rect.top() + 2.0,
+            egui::Stroke::new(1.0, colors.card),
+        );
+        painter.hline(
+            inner,
+            button.rect.bottom() - 2.0,
+            egui::Stroke::new(1.0, colors.ok.gamma_multiply(0.35)),
+        );
+        let button = button
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label);
+        if button.clicked() {
+            if expand {
+                crate::utils::open_url_as_user(STOREFRONT_EXTEND_URL);
+                self.next_check = Some(Instant::now());
+            } else {
+                self.device_popup_open = !self.device_popup_open;
+                if self.device_popup_open && can_issue && !self.busy() {
+                    self.issued_pin = None;
+                    self.launch(Action::IssuePin, ui.ctx());
+                }
+            }
+        }
+        egui::Popup::from_response(&button)
+            .open_bool(&mut self.device_popup_open)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_max_width(300.0);
+                if !may_issue {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Получить код подключения можно на основном или единственном подключённом устройстве либо в");
+                        if ui.link("Витрины").clicked() {
+                            crate::utils::open_url_as_user(STOREFRONT_BASE_URL);
+                        }
+                    });
+                } else {
+                    match &self.issued_pin {
+                        Some(Ok(pin)) if pin.expires_at > now_unix() => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(&pin.code).monospace()).selectable(true));
+                                if ui.button("Копировать").clicked() {
+                                    ui.ctx().copy_text(pin.code.clone());
+                                }
+                            });
+                            ui.label(
+                                "Введите этот код в Настройках AI Unlocker на другом устройстве, \
+                                 чтобы подключить его к вашей лицензии. Код сменяется в полночь по МСК.",
+                            );
+                        }
+                        Some(Ok(_)) => { ui.label("Код истёк. Запросите новый код."); }
+                        Some(Err(error)) => { ui.label(error); }
+                        None if matches!(self.pending, Some((Action::IssuePin, _))) => {
+                            ui.label("Получаем код подключения…");
+                        }
+                        None => { ui.label("Повторите запрос через несколько секунд."); }
+                    }
+                }
+            });
     }
 
     pub(super) fn view_compact(
@@ -480,13 +645,6 @@ impl PaidActivation {
                 } else {
                     self.request_apps(found_paid_apps.to_vec(), ui.ctx());
                 }
-            } else if !self.license.eligible
-                && self.license.reason.is_none()
-                && ui
-                    .add_enabled(idle, egui::Button::new("Авторизовать устройство"))
-                    .clicked()
-            {
-                self.open_storefront(ui.ctx());
             }
             if ui
                 .add_enabled(idle, egui::Button::new("Открыть Витрину"))
@@ -598,6 +756,30 @@ impl PaidActivation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_gateway_shows_executable_path_without_journal_entries() {
+        let ctx = egui::Context::default();
+        let exe = std::env::current_exe().unwrap();
+        let mut activation = PaidActivation::default();
+        for action in [Action::Register, Action::Check, Action::Check] {
+            let (tx, rx) = mpsc::channel();
+            assert!(tx.send(Err(DeviceError::Unreachable)).is_ok());
+            activation.pending = Some((action, rx));
+            activation.tick(&ctx);
+
+            let note = activation.status_message().unwrap();
+            assert!(note.starts_with("Связь с серверами PAID не установлена."));
+            assert_eq!(note.lines().last(), Some(exe.to_string_lossy().as_ref()));
+            assert!(activation.take_logs().is_empty());
+        }
+
+        let (tx, rx) = mpsc::channel();
+        assert!(tx.send(Ok(ResultValue::License(crate::paid::License::default()))).is_ok());
+        activation.pending = Some((Action::Check, rx));
+        activation.tick(&ctx);
+        assert!(activation.status_message().is_none());
+    }
 
     #[test]
     fn registration_status_note_does_not_expose_device_code() {

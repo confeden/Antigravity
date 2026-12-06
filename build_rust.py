@@ -1170,6 +1170,7 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
 # once the quarantine flag is gone (the launcher strips it); the patcher re-signs
 # the files it edits on the Mac itself (G88), so no codesign is needed here.
 MACOS_TARGET = "aarch64-apple-darwin"
+MACOS_INTEL_TARGET = "x86_64-apple-darwin"
 # Asked for, not obtained: zig's linker writes its own floor into LC_BUILD_VERSION
 # (measured minos 13.0 with zig 0.16), so the bundle starts on macOS 13+. Kept so
 # cc-rs builds the C parts (ring) for the same or an older system.
@@ -1180,20 +1181,12 @@ MACOS_CACHE = WSL_CACHE
 LC_CODE_SIGNATURE = 0x1D
 
 
-def macho_is_signed(path):
-    """True when the thin 64-bit Mach-O carries an LC_CODE_SIGNATURE, False when
-    it does not, None when the file is not one. Measured rather than trusted:
-    an unsigned arm64 binary is killed by the kernel before main."""
+def _thin_macho_is_signed(data):
     import struct
-    try:
-        with open(path, "rb") as f:
-            head = f.read(32)
-            if len(head) < 32 or struct.unpack("<I", head[:4])[0] != 0xFEEDFACF:
-                return None
-            ncmds, sizeofcmds = struct.unpack("<II", head[16:24])
-            cmds = f.read(sizeofcmds)
-    except OSError:
+    if len(data) < 32 or struct.unpack("<I", data[:4])[0] != 0xFEEDFACF:
         return None
+    ncmds, sizeofcmds = struct.unpack("<II", data[16:24])
+    cmds = data[32:32 + sizeofcmds]
     off = 0
     for _ in range(ncmds):
         if off + 8 > len(cmds):
@@ -1205,6 +1198,77 @@ def macho_is_signed(path):
             break
         off += size
     return False
+
+
+def _macho_slices(data):
+    """Returns list of thin 64-bit Mach-O slices from a thin or universal binary."""
+    import struct
+    if len(data) < 8:
+        return None
+    be_magic = struct.unpack(">I", data[:4])[0]
+    if be_magic == 0xCAFEBABE:
+        nfat = struct.unpack(">I", data[4:8])[0]
+        if nfat == 0 or 8 + nfat * 20 > len(data):
+            return None
+        slices = []
+        for i in range(nfat):
+            _, _, offset, size, _ = struct.unpack_from(">IIIII", data, 8 + i * 20)
+            if offset + size > len(data):
+                return None
+            slices.append(data[offset:offset + size])
+        return slices
+    if struct.unpack("<I", data[:4])[0] == 0xFEEDFACF:
+        return [data]
+    return None
+
+
+def make_universal_macho(slice_paths, out_path):
+    """Combines thin 64-bit Mach-O binaries into a 16KB-aligned universal Mach-O."""
+    import struct
+    align_bits = 14  # 16384 bytes (Apple Silicon page size)
+    align = 1 << align_bits
+    slices = []
+    for p in slice_paths:
+        with open(p, "rb") as f:
+            d = f.read()
+        if len(d) < 32 or struct.unpack("<I", d[:4])[0] != 0xFEEDFACF:
+            raise ValueError(f"Not a thin 64-bit Mach-O: {p}")
+        _, cputype, cpusubtype = struct.unpack_from("<III", d, 0)
+        slices.append((cputype, cpusubtype, d))
+
+    header_size = 8 + len(slices) * 20
+    offset = ((header_size + align - 1) // align) * align
+    entries = []
+    for cputype, cpusubtype, d in slices:
+        entries.append((cputype, cpusubtype, offset, len(d), align_bits))
+        offset = ((offset + len(d) + align - 1) // align) * align
+
+    with open(out_path, "wb") as f:
+        f.write(struct.pack(">II", 0xCAFEBABE, len(entries)))
+        for cputype, cpusubtype, off, size, ab in entries:
+            f.write(struct.pack(">IIIII", cputype, cpusubtype, off, size, ab))
+        for (_, _, off, _, _), (_, _, d) in zip(entries, slices):
+            pad = off - f.tell()
+            if pad > 0:
+                f.write(b"\x00" * pad)
+            f.write(d)
+
+
+def macho_is_signed(path):
+    """True when the thin or universal 64-bit Mach-O carries LC_CODE_SIGNATURE
+    on every slice, False when any slice lacks it, None when not a Mach-O."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    slices = _macho_slices(data)
+    if not slices:
+        return None
+    results = [_thin_macho_is_signed(s) for s in slices]
+    if any(r is None for r in results):
+        return None
+    return all(results)
 
 
 def write_macos_icns(ico_path, icns_path):
@@ -1284,6 +1348,10 @@ def verify_macos_app_bundle(app_dir, expected_identifier="com.confeden.ai-unlock
     except Exception as e:
         return False, f"ошибка чтения файлов бандла: {e}"
 
+    slices = _macho_slices(data)
+    if not slices:
+        return False, "некорректный заголовок 64-bit Mach-O"
+    data = slices[0]
     if len(data) < 32:
         return False, "Mach-O слишком короткий"
     magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
@@ -1384,9 +1452,12 @@ def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
             'command -v rcodesign >/dev/null || { echo NORCODESIGN; exit 0; }; '
             'rustup target list --installed | grep -qx %s || rustup target add %s >/dev/null 2>&1; '
             'rustup target list --installed | grep -qx %s || { echo NOTARGET; exit 0; }; '
+            'rustup target list --installed | grep -qx %s || rustup target add %s >/dev/null 2>&1; '
+            'rustup target list --installed | grep -qx %s && echo HAS_INTEL=1 || echo HAS_INTEL=0; '
             'S=$(ls -d %s/MacOSX*.sdk 2>/dev/null | sort -V | tail -1); '
             '[ -n "$S" ] && echo "SDK=$S" || echo NOSDK'
-            % (MACOS_TARGET, MACOS_TARGET, MACOS_TARGET, MACOS_SDK_DIR),
+            % (MACOS_TARGET, MACOS_TARGET, MACOS_TARGET,
+               MACOS_INTEL_TARGET, MACOS_INTEL_TARGET, MACOS_INTEL_TARGET, MACOS_SDK_DIR),
         )
         out = probe.stdout or ""
         if "NOZIG" in out:
@@ -1408,7 +1479,9 @@ def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
         sdk = sdk[-1]
         wsl_home_lines = [l.strip()[9:] for l in out.splitlines() if l.strip().startswith("WSL_HOME=")]
         wsl_home = wsl_home_lines[-1] if wsl_home_lines else ""
-        _log(f"[INFO] Сборка macOS-версии в WSL ({distro}, {sdk.rsplit('/', 1)[-1]})...", log_list)
+        has_intel = any(l.strip() == "HAS_INTEL=1" for l in out.splitlines())
+        arch_label = "universal2 (arm64 + x86_64)" if has_intel else "arm64 only"
+        _log(f"[INFO] Сборка macOS-версии ({arch_label}) в WSL ({distro}, {sdk.rsplit('/', 1)[-1]})...", log_list)
 
         # Same shape as the Linux build: cargo's own exit status counts, JSON to a
         # file for the cache prune, only the log's tail comes back.
@@ -1444,6 +1517,24 @@ def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
             return None
 
         binary = "%s/%s/release/ag_unlocker" % (target_dir, MACOS_TARGET)
+        intel_binary = "%s/%s/release/ag_unlocker" % (target_dir, MACOS_INTEL_TARGET)
+        universal_built = False
+        if has_intel:
+            intel_cmd = (
+                '. "$HOME/.cargo/env"; export PATH="$HOME/.local/bin:$PATH"; '
+                'cd "%s" || exit 1; T="%s"; '
+                + WSL_NICE + remap + jobs_env +
+                'export AG_FULL_VERSION="%s" SDKROOT="%s" MACOSX_DEPLOYMENT_TARGET="%s"; '
+                '$_NICE cargo zigbuild --release --bin ag_unlocker --target %s --target-dir "$T" %s '
+                '>"$T/messages-macos-x64.json" 2>"$T/build-macos-x64.log"; rc=$?; '
+                'if [ $rc -ne 0 ]; then tail -n 30 "$T/build-macos-x64.log"; fi; exit $rc'
+            ) % (repo_wsl, MACOS_CACHE, version, sdk, MACOS_DEPLOYMENT_TARGET, MACOS_INTEL_TARGET, CARGO_JSON)
+            intel_res = _wsl_run(distro, intel_cmd, capture=True)
+            if intel_res.returncode == 0:
+                universal_built = True
+            else:
+                _log("[WARNING] Intel (x86_64) macOS-сборка не удалась — собираю только arm64.", log_list)
+
         name = f"AG_{version}_macos"
         bundle = os.path.join(output_dir, name)
         if os.path.exists(bundle):
@@ -1453,11 +1544,24 @@ def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
         macos_dir = os.path.join(contents_dir, "MacOS")
         os.makedirs(macos_dir, exist_ok=True)
         shipped = os.path.join(macos_dir, "ag_unlocker")
-        copied = _wsl_run(distro, 'cp "%s" "%s"' % (binary, _win_to_wsl_path(shipped)))
-        if copied.returncode != 0:
-            _log(f"[WARNING] Mach-O не скопирован в бандл: {(copied.stdout or '').strip()}", log_list)
-            shutil.rmtree(bundle, ignore_errors=True)
-            return None
+        if universal_built:
+            arm_tmp = shipped + ".arm64"
+            x64_tmp = shipped + ".x86_64"
+            c1 = _wsl_run(distro, 'cp "%s" "%s"' % (binary, _win_to_wsl_path(arm_tmp)))
+            c2 = _wsl_run(distro, 'cp "%s" "%s"' % (intel_binary, _win_to_wsl_path(x64_tmp)))
+            if c1.returncode == 0 and c2.returncode == 0:
+                make_universal_macho([arm_tmp, x64_tmp], shipped)
+                os.remove(arm_tmp)
+                os.remove(x64_tmp)
+            else:
+                shutil.rmtree(bundle, ignore_errors=True)
+                return None
+        else:
+            copied = _wsl_run(distro, 'cp "%s" "%s"' % (binary, _win_to_wsl_path(shipped)))
+            if copied.returncode != 0:
+                _log(f"[WARNING] Mach-O не скопирован в бандл: {(copied.stdout or '').strip()}", log_list)
+                shutil.rmtree(bundle, ignore_errors=True)
+                return None
         signed = macho_is_signed(shipped)
         if not signed:
             _log("[WARNING] macOS-бинарник %s - на arm64 он не запустится; бандл не собран."
@@ -1473,7 +1577,7 @@ def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
             "CFBundleExecutable": "ag_unlocker",
             "CFBundleIdentifier": "com.confeden.ai-unlocker",
             "CFBundlePackageType": "APPL",
-            "LSMinimumSystemVersion": "13.0",
+            "LSMinimumSystemVersion": "11.0",
             "CFBundleShortVersionString": f"{major}.{minor}.{patch}",
             "CFBundleVersion": f"{major}.{minor}.{int(patch) * 100 + int((build or ['0'])[0])}",
             "NSHighResolutionCapable": True,
