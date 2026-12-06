@@ -71,6 +71,10 @@ fn token_for(seed: &str, sep: &str, version: &str) -> String {
 }
 
 fn main() {
+    if env::var("TARGET").as_deref() == Ok("x86_64-apple-darwin") {
+        // Leave room for LC_CODE_SIGNATURE when the Universal 2 bundle is signed.
+        println!("cargo:rustc-link-arg-bin=ag_unlocker=-Wl,-headerpad,0x1000");
+    }
     println!("cargo:rerun-if-changed=src/canary.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=AG_FULL_VERSION");

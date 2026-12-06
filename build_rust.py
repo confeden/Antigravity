@@ -1324,9 +1324,7 @@ def write_macos_icns(ico_path, icns_path):
 
 def verify_macos_app_bundle(app_dir, expected_identifier="com.confeden.ai-unlocker"):
     """Verifies that `app_dir` is a properly sealed ad-hoc .app bundle."""
-    import hashlib
     import plistlib
-    import struct
 
     contents = os.path.join(app_dir, "Contents")
     info_path = os.path.join(contents, "Info.plist")
@@ -1354,7 +1352,17 @@ def verify_macos_app_bundle(app_dir, expected_identifier="com.confeden.ai-unlock
     slices = _macho_slices(data)
     if not slices:
         return False, "некорректный заголовок 64-bit Mach-O"
-    data = slices[0]
+    for index, thin in enumerate(slices, start=1):
+        ok, reason = _verify_macos_slice(thin, expected_identifier, info_bytes, res_bytes)
+        if not ok:
+            return False, f"архитектура {index}: {reason}"
+    return True, "ad-hoc bundle signature ok"
+
+
+def _verify_macos_slice(data, expected_identifier, info_bytes, res_bytes):
+    import hashlib
+    import struct
+
     if len(data) < 32:
         return False, "Mach-O слишком короткий"
     magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
@@ -1432,7 +1440,7 @@ def verify_macos_app_bundle(app_dir, expected_identifier="com.confeden.ai-unlock
         return False, "хэш Info.plist не совпадает со special slot -1"
     if slot_3 != hashlib.sha256(res_bytes).digest():
         return False, "хэш CodeResources не совпадает со special slot -3"
-    return True, "ad-hoc bundle signature ok"
+    return True, ""
 
 
 def build_macos_bundle(version, output_dir, distro=None, jobs=None, defer_prune=False, log_list=None, timings=None):
