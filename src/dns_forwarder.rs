@@ -184,7 +184,7 @@ pub const LISTEN_PORT: u16 = 53;
 /// 67 = Allow a PAID CONNECT reply to arrive after the gateway's Store retries and destination dial.
 /// 68 = Stop existing group proxy tunnels when FREE is switched off.
 /// 69 = Multi-node PAID failover, RU1 load-ranked directory, and sticky route pinning.
-pub const RELAY_VERSION: u32 = 69;
+pub const RELAY_VERSION: u32 = 71;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

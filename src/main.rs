@@ -636,6 +636,19 @@ pub fn install_label(install: &Path) -> &'static str {
 }
 
 fn main() {
+    #[cfg(debug_assertions)]
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--check-paid-gateways") {
+        utils::attach_parent_console();
+        let dns_only = env::args_os().nth(2).is_some_and(|arg| arg == "--dns-only");
+        match paid::diagnostic_gateway_hosts(dns_only) {
+            Some(hosts) => println!("{}", hosts.join("\n")),
+            None => {
+                eprintln!("Не удалось получить список шлюзов PAID из DNS");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     #[cfg(not(windows))]
     unix_update::finish_if_requested();
     #[cfg(windows)]

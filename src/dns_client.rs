@@ -83,6 +83,10 @@ mod sys {
 }
 
 pub fn build_query(name: &str, id: u16) -> Vec<u8> {
+    build_query_for_type(name, id, 1)
+}
+
+pub(crate) fn build_query_for_type(name: &str, id: u16, qtype: u16) -> Vec<u8> {
     let mut q = Vec::with_capacity(name.len() + 18);
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&[0x01, 0x00]); // standard query, recursion desired
@@ -94,9 +98,44 @@ pub fn build_query(name: &str, id: u16) -> Vec<u8> {
         q.extend_from_slice(&label.as_bytes()[..len]);
     }
     q.push(0);
-    q.extend_from_slice(&[0x00, 0x01]); // A
+    q.extend_from_slice(&qtype.to_be_bytes());
     q.extend_from_slice(&[0x00, 0x01]); // IN
     q
+}
+
+/// Reads single-string IN TXT answers for the exact question. A compressed
+/// answer owner may point to the question name at offset 12.
+pub(crate) fn answer_txt<'a>(query: &[u8], reply: &'a [u8]) -> Option<Vec<(&'a str, u32)>> {
+    let question_end = skip_name(query, 12)? + 4;
+    let flags = u16::from_be_bytes(reply.get(2..4)?.try_into().ok()?);
+    if flags & 0xfa0f != 0x8000
+        || reply.get(..2)? != query.get(..2)?
+        || reply.get(4..6)? != [0, 1]
+        || reply.get(12..question_end)? != query.get(12..question_end)?
+    {
+        return None;
+    }
+    let count = u16::from_be_bytes(reply.get(6..8)?.try_into().ok()?);
+    let mut cursor = question_end;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let name_end = skip_name(reply, cursor)?;
+        let owner = reply.get(cursor..name_end)?;
+        let header = reply.get(name_end..name_end + 10)?;
+        let ttl = u32::from_be_bytes(header[4..8].try_into().ok()?);
+        let end = name_end + 10 + usize::from(u16::from_be_bytes([header[8], header[9]]));
+        let data = reply.get(name_end + 10..end)?;
+        cursor = end;
+        if header[..4] == [0, 16, 0, 1]
+            && (owner == [0xc0, 12] || owner == query.get(12..question_end - 4)?)
+        {
+            let (&len, content) = data.split_first()?;
+            if usize::from(len) == content.len() {
+                out.push((std::str::from_utf8(content).ok()?, ttl));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Steps over a name without expanding it. Names are variable length and may end
