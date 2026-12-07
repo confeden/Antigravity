@@ -234,7 +234,7 @@ fn resolve_launch_proxy_env(
     None
 }
 
-fn configure_launch_proxy_env(cmd: &mut Command) {
+pub(crate) fn configure_launch_proxy_env(cmd: &mut Command) {
     let paid_active = crate::paid::is_app_active(crate::paid::PaidApp::AntigravityDesktop);
     let paid_port = crate::proxy::paid_port();
     let free_wanted = crate::settings::free_bypass_wanted();

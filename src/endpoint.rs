@@ -736,9 +736,14 @@ fn session_manager_proxy(ours: &str) -> Option<ForeignProxy> {
 /// user's profile. Product folders are matched by prefix, so a rebranded build
 /// and the Desktop app - which ships no loose `product.json` for
 /// `ide_settings_path` to read - are both covered.
-fn antigravity_proxy_setting(ours: &str) -> Option<ForeignProxy> {
-    let root = profile_root()?;
-    let entries = fs::read_dir(&root).ok()?;
+pub(crate) fn antigravity_settings_paths() -> Vec<PathBuf> {
+    let Some(root) = profile_root() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
     for entry in entries.flatten().take(64) {
         let name = entry.file_name();
         if !name
@@ -749,6 +754,15 @@ fn antigravity_proxy_setting(ours: &str) -> Option<ForeignProxy> {
             continue;
         }
         let path = entry.path().join("User").join("settings.json");
+        if path.is_file() {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn antigravity_proxy_setting(ours: &str) -> Option<ForeignProxy> {
+    for path in antigravity_settings_paths() {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
@@ -824,12 +838,7 @@ fn profile_root() -> Option<PathBuf> {
 /// proxy *after* being patched would silently keep going through ours. Menu 1
 /// catches that only if they run it again; this runs at every relay start, which
 /// is every boot, so at worst they are back on their own proxy after a restart.
-pub fn ensure_proxy_env(ours: &str) -> Result<Outcome, String> {
-    if foreign_proxy(ours).is_some() {
-        // Theirs, not ours - and ours would win over it, so it has to go.
-        remove_proxy(ours, "")?;
-        return Ok(Outcome::AlreadySet);
-    }
+fn set_our_proxy_env(ours: &str) -> Result<Outcome, String> {
     if current_env(PROXY_ENV_VAR).is_some_and(|v| is_our_proxy_value(&v, ours)) {
         // Still ours and still current - but an old user-wide pair may be sitting
         // beside it, and this path is the one a rebooted machine takes.
@@ -839,6 +848,21 @@ pub fn ensure_proxy_env(ours: &str) -> Result<Outcome, String> {
         };
     }
     apply_proxy(ours, "")
+}
+
+pub fn ensure_proxy_env(ours: &str) -> Result<Outcome, String> {
+    if foreign_proxy(ours).is_some() {
+        // Theirs, not ours - and ours would win over it, so it has to go.
+        remove_proxy(ours, "")?;
+        return Ok(Outcome::AlreadySet);
+    }
+    set_our_proxy_env(ours)
+}
+
+/// Ensures `PROXY_ENV_VAR` points to the active PAID listener even if a foreign
+/// `HTTPS_PROXY` or `http.proxy` exists on the machine (which WFP would block anyway).
+pub fn ensure_paid_proxy_env(ours: &str) -> Result<Outcome, String> {
+    set_our_proxy_env(ours)
 }
 
 /// Takes our proxy variable off. `Ok(true)` when there was one and it was
@@ -853,6 +877,16 @@ pub fn remove_proxy_if_ours(url: &str, ca_path: &str) -> Result<bool, String> {
         return remove_legacy_proxy_env(url);
     }
     remove_proxy(url, ca_path).map(|()| true)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn current_user_env(name: &str) -> Option<String> {
+    current_env_in(name, "User")
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn set_user_env(name: &str, value: Option<&str>) -> Result<(), String> {
+    set_env(name, value)
 }
 
 #[cfg(target_os = "windows")]

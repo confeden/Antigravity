@@ -874,10 +874,12 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
     let mut drops = 0usize;
     let mut dropped_ago: Option<Duration> = None;
     let mut dropped_host: Option<String> = None;
+    let mut direct_blocked_10013 = 0usize;
     for (path, t) in hits {
         let file = path
             .file_name()
             .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        direct_blocked_10013 += t.direct_blocked_10013;
         if t.account_location > 0 {
             log_proxy(&format!(
                 "{} — проверьте подписку AI Plus/Pro/Ultra на one.google.com (x{} в {})",
@@ -950,6 +952,38 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
             dropped_host.as_deref(),
             answer.is_some_and(|a| a > d),
         );
+    }
+    if direct_blocked_10013 > 0 && crate::paid::antigravity_enabled() {
+        on_direct_blocked_10013(direct_blocked_10013);
+    }
+}
+
+fn on_direct_blocked_10013(count: usize) {
+    static LAST_REPAIR: Mutex<Option<Instant>> = Mutex::new(None);
+    let due = LAST_REPAIR
+        .lock()
+        .map(|mut guard| {
+            let due = guard.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+            if due {
+                *guard = Some(Instant::now());
+            }
+            due
+        })
+        .unwrap_or(false);
+    if !due {
+        return;
+    }
+    log_proxy(&format!(
+        "Antigravity пытается выйти в сеть мимо PAID (блокировка WFP 10013, x{count}) — проверяю настройки и прокси"
+    ));
+    #[cfg(windows)]
+    match crate::paid_windows::repair_antigravity_paid_state() {
+        Ok(notes) => {
+            for note in notes {
+                log_proxy(&format!("автопочинка PAID: {note}"));
+            }
+        }
+        Err(err) => log_proxy(&format!("автопочинка PAID не удалась: {err}")),
     }
 }
 
@@ -1398,6 +1432,7 @@ fn spawn_proxy_env_maintainer() {
             Err(e) => log_proxy(&format!("прежняя HTTPS_PROXY не снята: {}", e)),
         }
         let mut waiting_said = false;
+        let mut preflight_port: Option<u16> = None;
         loop {
             if crate::paid::antigravity_env_paid() {
                 let Some(port) = proxy::wait_for_our_paid_listener(PROXY_START_BUDGET) else {
@@ -1411,8 +1446,17 @@ fn spawn_proxy_env_maintainer() {
                     continue;
                 };
                 waiting_said = false;
+                if preflight_port != Some(port) {
+                    preflight_port = Some(port);
+                    #[cfg(windows)]
+                    if let Ok(notes) = crate::paid_windows::preflight_sync(port) {
+                        for note in notes {
+                            log_proxy(&format!("предполётная проверка PAID: {note}"));
+                        }
+                    }
+                }
                 let url = proxy::url_at(port);
-                match crate::endpoint::ensure_proxy_env(&url) {
+                match crate::endpoint::ensure_paid_proxy_env(&url) {
                     Ok(crate::endpoint::Outcome::Applied) => {
                         log_proxy(&format!("{} указывает на локальный прокси PAID", var))
                     }
@@ -1423,6 +1467,17 @@ fn spawn_proxy_env_maintainer() {
                 continue;
             }
             if crate::paid::antigravity_enabled() {
+                if preflight_port.is_none() {
+                    if let Some(port) = proxy::wait_for_our_paid_listener(PROXY_START_BUDGET) {
+                        preflight_port = Some(port);
+                        #[cfg(windows)]
+                        if let Ok(notes) = crate::paid_windows::preflight_sync(port) {
+                            for note in notes {
+                                log_proxy(&format!("предполётная проверка PAID: {note}"));
+                            }
+                        }
+                    }
+                }
                 if crate::endpoint::proxy_env_is_ours() {
                     match crate::endpoint::remove_proxy(&proxy::proxy_url(), "") {
                         Ok(()) => log_proxy(&format!(
@@ -1435,6 +1490,7 @@ fn spawn_proxy_env_maintainer() {
                 thread::sleep(proxy::REBIND_EVERY);
                 continue;
             }
+            preflight_port = None;
             // The port that answered is the one named: the proxy may have moved
             // while this waited (P26), and only our own listener counts - not a
             // program of someone else's answering on the default port.

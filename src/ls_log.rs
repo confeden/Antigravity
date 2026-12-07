@@ -185,17 +185,25 @@ pub struct Tally {
     pub drops: usize,
     pub dropped_ago: Option<Duration>,
     pub dropped_host: Option<String>,
+    /// Direct socket attempts blocked by Windows WFP (error 10013 / WSAEACCES).
+    pub direct_blocked_10013: usize,
+    pub direct_blocked_ago: Option<Duration>,
 }
 
 impl Tally {
     pub fn is_empty(&self) -> bool {
-        self.refusals == 0 && self.account_location == 0 && self.answers == 0 && self.drops == 0
+        self.refusals == 0
+            && self.account_location == 0
+            && self.answers == 0
+            && self.drops == 0
+            && self.direct_blocked_10013 == 0
     }
 
     fn add(&mut self, other: Tally) {
         self.refusals += other.refusals;
         self.answers += other.answers;
         self.drops += other.drops;
+        self.direct_blocked_10013 += other.direct_blocked_10013;
         if other.dropped_ago.is_some()
             && newer(self.dropped_ago, other.dropped_ago) == other.dropped_ago
         {
@@ -204,6 +212,7 @@ impl Tally {
             self.dropped_host = other.dropped_host.clone();
         }
         self.dropped_ago = newer(self.dropped_ago, other.dropped_ago);
+        self.direct_blocked_ago = newer(self.direct_blocked_ago, other.direct_blocked_ago);
         // The host goes with whichever event is newer - an unplaceable one
         // (no age) never displaces a placed one.
         if other.refused_ago.is_some()
@@ -349,7 +358,8 @@ fn tally(
         }
         let answered = is_answer(line);
         let dropped = is_stream_drop(line);
-        if refusals == 0 && !answered && !dropped {
+        let direct_blocked = is_direct_blocked_10013(line);
+        if refusals == 0 && !answered && !dropped && !direct_blocked {
             continue;
         }
         let ago = now.and_then(|now| {
@@ -382,6 +392,13 @@ fn tally(
                 ..Tally::default()
             });
         }
+        if direct_blocked {
+            out.add(Tally {
+                direct_blocked_10013: 1,
+                direct_blocked_ago: ago,
+                ..Tally::default()
+            });
+        }
     }
     out
 }
@@ -398,6 +415,24 @@ fn url_host(line: &[u8]) -> Option<String> {
         .unwrap_or(rest.len());
     let host = String::from_utf8_lossy(&rest[..end]).to_ascii_lowercase();
     crate::proxy::is_gate_host(&host).then_some(host)
+}
+
+/// Whether a line is a direct `dial tcp` rejected locally by Windows WFP (WSAEACCES / 10013).
+fn is_direct_blocked_10013(line: &[u8]) -> bool {
+    if !contains_ci(line, b"dial tcp ") || contains_ci(line, b"proxyconnect") {
+        return false;
+    }
+    const MARKERS_10013: &[&str] = &[
+        "forbidden by its access permissions",
+        "запрещенным правами доступа",
+        "запрещённым правами доступа",
+        "попытка доступа к сокету",
+        "10013",
+    ];
+    contains_ci(line, b"connectex:")
+        && MARKERS_10013
+            .iter()
+            .any(|needle| contains_ci(line, needle.as_bytes()))
 }
 
 /// Whether a line is one failed generation attempt the connection died under.
@@ -642,6 +677,8 @@ pub struct History {
     /// `horizon`: the newest and how many. The report's 12 h line; `overloaded`
     /// is the ten-minute one the card is drawn from.
     pub server_errors: Option<Sighting>,
+    /// Direct socket blocked locally by Windows WFP (error 10013) inside `recent`.
+    pub direct_blocked_10013: Option<Sighting>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -728,6 +765,7 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             ) || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
             let account_location = is_account_location_error(line.as_bytes());
+            let direct_blocked = is_direct_blocked_10013(line.as_bytes());
             if refusals == 0
                 && !answered
                 && !dropped
@@ -735,6 +773,7 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
                 && !server_error
                 && !unauthorized
                 && !account_location
+                && !direct_blocked
             {
                 continue;
             }
@@ -786,6 +825,9 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             }
             if dropped {
                 bump(&mut out.dropped, ago, 1);
+            }
+            if direct_blocked && ago <= recent {
+                bump(&mut out.direct_blocked_10013, ago, 1);
             }
         }
         if let Some(v) = newest_verification(&text, now, horizon) {
@@ -1854,5 +1896,15 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             overload_model(b"UNAVAILABLE (code 503): The service is currently unavailable."),
             ""
         );
+    }
+
+    #[test]
+    fn direct_dial_wfp_10013_is_detected_without_proxyconnect() {
+        let en = br#"Post "https://oauth2.googleapis.com/token": dial tcp 209.85.233.95:443: connectex: An attempt was made to access a socket in a way forbidden by its access permissions."#;
+        let ru = "dial tcp 142.250.74.10:443: connectex: Сделана попытка доступа к сокету методом, запрещенным правами доступа.".as_bytes();
+        let via_proxy = br#"proxyconnect tcp: dial tcp 127.0.0.1:53130: connectex: An attempt was made to access a socket in a way forbidden by its access permissions."#;
+        assert!(is_direct_blocked_10013(en));
+        assert!(is_direct_blocked_10013(ru));
+        assert!(!is_direct_blocked_10013(via_proxy));
     }
 }

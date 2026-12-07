@@ -54,6 +54,8 @@ pub enum Action {
     /// Open Google's verification page (`Facts::verify`) in the browser.
     Verify,
     GoogleOne,
+    /// Repair PAID Antigravity configuration and restart stale Antigravity windows.
+    FixPaidRestart,
 }
 
 impl Action {
@@ -64,6 +66,7 @@ impl Action {
             Action::Repair => "Починить",
             Action::Verify => "Пройти верификацию в браузере",
             Action::GoogleOne => GOOGLE_ONE_LABEL,
+            Action::FixPaidRestart => "Исправить и перезапустить",
         }
     }
 }
@@ -158,6 +161,8 @@ pub struct Facts {
     pub paid_antigravity: bool,
     /// Running PAID apps that were started without the PAID proxy env var.
     pub paid_restart_needed: Vec<String>,
+    /// Newest direct-dial socket block (WFP error 10013) while PAID is active.
+    pub direct_blocked_10013: Option<Duration>,
 }
 
 /// One 401 can be a token refreshed a moment late; a credential Google stopped
@@ -276,6 +281,7 @@ impl Facts {
             free_active: matches!(s.group_proxy, crate::ops::State::On),
             paid_antigravity,
             paid_restart_needed: s.paid_restart_needed.clone(),
+            direct_blocked_10013: gate.direct_blocked_10013.map(|d| aged(d.ago)),
         }
     }
 }
@@ -683,12 +689,36 @@ pub fn headline(f: &Facts) -> Headline {
 
     if !f.paid_restart_needed.is_empty() {
         let apps = f.paid_restart_needed.join(", ");
+        let has_ag = f
+            .paid_restart_needed
+            .iter()
+            .any(|name| name.starts_with("Antigravity"));
+        let action = has_ag.then_some(Action::FixPaidRestart);
         return Headline {
             tone: Tone::Action,
             title: format!("Требуется перезапуск {apps}"),
-            detail: format!("Требуется перезапуск {apps} для активации режима PAID."),
-            action: None,
+            detail: format!(
+                "Требуется перезапуск {apps} для активации режима PAID (иначе системный фильтр блокирует сеть с ошибкой 10013)."
+            ),
+            action,
         };
+    }
+
+    if f.paid_antigravity {
+        if let Some(ago) = f
+            .direct_blocked_10013
+            .filter(|ago| *ago <= crate::gate::RECENT && unanswered(*ago))
+        {
+            return Headline {
+                tone: Tone::Action,
+                title: "Соединение Antigravity заблокировано без PAID (10013)".into(),
+                detail: format!(
+                    "Antigravity обратился напрямую мимо прокси PAID ({}) — системный фильтр заблокировал сокет (ошибка 10013 / access permissions). Нажмите кнопку ниже, чтобы восстановить настройки и перезапустить Antigravity.",
+                    ago_text(ago)
+                ),
+                action: Some(Action::FixPaidRestart),
+            };
+        }
     }
 
     if let Some(ago) = f
@@ -1762,5 +1792,19 @@ mod tests {
 
         let f_clear = working();
         assert_eq!(headline(&f_clear).tone, Tone::Wait);
+        assert_eq!(h1.action, Some(Action::FixPaidRestart));
+
+        let f_10013 = Facts {
+            paid_antigravity: true,
+            direct_blocked_10013: Some(secs(30)),
+            ..working()
+        };
+        let h_10013 = headline(&f_10013);
+        assert_eq!(h_10013.tone, Tone::Action);
+        assert_eq!(
+            h_10013.title,
+            "Соединение Antigravity заблокировано без PAID (10013)"
+        );
+        assert_eq!(h_10013.action, Some(Action::FixPaidRestart));
     }
 }

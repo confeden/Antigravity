@@ -105,11 +105,69 @@ pub fn run_forever() {
 }
 
 #[cfg(windows)]
-fn repair_paid_bootstrap(install: &Path) {
-    if crate::paid::is_app_active(crate::paid::PaidApp::AntigravityIde) {
-        if let Err(error) = crate::paid_windows::repair_bootstrap(install) {
-            log(&format!("Paid IDE startup settings: {error}"));
+fn repair_paid_bootstrap(install: &Path, ide_restarted_at: &mut HashMap<PathBuf, Instant>) {
+    if !crate::paid::is_app_active(crate::paid::PaidApp::AntigravityIde) {
+        return;
+    }
+    match crate::paid_windows::repair_bootstrap(install) {
+        Ok(false) => {}
+        Ok(true) => {
+            log(&format!(
+                "Paid IDE startup settings restored: {}",
+                show(install)
+            ));
+            let exe = ["Antigravity IDE.exe", "Antigravity.exe"]
+                .into_iter()
+                .map(|name| install.join(name))
+                .find(|p| p.is_file());
+            let Some(exe) = exe else {
+                return;
+            };
+            if ide_restarted_at
+                .get(install)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+            let paid_port = crate::proxy::paid_port();
+            let unproxied_running = crate::stale_env::running_processes_with_env()
+                .into_iter()
+                .any(|(_, _, p, block)| {
+                    p.as_deref().is_some_and(|p| p.starts_with(install))
+                        && !crate::paid_windows::env_points_to_port(
+                            crate::stale_env::block_var_value(
+                                &block,
+                                crate::endpoint::PROXY_ENV_VAR,
+                            )
+                            .as_deref(),
+                            paid_port,
+                        )
+                });
+            if unproxied_running {
+                ide_restarted_at.insert(install.to_path_buf(), Instant::now());
+                log(&format!(
+                    "Antigravity IDE перезапускается после обновления для включения PAID: {}",
+                    show(&exe)
+                ));
+                patch_binary::quit_app(&exe);
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    let still = crate::stale_env::running_processes_with_env()
+                        .into_iter()
+                        .any(|(_, _, p, _)| p.as_deref().is_some_and(|p| p.starts_with(install)));
+                    if !still {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+                let _ = crate::paid_windows::repair_bootstrap(install);
+                match patch_binary::launch_app(&exe) {
+                    Ok(()) => log(&format!("Antigravity IDE запущен снова: {}", show(&exe))),
+                    Err(e) => log(&format!("Antigravity IDE не удалось перезапустить: {e}")),
+                }
+            }
         }
+        Err(error) => log(&format!("Paid IDE startup settings: {error}")),
     }
 }
 
@@ -158,6 +216,8 @@ fn run() {
     let mut chatgpt_guard = crate::paid_windows::ChatGptLaunchGuard::default();
     #[cfg(windows)]
     let mut chatgpt_guard_at: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut ide_restarted_at: HashMap<PathBuf, Instant> = HashMap::new();
 
     loop {
         // An update being installed is the one moment a poll every two seconds
@@ -190,13 +250,15 @@ fn run() {
                 installs = discover();
                 updaters = updater_dirs();
             }
-            if !updater_active && auto_patch_wanted {
+            if !updater_active {
                 for inst in &installs {
-                    for target in targets(inst) {
-                        inspect(&target, states.entry(target.clone()).or_default());
+                    if auto_patch_wanted {
+                        for target in targets(inst) {
+                            inspect(&target, states.entry(target.clone()).or_default());
+                        }
                     }
                     #[cfg(windows)]
-                    repair_paid_bootstrap(inst);
+                    repair_paid_bootstrap(inst, &mut ide_restarted_at);
                 }
             }
             thread::sleep(FAST_POLL);
@@ -233,14 +295,16 @@ fn run() {
         // update and put the patch straight back (G38). Not `client_patch`
         // either - that is false on every machine that has not patched *yet*,
         // which is the fresh install this is also for (D27).
-        if auto_patch_wanted {
+        if auto_patch_wanted || crate::paid::is_app_active(crate::paid::PaidApp::AntigravityIde) {
             for inst in &installs {
-                for target in targets(inst) {
-                    inspect(&target, states.entry(target.clone()).or_default());
+                if auto_patch_wanted {
+                    for target in targets(inst) {
+                        inspect(&target, states.entry(target.clone()).or_default());
+                    }
                 }
                 #[cfg(windows)]
-                if unlock_subticks == 0 {
-                    repair_paid_bootstrap(inst);
+                if unlock_subticks == 0 && !updater_active {
+                    repair_paid_bootstrap(inst, &mut ide_restarted_at);
                 }
             }
         }

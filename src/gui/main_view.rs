@@ -1131,6 +1131,7 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
         Some(Action::GoogleOne) => {
             crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
         }
+        Some(Action::FixPaidRestart) => app.worker.send(Cmd::FixPaidRestart),
         None => {}
     }
     if copy {
@@ -1733,7 +1734,7 @@ fn paid_group_section(
                 });
             });
             if item.app == crate::paid::PaidApp::ChatGptDesktop && item.active {
-                widgets::hint(ui, "Запуск через меню «Пуск» → «ChatGPT (PAID)». Для дополнительных версий есть ярлыки с именем пакета.");
+                widgets::hint(ui, "Запуск через меню «Пуск» → «ChatGPT (PAID)».");
             }
         });
     }

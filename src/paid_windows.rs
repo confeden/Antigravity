@@ -199,21 +199,22 @@ fn install_bootstrap(entry: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", entry.display()))
 }
 
-pub(crate) fn repair_bootstrap(install: &Path) -> Result<(), String> {
+pub(crate) fn repair_bootstrap(install: &Path) -> Result<bool, String> {
     use std::io::Read;
     let Some(ide) = ide(install) else {
-        return Ok(());
+        return Ok(false);
     };
     let mut head = vec![0; BOOTSTRAP.len()];
     let mut file = fs::File::open(&ide.entry).map_err(|error| error.to_string())?;
     match file.read_exact(&mut head) {
-        Ok(()) if head == BOOTSTRAP.as_bytes() => return Ok(()),
+        Ok(()) if head == BOOTSTRAP.as_bytes() => return Ok(false),
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
         Err(error) => return Err(error.to_string()),
     }
     drop(file);
-    install_bootstrap(&ide.entry)
+    install_bootstrap(&ide.entry)?;
+    Ok(true)
 }
 
 pub fn discover_apps(installs: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
@@ -1220,6 +1221,13 @@ fn apps_needing_restart_from(
         let https_proxy =
             crate::stale_env::block_var_value(block, crate::endpoint::LEGACY_PROXY_ENV_VAR);
 
+        if active.contains(&PaidApp::AntigravityIde)
+            && image.eq_ignore_ascii_case("Antigravity IDE.exe")
+            && !env_points_to_port(ag_proxy.as_deref(), paid_port)
+        {
+            mark(PaidApp::AntigravityIde, image, &path_str);
+        }
+
         if active.contains(&PaidApp::AntigravityDesktop)
             && path.as_deref().is_some_and(is_desktop_language_server)
             && !env_points_to_port(ag_proxy.as_deref(), paid_port)
@@ -1389,6 +1397,149 @@ fn disable_claude_code() -> Result<(), String> {
         return Ok(());
     };
     disable_claude_code_at(&path, &claude_backup_path())
+}
+
+fn ag_proxy_backup_path() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("paid-ag-proxy-backup.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq)]
+#[serde(default)]
+struct AntigravityProxyBackup {
+    user_https_proxy: Option<String>,
+    settings_http_proxies: Vec<(String, String)>,
+}
+
+fn backup_and_clear_antigravity_foreign_proxy_at<FRead, FWrite>(
+    backup_path: &Path,
+    settings_paths: &[PathBuf],
+    read_user_https: FRead,
+    mut set_user_https: FWrite,
+) -> Result<Vec<String>, String>
+where
+    FRead: FnOnce() -> Option<String>,
+    FWrite: FnMut(Option<&str>) -> Result<(), String>,
+{
+    let mut notes = Vec::new();
+    let mut backup: AntigravityProxyBackup = match fs::read_to_string(backup_path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => AntigravityProxyBackup::default(),
+        Err(err) => return Err(err.to_string()),
+    };
+    let mut backup_dirty = false;
+
+    if let Some(val) = read_user_https().filter(|v| !v.trim().is_empty()) {
+        let is_ours = crate::proxy::all_our_urls()
+            .iter()
+            .any(|candidate| val.trim().trim_end_matches('/').eq_ignore_ascii_case(candidate));
+        if !is_ours && backup.user_https_proxy.is_none() {
+            backup.user_https_proxy = Some(val.clone());
+            backup_dirty = true;
+        }
+        set_user_https(None)?;
+        notes.push(format!(
+            "временно снята системная HTTPS_PROXY ({}) на время PAID",
+            val.trim()
+        ));
+    }
+
+    for path in settings_paths {
+        let Ok(original) = crate::paid_ide_hub::read(path) else {
+            continue;
+        };
+        let Ok((root, object)) = crate::paid_ide_hub::parse(&original) else {
+            continue;
+        };
+        let Some(prop) = object.get("http.proxy") else {
+            continue;
+        };
+        let prev = prop
+            .value()
+            .and_then(|v| serde_json::from_str::<serde_json::Value>(&v.to_string()).ok())
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if prev.trim().is_empty() {
+            continue;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        if !backup
+            .settings_http_proxies
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&path_str))
+        {
+            backup.settings_http_proxies.push((path_str.clone(), prev.clone()));
+            backup_dirty = true;
+        }
+        prop.remove();
+        crate::paid_ide_hub::write(path, &original, &root)?;
+        notes.push(format!(
+            "временно убран конфликтующий http.proxy ({prev}) из {}",
+            crate::utils::mask_path(&path_str)
+        ));
+    }
+
+    if backup_dirty {
+        if let Some(parent) = backup_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let encoded = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
+        crate::patch_ide::write_atomic(backup_path, &encoded).map_err(|e| e.to_string())?;
+    }
+    Ok(notes)
+}
+
+fn restore_antigravity_foreign_proxy_at<FRead, FWrite>(
+    backup_path: &Path,
+    read_user_https: FRead,
+    mut set_user_https: FWrite,
+) -> Result<(), String>
+where
+    FRead: FnOnce() -> Option<String>,
+    FWrite: FnMut(Option<&str>) -> Result<(), String>,
+{
+    let raw = match fs::read_to_string(backup_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let backup: AntigravityProxyBackup =
+        serde_json::from_str(&raw).map_err(|e| format!("Резервная копия http.proxy: {e}"))?;
+    for (path_str, prev) in &backup.settings_http_proxies {
+        let path = Path::new(path_str);
+        if !path.is_file() {
+            continue;
+        }
+        let original = crate::paid_ide_hub::read(path)?;
+        let (root, object) = crate::paid_ide_hub::parse(&original)?;
+        if object.get("http.proxy").is_none() {
+            object.append("http.proxy", jsonc_parser::json!(prev.clone()));
+            crate::paid_ide_hub::write(path, &original, &root)?;
+        }
+    }
+    if let Some(prev) = &backup.user_https_proxy {
+        if read_user_https().is_none_or(|v| v.trim().is_empty()) {
+            set_user_https(Some(prev))?;
+        }
+    }
+    fs::remove_file(backup_path).map_err(|e| e.to_string())
+}
+
+fn backup_and_clear_antigravity_foreign_proxy() -> Result<Vec<String>, String> {
+    let paths = crate::endpoint::antigravity_settings_paths();
+    backup_and_clear_antigravity_foreign_proxy_at(
+        &ag_proxy_backup_path(),
+        &paths,
+        || crate::endpoint::current_user_env(crate::endpoint::LEGACY_PROXY_ENV_VAR),
+        |value| crate::endpoint::set_user_env(crate::endpoint::LEGACY_PROXY_ENV_VAR, value),
+    )
+}
+
+fn restore_antigravity_foreign_proxy() -> Result<(), String> {
+    restore_antigravity_foreign_proxy_at(
+        &ag_proxy_backup_path(),
+        || crate::endpoint::current_user_env(crate::endpoint::LEGACY_PROXY_ENV_VAR),
+        |value| crate::endpoint::set_user_env(crate::endpoint::LEGACY_PROXY_ENV_VAR, value),
+    )
 }
 
 fn disable_claude_code_at(settings_path: &Path, backup_path: &Path) -> Result<(), String> {
@@ -1955,12 +2106,16 @@ fn configure_app_proxies(
 ) -> Result<(), String> {
     let (ag, ag_env) = antigravity_proxy_scope(apps);
     if antigravity_proxy_scope(previous) != (ag, ag_env) || (refresh && ag) {
+        if ag {
+            backup_and_clear_antigravity_foreign_proxy()?;
+        }
         if ag_env {
-            crate::endpoint::ensure_proxy_env(paid_url)?;
+            crate::endpoint::ensure_paid_proxy_env(paid_url)?;
         } else if ag {
             crate::endpoint::remove_proxy(&crate::proxy::proxy_url(), "")?;
         } else {
             crate::endpoint::remove_paid_proxy_env()?;
+            restore_antigravity_foreign_proxy()?;
         }
     }
     let claude_code = apps.contains(&PaidApp::ClaudeCode);
@@ -2302,6 +2457,7 @@ pub fn clean() -> Result<(), String> {
     remove_file_if_exists(&crate::paid::ide_marker())?;
     disable_claude_code()?;
     let _ = crate::endpoint::remove_paid_proxy_env()?;
+    let _ = restore_antigravity_foreign_proxy();
     // Keep the kernel blocks through config restoration and publication. If
     // cleanup stops here, the policy file lets a subsequent cleanup finish.
     check_paid_cleanup()?;
@@ -2309,8 +2465,212 @@ pub fn clean() -> Result<(), String> {
     if crate::utils::is_admin() {
         remove_firewall_rules()?;
     }
-    clear_kill_switch()?;
+    let _ = clear_kill_switch()?;
     Ok(())
+}
+
+/// Repairs local PAID state (env var, conflicting http.proxy, IDE bootstrap/hub, patches)
+/// without elevating or breaking running sessions. Returns short notes on what changed.
+pub fn repair_antigravity_paid_state() -> Result<Vec<String>, String> {
+    if !crate::paid::antigravity_enabled() {
+        return Ok(Vec::new());
+    }
+    let mut notes = backup_and_clear_antigravity_foreign_proxy()?;
+    let paid_port = crate::proxy::paid_port();
+    let paid_url = crate::proxy::url_at(paid_port);
+
+    if crate::paid::antigravity_env_paid() {
+        if matches!(
+            crate::endpoint::ensure_paid_proxy_env(&paid_url)?,
+            crate::endpoint::Outcome::Applied
+        ) {
+            notes.push(format!(
+                "восстановлена переменная {} = {}",
+                crate::endpoint::PROXY_ENV_VAR,
+                paid_url
+            ));
+        }
+    }
+
+    if crate::paid::is_app_active(PaidApp::AntigravityIde) {
+        if !crate::paid::ide_marker().is_file() {
+            crate::patch_ide::write_atomic(&crate::paid::ide_marker(), IDE_CONFIGURED)
+                .map_err(|e| e.to_string())?;
+            notes.push("восстановлен маркер PAID для Antigravity IDE".into());
+        }
+        if let Ok(settings) = crate::paid_ide_hub::settings_path() {
+            let ides = installations();
+            let listeners: Vec<PathBuf> = ides.iter().map(|ide| ide.exe.clone()).collect();
+            if let Ok(hub) = crate::paid_ide_hub::Hub::find(settings, listeners) {
+                if !hub.configured && hub.configure().is_ok() {
+                    notes.push(format!(
+                        "восстановлен порт backend Antigravity IDE ({})",
+                        hub.port
+                    ));
+                }
+            }
+            for ide in &ides {
+                if repair_bootstrap(ide.exe.parent().unwrap_or(Path::new(".")))? {
+                    notes.push(format!(
+                        "восстановлен прокси-загрузчик PAID в {}",
+                        crate::utils::mask_path(&ide.entry.display().to_string())
+                    ));
+                }
+            }
+        }
+    }
+
+    if crate::paid::is_app_active(PaidApp::AntigravityDesktop) && crate::settings::auto_patch_wanted() {
+        let _ = crate::launch_guard::arm_shortcut();
+    }
+
+    let apps = crate::paid::active_apps();
+    let _ = ensure_antigravity_patched(&apps);
+    Ok(notes)
+}
+
+/// Preflight synchronization at relay startup (and after port moves on reboot).
+pub fn preflight_sync(live_paid_port: u16) -> Result<Vec<String>, String> {
+    if !crate::paid::antigravity_enabled() {
+        return Ok(Vec::new());
+    }
+    let mut notes = repair_antigravity_paid_state()?;
+    let active = crate::paid::active_apps();
+    if let Some(policy) = PolicyState::current() {
+        if policy.port != live_paid_port {
+            notes.push(format!(
+                "порт прокси PAID изменился ({} -> {live_paid_port})",
+                policy.port
+            ));
+            if crate::utils::is_admin() {
+                if let Ok(targets) = StrictTargets::find(&active) {
+                    if let Err(err) = targets.install(&active, live_paid_port) {
+                        notes.push(format!("не удалось обновить WFP под новый порт: {err}"));
+                    } else {
+                        notes.push(format!(
+                            "правила WFP перенастроены на порт {live_paid_port}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let restart = paid_apps_needing_restart();
+    if !restart.is_empty() {
+        notes.push(format!(
+            "процессы без параметров PAID требуют перезапуска: {}",
+            restart.join(", ")
+        ));
+    }
+    Ok(notes)
+}
+
+/// Repairs Antigravity PAID configuration and restarts running Antigravity GUI apps cleanly
+/// so they immediately inherit `AG_LS_PROXY` / IDE bootstrap.
+pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>), String> {
+    let port = crate::proxy::paid_port();
+    let _ = preflight_sync(port);
+    let active = crate::paid::active_apps();
+    let paid_url = crate::proxy::url_at(port);
+    if crate::paid::antigravity_env_paid() {
+        crate::endpoint::ensure_paid_proxy_env(&paid_url)?;
+    }
+
+    let desktop_active = active.contains(&PaidApp::AntigravityDesktop);
+    let ide_active = active.contains(&PaidApp::AntigravityIde);
+    let ide_exes: Vec<PathBuf> = if ide_active {
+        installations().into_iter().map(|ide| ide.exe).collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut targets_to_relaunch: Vec<(PaidApp, PathBuf)> = Vec::new();
+    let mut seen_paths: Vec<PathBuf> = Vec::new();
+    let procs = crate::stale_env::running_processes_with_env();
+    for (_, image, path_opt, block) in &procs {
+        let Some(path) = path_opt.as_deref() else {
+            continue;
+        };
+        let ag_proxy = crate::stale_env::block_var_value(block, crate::endpoint::PROXY_ENV_VAR);
+        if env_points_to_port(ag_proxy.as_deref(), port) {
+            continue;
+        }
+        let is_ide_proc = ide_active
+            && (image.eq_ignore_ascii_case("Antigravity IDE.exe")
+                || ide_exes
+                    .iter()
+                    .any(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str())));
+        let is_desktop_proc = desktop_active
+            && !is_ide_proc
+            && (image.eq_ignore_ascii_case("Antigravity.exe") || is_desktop_language_server(path));
+        if is_ide_proc {
+            let exe = if path.file_name().is_some_and(|n| {
+                n.to_string_lossy().to_ascii_lowercase().starts_with("antigravity")
+            }) {
+                path.to_path_buf()
+            } else {
+                continue;
+            };
+            if !seen_paths.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(exe.as_os_str())) {
+                seen_paths.push(exe.clone());
+                targets_to_relaunch.push((PaidApp::AntigravityIde, exe));
+            }
+        } else if is_desktop_proc {
+            let exe = if is_desktop_language_server(path) {
+                path.parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .map(|root| root.join("Antigravity.exe"))
+                    .filter(|p| p.is_file())
+            } else {
+                Some(path.to_path_buf())
+            };
+            if let Some(exe) = exe {
+                if !seen_paths.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(exe.as_os_str())) {
+                    seen_paths.push(exe.clone());
+                    targets_to_relaunch.push((PaidApp::AntigravityDesktop, exe));
+                }
+            }
+        }
+    }
+
+    let mut restarted = Vec::new();
+    for (app, exe) in targets_to_relaunch {
+        crate::patch_binary::quit_app(&exe);
+        let root = exe.parent().unwrap_or(Path::new("."));
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            let still_open = crate::stale_env::running_processes_with_env()
+                .into_iter()
+                .any(|(_, _, p, _)| {
+                    p.as_deref().is_some_and(|p| p.starts_with(root))
+                });
+            if !still_open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = ensure_antigravity_patched(&[app]);
+        if app == PaidApp::AntigravityIde {
+            let _ = repair_bootstrap(root);
+            let ide_js = root.join(r"resources\app\out\main.js");
+            if ide_js.is_file() {
+                let _ = crate::patch_ide::repatch_ide_js(&ide_js);
+                let _ = repair_bootstrap(root);
+            }
+        }
+        crate::patch_binary::launch_app(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        let label = app.label().to_string();
+        if !restarted.contains(&label) {
+            restarted.push(label);
+        }
+    }
+
+    let remaining = paid_apps_needing_restart()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    Ok((restarted, remaining))
 }
 
 #[cfg(test)]
@@ -3117,5 +3477,75 @@ public static class Program {{
             "expected AG_LS_PROXY in patched binary"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_foreign_proxy_backup_and_restore_preserves_jsonc() {
+        let dir = std::env::temp_dir().join(format!(
+            "unlocker-ag-proxy-backup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        let backup = dir.join("paid-ag-proxy-backup.json");
+        let original_json = "{\n  // keep user comment\n  \"editor.fontSize\": 15,\n  \"http.proxy\": \"http://127.0.0.1:2080\",\n}\n";
+        fs::write(&settings, original_json).unwrap();
+
+        let env_slot = std::cell::RefCell::new(Some("http://corp.proxy:3128".to_string()));
+        let notes = backup_and_clear_antigravity_foreign_proxy_at(
+            &backup,
+            std::slice::from_ref(&settings),
+            || env_slot.borrow().clone(),
+            |val| {
+                *env_slot.borrow_mut() = val.map(str::to_string);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(env_slot.borrow().is_none());
+        let cleared = fs::read_to_string(&settings).unwrap();
+        assert!(!cleared.contains("http.proxy"));
+        assert!(cleared.contains("// keep user comment"));
+        assert!(cleared.contains("\"editor.fontSize\": 15"));
+        assert!(backup.is_file());
+
+        restore_antigravity_foreign_proxy_at(
+            &backup,
+            || env_slot.borrow().clone(),
+            |val| {
+                *env_slot.borrow_mut() = val.map(str::to_string);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(env_slot.borrow().as_deref(), Some("http://corp.proxy:3128"));
+        let restored = fs::read_to_string(&settings).unwrap();
+        assert!(restored.contains("\"http.proxy\": \"http://127.0.0.1:2080\""));
+        assert!(restored.contains("// keep user comment"));
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apps_needing_restart_from_detects_unbootstrapped_ide() {
+        let ide_procs = vec![(
+            "Antigravity IDE.exe".into(),
+            Some(PathBuf::from(r"C:\Apps\Antigravity IDE\Antigravity IDE.exe")),
+            vec![0u16, 0u16],
+        )];
+        let local = PathBuf::from(r"C:\Users\U\AppData\Local");
+        assert_eq!(
+            apps_needing_restart_from(
+                &[PaidApp::AntigravityIde],
+                &ide_procs,
+                53130,
+                53129,
+                Some(&local),
+            ),
+            vec!["Antigravity IDE"]
+        );
     }
 }

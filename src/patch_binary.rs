@@ -289,14 +289,14 @@ pub fn launch_app(app: &Path) -> std::io::Result<()> {
     if in_service_session() || crate::utils::is_admin() {
         return launch_in_user_session(app);
     }
-    Command::new(app)
-        .current_dir(app.parent().unwrap_or(Path::new(".")))
+    let mut cmd = Command::new(app);
+    cmd.current_dir(app.parent().unwrap_or(Path::new(".")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map(|_| ())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    crate::launch_guard::configure_launch_proxy_env(&mut cmd);
+    cmd.spawn().map(|_| ())
 }
 
 #[cfg(not(target_os = "windows"))]

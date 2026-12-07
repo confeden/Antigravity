@@ -73,7 +73,7 @@ impl Setting {
     }
 }
 
-fn read(path: &Path) -> Result<String, String> {
+pub(crate) fn read(path: &Path) -> Result<String, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok("{}".into()),
@@ -81,7 +81,7 @@ fn read(path: &Path) -> Result<String, String> {
     }
 }
 
-fn parse(text: &str) -> Result<(CstRootNode, CstObject), String> {
+pub(crate) fn parse(text: &str) -> Result<(CstRootNode, CstObject), String> {
     let root = CstRootNode::parse(
         text.trim_start_matches('\u{feff}'),
         &ParseOptions::default(),
@@ -97,7 +97,7 @@ fn parse(text: &str) -> Result<(CstRootNode, CstObject), String> {
     Ok((root, object))
 }
 
-fn write(path: &Path, original: &str, root: &CstRootNode) -> Result<(), String> {
+pub(crate) fn write(path: &Path, original: &str, root: &CstRootNode) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }

@@ -322,6 +322,8 @@ pub enum Cmd {
     RefreshSystem,
     /// Re-read running PAID processes to check whether any still need restart.
     RefreshPaidRestart,
+    /// Repair Antigravity PAID configuration and restart stale Antigravity windows.
+    FixPaidRestart,
     Set(Cap, bool),
     AddPath(PathBuf),
     #[allow(dead_code)]
@@ -568,6 +570,38 @@ fn run_worker(
                 let list = Vec::new();
                 let _ = ctx.events.send(Event::PaidRestartNeeded(list));
                 (ctx.wake)();
+            }
+            Cmd::FixPaidRestart => {
+                ctx.busy(Some("Чиню и перезапускаю Antigravity"));
+                #[cfg(windows)]
+                match crate::paid_windows::restart_paid_antigravity_for_user() {
+                    Ok((restarted, remaining)) => {
+                        if !restarted.is_empty() {
+                            ctx.log(
+                                Level::Ok,
+                                format!("Перезапущено для PAID: {}", restarted.join(", ")),
+                            );
+                        } else if remaining.is_empty() {
+                            ctx.log(
+                                Level::Ok,
+                                "Параметры PAID проверены и синхронизированы.",
+                            );
+                        }
+                        if !remaining.is_empty() {
+                            ctx.log(
+                                Level::Warn,
+                                format!(
+                                    "Перезапустите вручную для PAID: {}",
+                                    remaining.join(", ")
+                                ),
+                            );
+                        }
+                        let _ = ctx.events.send(Event::PaidRestartNeeded(remaining));
+                    }
+                    Err(error) => ctx.log(Level::Err, format!("Не удалось починить PAID: {error}")),
+                }
+                push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
             }
             Cmd::Set(cap, on) => {
                 ctx.busy(Some(cap.title()));
