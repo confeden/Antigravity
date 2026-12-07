@@ -2,7 +2,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui;
 
-use super::{theme, widgets, App};
+use super::{widgets, App};
 #[cfg(not(windows))]
 use crate::unix_update as installer;
 #[cfg(windows)]
@@ -58,15 +58,11 @@ pub(super) fn ready<T>(rx: &Task<T>) -> Option<Result<T, String>> {
 pub(super) fn update_button(app: &mut App, ui: &mut egui::Ui) {
     let Some(release) = &app.update else { return };
     let enabled = !app.is_busy() && matches!(app.app_update, Update::Idle);
-    let response = if ui.visuals().dark_mode {
-        widgets::compact_accent(ui, "Обновить AI Unlocker", enabled)
-    } else {
-        light_update_button(ui, enabled)
-    }
-    .on_hover_text(format!(
-        "Версия {} · скачивание и перезапуск",
-        release.display_version()
-    ));
+    let response = widgets::green_compact_accent(ui, "Обновить AI Unlocker", enabled)
+        .on_hover_text(format!(
+            "Версия {} · скачивание и перезапуск",
+            release.display_version()
+        ));
     if response.clicked() {
         if installer::can_install(release) {
             let release = release.clone();
@@ -78,32 +74,6 @@ pub(super) fn update_button(app: &mut App, ui: &mut egui::Ui) {
             app.app_update = Update::Manual;
         }
     }
-}
-
-fn light_update_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
-    let color = theme::palette(ui).ok;
-    egui::Frame::new()
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 0],
-            blur: 10,
-            spread: 1,
-            color: color.gamma_multiply(0.42),
-        })
-        .show(ui, |ui| {
-            ui.add_enabled(
-                enabled,
-                egui::Button::new(
-                    egui::RichText::new("Обновить AI Unlocker")
-                        .color(color)
-                        .strong(),
-                )
-                .fill(color.gamma_multiply(0.10))
-                .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.76)))
-                .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL)),
-            )
-        })
-        .inner
 }
 
 pub(super) fn update_dialog(app: &mut App, ctx: &egui::Context) {

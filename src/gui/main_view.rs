@@ -779,28 +779,7 @@ fn free_license_block(
 }
 
 fn get_free_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
-    if ui.visuals().dark_mode {
-        return widgets::compact_accent(ui, "Получить FREE", enabled);
-    }
-    if !enabled {
-        return ui.add_enabled(enabled, egui::Button::new("Получить FREE"));
-    }
-    let glow = |alpha| egui::Color32::from_rgba_unmultiplied(39, 245, 178, alpha);
-    let response = ui.add(
-        egui::Button::new(egui::RichText::new("Получить FREE").color(egui::Color32::WHITE))
-            .fill(egui::Color32::from_rgb(18, 92, 74))
-            .stroke(egui::Stroke::new(1.0, glow(190))),
-    );
-    if ui.is_rect_visible(response.rect) {
-        let alpha = if response.hovered() { 74 } else { 46 };
-        ui.painter().rect_stroke(
-            response.rect.expand(1.0),
-            egui::CornerRadius::same(5),
-            egui::Stroke::new(2.0, glow(alpha)),
-            egui::StrokeKind::Outside,
-        );
-    }
-    response
+    widgets::green_compact_accent(ui, "Получить FREE", enabled)
 }
 
 #[cfg(windows)]

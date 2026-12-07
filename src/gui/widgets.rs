@@ -238,6 +238,36 @@ pub(super) fn compact_accent(ui: &mut egui::Ui, text: &str, enabled: bool) -> eg
     )
 }
 
+/// A compact green-tinted accent matching the FREE action button style.
+pub(super) fn green_compact_accent(
+    ui: &mut egui::Ui,
+    text: &str,
+    enabled: bool,
+) -> egui::Response {
+    if ui.visuals().dark_mode {
+        return compact_accent(ui, text, enabled);
+    }
+    if !enabled {
+        return ui.add_enabled(enabled, egui::Button::new(text));
+    }
+    let glow = |alpha| egui::Color32::from_rgba_unmultiplied(39, 245, 178, alpha);
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE))
+            .fill(egui::Color32::from_rgb(18, 92, 74))
+            .stroke(Stroke::new(1.0, glow(190))),
+    );
+    if ui.is_rect_visible(response.rect) {
+        let alpha = if response.hovered() { 74 } else { 46 };
+        ui.painter().rect_stroke(
+            response.rect.expand(1.0),
+            CornerRadius::same(5),
+            Stroke::new(2.0, glow(alpha)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+}
+
 /// A quiet outlined button: everything that is not *the* action.
 pub fn ghost(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(text).color(theme::palette(ui).text))
