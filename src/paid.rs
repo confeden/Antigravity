@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use rustls::{ClientConfig, ClientConnection};
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_NODES: [&str; 7] = [
+const DEFAULT_NODES: [&str; 11] = [
     "eu1-aiu.nova-app.eu",
     "eu2-aiu.nova-app.eu",
     "eu3-aiu.nova-app.eu",
@@ -19,9 +19,15 @@ const DEFAULT_NODES: [&str; 7] = [
     "eu5-aiu.nova-app.eu",
     "eu6-aiu.nova-app.eu",
     "eu7-aiu.nova-app.eu",
+    "eu8-aiu.nova-app.eu",
+    "eu9-aiu.nova-app.eu",
+    "eu10-aiu.nova-app.eu",
+    "eu12-aiu.nova-app.eu",
 ];
 const RELAY: &str = "ru1.relay-aiu.nova-app.eu";
+const DEFAULT_RELAYS: [&str; 1] = [RELAY];
 const ROUTE_DNS_NAME: &str = "_paid-gateways.nova-app.eu";
+const RELAY_DNS_NAME: &str = "_paid-relays.nova-app.eu";
 const ROUTE_RESOLVERS: [crate::doh::Endpoint; 2] = [
     crate::doh::Endpoint {
         host: "cloudflare-dns.com",
@@ -619,7 +625,7 @@ impl PaidApp {
             Self::ClaudeCode => "Claude Code",
             Self::ClaudeDesktop => "Claude Desktop",
             Self::CodexCli => "Codex CLI",
-            Self::ChatGptDesktop => "ChatGPT",
+            Self::ChatGptDesktop => "ChatGPT Desktop",
             Self::GeminiDesktop => "Gemini",
         }
     }
@@ -654,15 +660,9 @@ impl PaidApp {
                 | Self::ClaudeCode
                 | Self::ClaudeDesktop
                 | Self::CodexCli
+                | Self::ChatGptDesktop
                 | Self::GeminiDesktop
         )
-    }
-
-    pub fn unavailable_reason(self) -> Option<&'static str> {
-        match self {
-            Self::ChatGptDesktop => Some("Режим PAID пока недоступен"),
-            _ => None,
-        }
     }
 }
 
@@ -835,9 +835,9 @@ impl RouteHop {
         }
     }
 
-    fn relay(sni: &str, port: u16) -> Self {
+    fn relay_via(relay: &str, sni: &str, port: u16) -> Self {
         Self {
-            connect_host: RELAY.to_string(),
+            connect_host: relay.to_string(),
             tls_sni: sni.to_string(),
             port,
             via_relay: true,
@@ -863,7 +863,20 @@ struct RouteState {
     pinned_via_relay: bool,
     direct_recheck_at: Option<Instant>,
     cached_nodes: Vec<String>,
+    cached_relays: Vec<String>,
     cache_expires_at: Option<Instant>,
+}
+
+fn is_valid_relay_host(raw: &str) -> bool {
+    let host = raw.trim();
+    !host.is_empty()
+        && host.len() <= 253
+        && host.ends_with(".relay-aiu.nova-app.eu")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+        && !host.starts_with('.')
+        && !host.contains("..")
 }
 
 fn is_valid_gateway_host(raw: &str) -> bool {
@@ -871,6 +884,7 @@ fn is_valid_gateway_host(raw: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host != RELAY
+        && !host.ends_with(".relay-aiu.nova-app.eu")
         && host.ends_with(".nova-app.eu")
         && host
             .bytes()
@@ -919,6 +933,7 @@ fn route_state() -> &'static Mutex<RouteState> {
             pinned_via_relay: false,
             direct_recheck_at: None,
             cached_nodes: DEFAULT_NODES.iter().map(|s| (*s).to_string()).collect(),
+            cached_relays: DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect(),
             cache_expires_at: None,
         })
     })
@@ -935,7 +950,16 @@ fn with_default_nodes(mut nodes: Vec<String>) -> Vec<String> {
     nodes
 }
 
-fn parse_routes_json(bytes: &[u8]) -> Option<RouteDirectory> {
+fn with_default_relays(mut relays: Vec<String>) -> Vec<String> {
+    for &fallback in &DEFAULT_RELAYS {
+        if !relays.iter().any(|host| host == fallback) {
+            relays.push(fallback.to_string());
+        }
+    }
+    relays
+}
+
+fn parse_routes_json_with_relays(bytes: &[u8]) -> Option<(Vec<String>, Vec<String>, Duration)> {
     let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return None;
@@ -963,12 +987,40 @@ fn parse_routes_json(bytes: &[u8]) -> Option<RouteDirectory> {
     if healthy.is_empty() {
         return None;
     }
+    let mut relays = Vec::new();
+    if let Some(host) = val.pointer("/relay/host").and_then(|v| v.as_str()) {
+        if is_valid_relay_host(host) && !relays.iter().any(|h| h == host) {
+            relays.push(host.to_string());
+        }
+    }
+    if let Some(items) = val.get("relays").and_then(|v| v.as_array()) {
+        for item in items {
+            let host = item
+                .as_str()
+                .or_else(|| item.get("host").and_then(|v| v.as_str()));
+            if let Some(host) = host {
+                if is_valid_relay_host(host) && !relays.iter().any(|h| h == host) {
+                    relays.push(host.to_string());
+                }
+            }
+        }
+    }
     let ttl_secs = val
         .get("ttl_s")
         .and_then(|v| v.as_u64())
         .unwrap_or(ROUTE_DIR_DEFAULT_TTL.as_secs())
         .clamp(30, 300);
-    Some((with_default_nodes(healthy), Duration::from_secs(ttl_secs)))
+    Some((
+        with_default_nodes(healthy),
+        with_default_relays(relays),
+        Duration::from_secs(ttl_secs),
+    ))
+}
+
+#[cfg(test)]
+fn parse_routes_json(bytes: &[u8]) -> Option<RouteDirectory> {
+    let (nodes, _, ttl) = parse_routes_json_with_relays(bytes)?;
+    Some((nodes, ttl))
 }
 
 fn order_resolved_ips(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<IpAddr> {
@@ -994,17 +1046,17 @@ fn parse_dns_routes(query: &[u8], reply: &[u8]) -> Option<RouteDirectory> {
     let mut nodes = Vec::new();
     let mut ttl = 300;
     for (host, record_ttl) in crate::dns_client::answer_txt(query, reply)? {
-        let Some(number) = host.strip_prefix("eu")
-            .and_then(|stem| stem.strip_suffix("-aiu.nova-app.eu"))
-        else {
+        let Some(stem) = host.strip_suffix("-aiu.nova-app.eu") else {
             continue;
         };
-        if number.is_empty()
-            || number.starts_with('0')
-            || !number.bytes().all(|byte| byte.is_ascii_digit())
-            || !is_valid_gateway_host(host)
-            || nodes.iter().any(|node| node == host)
-        {
+        let split = stem.bytes().position(|b| b.is_ascii_digit());
+        let valid_stem = split.is_some_and(|idx| {
+            idx > 0
+                && stem[..idx].bytes().all(|b| b.is_ascii_lowercase())
+                && !stem[idx..].starts_with('0')
+                && stem[idx..].bytes().all(|b| b.is_ascii_digit())
+        });
+        if !valid_stem || !is_valid_gateway_host(host) || nodes.iter().any(|node| node == host) {
             continue;
         }
         if nodes.len() == 64 {
@@ -1019,22 +1071,47 @@ fn parse_dns_routes(query: &[u8], reply: &[u8]) -> Option<RouteDirectory> {
     Some((nodes, Duration::from_secs(u64::from(ttl.clamp(30, 300)))))
 }
 
-fn fetch_routes_from_dns() -> Option<RouteDirectory> {
-    let mut query = crate::dns_client::build_query_for_type(ROUTE_DNS_NAME, 0, 16);
+fn parse_dns_relays(query: &[u8], reply: &[u8]) -> Option<Vec<String>> {
+    let mut relays = Vec::new();
+    for (host, _) in crate::dns_client::answer_txt(query, reply)? {
+        if is_valid_relay_host(host) && !relays.iter().any(|r| r == host) {
+            relays.push(host.to_string());
+        }
+        if relays.len() == 16 {
+            break;
+        }
+    }
+    (!relays.is_empty()).then_some(relays)
+}
+
+fn query_dns_txt<T: Send + 'static>(
+    name: &str,
+    parser: impl Fn(&[u8], &[u8]) -> Option<T> + Send + Sync + 'static,
+) -> Option<T> {
+    let mut query = crate::dns_client::build_query_for_type(name, 0, 16);
     query[11] = 1; // EDNS OPT record for a directory larger than 512 bytes.
     query.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+    let parser = Arc::new(parser);
     let (send, receive) = mpsc::channel();
     for endpoint in &ROUTE_RESOLVERS {
-        let (send, query) = (send.clone(), query.clone());
+        let (send, query, parser) = (send.clone(), query.clone(), Arc::clone(&parser));
         std::thread::spawn(move || {
-            let directory = crate::doh::query(endpoint, &query, ROUTE_DISCOVERY_TIMEOUT)
+            let result = crate::doh::query(endpoint, &query, ROUTE_DISCOVERY_TIMEOUT)
                 .ok()
-                .and_then(|reply| parse_dns_routes(&query, &reply));
-            let _ = send.send(directory);
+                .and_then(|reply| parser(&query, &reply));
+            let _ = send.send(result);
         });
     }
     drop(send);
     receive.into_iter().flatten().next()
+}
+
+fn fetch_routes_from_dns() -> Option<RouteDirectory> {
+    query_dns_txt(ROUTE_DNS_NAME, parse_dns_routes)
+}
+
+fn fetch_relays_from_dns() -> Option<Vec<String>> {
+    query_dns_txt(RELAY_DNS_NAME, parse_dns_relays)
 }
 
 fn discover_routes(
@@ -1071,62 +1148,81 @@ fn discover_routes(
     }
 }
 
-fn fetch_routes_from_router() -> Option<RouteDirectory> {
-    let req = format!("GET /v1/routes HTTP/1.1\r\nHost: {RELAY}\r\nConnection: close\r\n\r\n");
-    for port in PORTS {
-        let Ok(addrs) = (RELAY, port).to_socket_addrs() else {
-            continue;
-        };
-        for ip in order_resolved_ips(addrs) {
-            let Ok(mut reply) = request_at(
-                SocketAddr::new(ip, port),
-                &format!("{RELAY}:{port}"),
-                RELAY,
-                req.as_bytes(),
-                ROUTE_DIR_READ_TIMEOUT,
-            ) else {
+fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
+    let relays = route_state()
+        .lock()
+        .ok()
+        .map(|s| s.cached_relays.clone())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect());
+    for relay in relays {
+        let req = format!("GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\nConnection: close\r\n\r\n");
+        for port in PORTS {
+            let Ok(addrs) = (relay.as_str(), port).to_socket_addrs() else {
                 continue;
             };
-            if reply.status != 200 {
-                continue;
-            }
-            let want = reply.length.unwrap_or(16384).min(16384);
-            if want == 0 {
-                continue;
-            }
-            let mut buf = vec![0u8; want];
-            let has_len = reply.length.is_some();
-            let mut total = 0usize;
-            {
-                let mut stream = reply.stream();
-                if has_len {
-                    if stream.read_exact(&mut buf).is_err() {
-                        continue;
-                    }
-                    total = want;
-                } else {
-                    while total < want {
-                        match stream.read(&mut buf[total..]) {
-                            Ok(0) => break,
-                            Ok(n) => total += n,
-                            Err(_) => break,
+            for ip in order_resolved_ips(addrs) {
+                let Ok(mut reply) = request_at(
+                    SocketAddr::new(ip, port),
+                    &format!("{relay}:{port}"),
+                    &relay,
+                    req.as_bytes(),
+                    ROUTE_DIR_READ_TIMEOUT,
+                ) else {
+                    continue;
+                };
+                if reply.status != 200 {
+                    continue;
+                }
+                let want = reply.length.unwrap_or(16384).min(16384);
+                if want == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u8; want];
+                let has_len = reply.length.is_some();
+                let mut total = 0usize;
+                {
+                    let mut stream = reply.stream();
+                    if has_len {
+                        if stream.read_exact(&mut buf).is_err() {
+                            continue;
+                        }
+                        total = want;
+                    } else {
+                        while total < want {
+                            match stream.read(&mut buf[total..]) {
+                                Ok(0) => break,
+                                Ok(n) => total += n,
+                                Err(_) => break,
+                            }
                         }
                     }
                 }
-            }
-            if let Some(parsed) = parse_routes_json(&buf[..total]) {
-                return Some(parsed);
+                if let Some(parsed) = parse_routes_json_with_relays(&buf[..total]) {
+                    return Some(parsed);
+                }
             }
         }
     }
     None
 }
 
+#[cfg(test)]
 fn build_route_plan(
     pinned: Option<&str>,
     pinned_via_relay: bool,
     recheck_direct: bool,
     ordered_nodes: &[String],
+) -> Vec<RouteHop> {
+    build_route_plan_with_relays(pinned, pinned_via_relay, recheck_direct, ordered_nodes, &[])
+}
+
+fn build_route_plan_with_relays(
+    pinned: Option<&str>,
+    pinned_via_relay: bool,
+    recheck_direct: bool,
+    ordered_nodes: &[String],
+    ordered_relays: &[String],
 ) -> Vec<RouteHop> {
     let mut nodes: Vec<String> = Vec::new();
     for host in ordered_nodes {
@@ -1137,6 +1233,15 @@ fn build_route_plan(
     if nodes.is_empty() {
         nodes.extend(DEFAULT_NODES.iter().map(|s| (*s).to_string()));
     }
+    let mut relays: Vec<String> = Vec::new();
+    for host in ordered_relays {
+        if is_valid_relay_host(host) && !relays.iter().any(|h| h == host) {
+            relays.push(host.clone());
+        }
+    }
+    if relays.is_empty() {
+        relays.extend(DEFAULT_RELAYS.iter().map(|s| (*s).to_string()));
+    }
     let pinned_host = pinned.filter(|p| is_valid_gateway_host(p));
     let others: Vec<&str> = nodes
         .iter()
@@ -1146,8 +1251,10 @@ fn build_route_plan(
     let mut hops = Vec::new();
     if let Some(p) = pinned_host {
         if pinned_via_relay && !recheck_direct {
-            for port in PORTS {
-                hops.push(RouteHop::relay(p, port));
+            for relay in &relays {
+                for port in PORTS {
+                    hops.push(RouteHop::relay_via(relay, p, port));
+                }
             }
             for port in PORTS {
                 hops.push(RouteHop::direct(p, port));
@@ -1157,9 +1264,11 @@ fn build_route_plan(
                     hops.push(RouteHop::direct(other, port));
                 }
             }
-            for other in &others {
-                for port in PORTS {
-                    hops.push(RouteHop::relay(other, port));
+            for relay in &relays {
+                for other in &others {
+                    for port in PORTS {
+                        hops.push(RouteHop::relay_via(relay, other, port));
+                    }
                 }
             }
             return hops;
@@ -1173,14 +1282,16 @@ fn build_route_plan(
             hops.push(RouteHop::direct(other, port));
         }
     }
-    if let Some(p) = pinned_host {
-        for port in PORTS {
-            hops.push(RouteHop::relay(p, port));
+    for relay in &relays {
+        if let Some(p) = pinned_host {
+            for port in PORTS {
+                hops.push(RouteHop::relay_via(relay, p, port));
+            }
         }
-    }
-    for other in &others {
-        for port in PORTS {
-            hops.push(RouteHop::relay(other, port));
+        for other in &others {
+            for port in PORTS {
+                hops.push(RouteHop::relay_via(relay, other, port));
+            }
         }
     }
     hops
@@ -1189,7 +1300,7 @@ fn build_route_plan(
 fn current_route_plan() -> Vec<RouteHop> {
     let should_refresh = {
         let Ok(mut state) = route_state().lock() else {
-            return build_route_plan(None, false, false, &[]);
+            return build_route_plan_with_relays(None, false, false, &[], &[]);
         };
         let now = Instant::now();
         let expired = state
@@ -1202,25 +1313,58 @@ fn current_route_plan() -> Vec<RouteHop> {
         expired
     };
     if should_refresh && !cfg!(test) {
-        if let Some((nodes, ttl)) = discover_routes(fetch_routes_from_router, fetch_routes_from_dns) {
-            if let Ok(mut state) = route_state().lock() {
+        let (tx_relay, rx_relay) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_relay.send(fetch_relays_from_dns());
+        });
+        let router_res = Arc::new(Mutex::new(None::<(Vec<String>, Vec<String>, Duration)>));
+        let router_slot = Arc::clone(&router_res);
+        let dir = discover_routes(
+            move || {
+                let res = fetch_routes_from_router();
+                let summary = res.as_ref().map(|(nodes, _, ttl)| (nodes.clone(), *ttl));
+                if let Ok(mut guard) = router_slot.lock() {
+                    *guard = res;
+                }
+                summary
+            },
+            fetch_routes_from_dns,
+        );
+        let mut relays = router_res
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, r, _)| r.clone()))
+            .unwrap_or_default();
+        if let Ok(Some(dns_relays)) = rx_relay.try_recv() {
+            for r in dns_relays {
+                if !relays.contains(&r) {
+                    relays.push(r);
+                }
+            }
+        }
+        if let Ok(mut state) = route_state().lock() {
+            if let Some((nodes, ttl)) = dir {
                 state.cached_nodes = with_default_nodes(nodes);
                 state.cache_expires_at = Some(Instant::now() + ttl);
+            }
+            if !relays.is_empty() {
+                state.cached_relays = with_default_relays(relays);
             }
         }
     }
     let Ok(state) = route_state().lock() else {
-        return build_route_plan(None, false, false, &[]);
+        return build_route_plan_with_relays(None, false, false, &[], &[]);
     };
     let now = Instant::now();
     let recheck_direct = state
         .direct_recheck_at
         .map_or(false, |at| now >= at);
-    build_route_plan(
+    build_route_plan_with_relays(
         state.pinned.as_deref(),
         state.pinned_via_relay,
         recheck_direct,
         &state.cached_nodes,
+        &state.cached_relays,
     )
 }
 
@@ -1256,16 +1400,70 @@ fn record_route_success(hop: &RouteHop) {
     }
 }
 
-fn first_reachable_hops<T>(
+const GATEWAY_502_FAILOVER_BUDGET: Duration = Duration::from_secs(18);
+const MAX_502_FAILOVERS: usize = 2;
+
+#[cfg(test)]
+fn first_reachable_hops(
     hops: &[RouteHop],
-    mut attempt: impl FnMut(&RouteHop) -> io::Result<T>,
-) -> Result<T, String> {
+    mut attempt: impl FnMut(&RouteHop) -> io::Result<u16>,
+) -> Result<u16, String> {
+    execute_gateway_hops(hops, TUNNEL_REPLY_TIMEOUT, |hop, _| attempt(hop), |&val| val)
+        .map(|(_, val)| val)
+}
+
+fn execute_gateway_hops<T>(
+    hops: &[RouteHop],
+    reply_timeout: Duration,
+    mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
+    status_of: impl Fn(&T) -> u16,
+) -> Result<(usize, T), String> {
+    let started = Instant::now();
     let mut errors = Vec::new();
-    for hop in hops {
-        match attempt(hop) {
-            Ok(reply) => return Ok(reply),
+    let mut last_429: Option<(usize, T)> = None;
+    let mut last_502: Option<(usize, T)> = None;
+    let mut bad_upstream_nodes: Vec<String> = Vec::new();
+    for (idx, hop) in hops.iter().enumerate() {
+        // A 502 came from the exit node dialing upstream; retrying another port or
+        // the relay leg to that exact same exit node hits the same blocked dial path.
+        if bad_upstream_nodes.iter().any(|n| n == &hop.tls_sni) {
+            continue;
+        }
+        if last_502.is_some()
+            && (bad_upstream_nodes.len() > MAX_502_FAILOVERS
+                || started.elapsed() >= GATEWAY_502_FAILOVER_BUDGET)
+        {
+            break;
+        }
+        let per_hop_timeout = if last_502.is_some() {
+            reply_timeout.min(
+                GATEWAY_502_FAILOVER_BUDGET
+                    .saturating_sub(started.elapsed())
+                    .max(CONNECT_TIMEOUT),
+            )
+        } else {
+            reply_timeout
+        };
+        match attempt(hop, per_hop_timeout) {
+            Ok(reply) => match status_of(&reply) {
+                429 => {
+                    last_429 = Some((idx, reply));
+                    errors.push(format!("{} — 429", hop.label()));
+                }
+                502 => {
+                    bad_upstream_nodes.push(hop.tls_sni.clone());
+                    if last_502.is_none() {
+                        last_502 = Some((idx, reply));
+                    }
+                    errors.push(format!("{} — 502", hop.label()));
+                }
+                _ => return Ok((idx, reply)),
+            },
             Err(error) => errors.push(format!("{} — {error}", hop.label())),
         }
+    }
+    if let Some(hit) = last_502.or(last_429) {
+        return Ok(hit);
     }
     Err(format!("Нет связи с сервером PAID: {}", errors.join(", ")))
 }
@@ -1273,56 +1471,46 @@ fn first_reachable_hops<T>(
 fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
     let plan = current_route_plan();
     let mut dns_cache: HashMap<String, Vec<IpAddr>> = HashMap::new();
-    let mut last_429: Option<Reply> = None;
-    let res = first_reachable_hops(&plan, |hop| {
-        let addresses = match dns_cache.get(&hop.connect_host) {
-            Some(addrs) => addrs.clone(),
-            None => {
-                let resolved = order_resolved_ips((hop.connect_host.as_str(), hop.port).to_socket_addrs()?);
-                dns_cache.insert(hop.connect_host.clone(), resolved.clone());
-                resolved
-            }
-        };
-        let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
-        let mut last_v4_err: Option<io::Error> = None;
-        for &ip in &addresses {
-            match request_at(
-                SocketAddr::new(ip, hop.port),
-                &hop.label(),
-                &hop.tls_sni,
-                request,
-                reply_timeout,
-            ) {
-                Ok(reply) if reply.status == 429 => {
-                    last_429 = Some(reply);
-                    last = io::Error::other("429");
+    let (idx, reply) = execute_gateway_hops(
+        &plan,
+        reply_timeout,
+        |hop, hop_timeout| {
+            let addresses = match dns_cache.get(&hop.connect_host) {
+                Some(addrs) => addrs.clone(),
+                None => {
+                    let resolved =
+                        order_resolved_ips((hop.connect_host.as_str(), hop.port).to_socket_addrs()?);
+                    dns_cache.insert(hop.connect_host.clone(), resolved.clone());
+                    resolved
                 }
-                Ok(reply) => {
-                    if reply.status == 200 {
-                        record_route_success(hop);
+            };
+            let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
+            let mut last_v4_err: Option<io::Error> = None;
+            for &ip in &addresses {
+                match request_at(
+                    SocketAddr::new(ip, hop.port),
+                    &hop.label(),
+                    &hop.tls_sni,
+                    request,
+                    hop_timeout,
+                ) {
+                    Ok(reply) => return Ok(reply),
+                    Err(error) => {
+                        if ip.is_ipv4() {
+                            last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
+                        }
+                        last = error;
                     }
-                    return Ok(reply);
-                }
-                Err(error) => {
-                    if ip.is_ipv4() {
-                        last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
-                    }
-                    last = error;
                 }
             }
-        }
-        Err(last_v4_err.unwrap_or(last))
-    });
-    match res {
-        Ok(reply) => Ok(reply),
-        Err(err) => {
-            if let Some(reply) = last_429 {
-                Ok(reply)
-            } else {
-                Err(err)
-            }
-        }
+            Err(last_v4_err.unwrap_or(last))
+        },
+        |reply| reply.status,
+    )?;
+    if reply.status == 200 {
+        record_route_success(&plan[idx]);
     }
+    Ok(reply)
 }
 
 fn request_at(
@@ -1825,10 +2013,59 @@ mod tests {
         let mut count = 0;
         let reply = first_reachable_hops(&plan, |_| {
             count += 1;
-            Ok(403)
+            Ok(403u16)
         })
         .unwrap();
         assert_eq!((reply, count), (403, 1));
+    }
+
+    #[test]
+    fn gateway_502_fails_over_across_nodes_without_repeating_same_node() {
+        let ordered = vec![
+            "eu2-aiu.nova-app.eu".to_string(),
+            "eu4-aiu.nova-app.eu".to_string(),
+            "eu1-aiu.nova-app.eu".to_string(),
+            "eu3-aiu.nova-app.eu".to_string(),
+        ];
+        let plan = build_route_plan(Some("eu2-aiu.nova-app.eu"), false, false, &ordered);
+        let mut tried = Vec::new();
+        let (idx, status) = execute_gateway_hops(
+            &plan,
+            TUNNEL_REPLY_TIMEOUT,
+            |hop, _| {
+                tried.push((hop.tls_sni.clone(), hop.port, hop.via_relay));
+                Ok(if hop.tls_sni == "eu4-aiu.nova-app.eu" {
+                    200u16
+                } else {
+                    502u16
+                })
+            },
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(plan[idx].tls_sni, "eu4-aiu.nova-app.eu");
+        assert_eq!(
+            tried,
+            vec![
+                ("eu2-aiu.nova-app.eu".to_string(), 443, false),
+                ("eu4-aiu.nova-app.eu".to_string(), 443, false),
+            ]
+        );
+
+        let mut capped = Vec::new();
+        let (_, all_bad) = execute_gateway_hops(
+            &plan,
+            TUNNEL_REPLY_TIMEOUT,
+            |hop, _| {
+                capped.push(hop.tls_sni.clone());
+                Ok(502u16)
+            },
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(all_bad, 502);
+        assert_eq!(capped.len(), 1 + MAX_502_FAILOVERS);
     }
 
     #[test]
@@ -1899,8 +2136,42 @@ mod tests {
                 "eu5-aiu.nova-app.eu",
                 "eu6-aiu.nova-app.eu",
                 "eu7-aiu.nova-app.eu",
+                "eu8-aiu.nova-app.eu",
+                "eu9-aiu.nova-app.eu",
+                "eu10-aiu.nova-app.eu",
+                "eu12-aiu.nova-app.eu",
             ]
         );
+    }
+
+    #[test]
+    fn route_directory_discovers_multiple_relays_from_json_and_dns() {
+        let raw = serde_json::json!({
+            "ok": true,
+            "ttl_s": 60,
+            "relay": {"host": "ru1.relay-aiu.nova-app.eu"},
+            "relays": ["ru2.relay-aiu.nova-app.eu", {"host": "evil.example.com"}],
+            "nodes": [{"host": "eu8-aiu.nova-app.eu", "healthy": true}]
+        })
+        .to_string();
+        let (_, relays, _) = parse_routes_json_with_relays(raw.as_bytes()).expect("parsed");
+        assert_eq!(
+            relays,
+            vec![
+                "ru1.relay-aiu.nova-app.eu",
+                "ru2.relay-aiu.nova-app.eu",
+            ]
+        );
+        let plan = build_route_plan_with_relays(
+            Some("eu8-aiu.nova-app.eu"),
+            false,
+            false,
+            &["eu8-aiu.nova-app.eu".into()],
+            &relays,
+        );
+        assert_eq!(plan.len(), 6);
+        assert_eq!(plan[2].connect_host, "ru1.relay-aiu.nova-app.eu");
+        assert_eq!(plan[4].connect_host, "ru2.relay-aiu.nova-app.eu");
     }
 
     #[test]
@@ -2020,13 +2291,10 @@ mod tests {
         assert!(!PaidApp::ClaudeCode.supports_free());
         assert!(PaidApp::ClaudeCode.paid_implemented());
         assert!(PaidApp::ClaudeDesktop.paid_implemented());
-        assert_eq!(PaidApp::ChatGptDesktop.label(), "ChatGPT");
-        assert!(!PaidApp::ChatGptDesktop.paid_implemented());
+        assert_eq!(PaidApp::ChatGptDesktop.label(), "ChatGPT Desktop");
+        assert!(PaidApp::ChatGptDesktop.paid_implemented());
+        assert!(!PaidApp::ChatGptDesktop.supports_free());
         assert!(PaidApp::CodexCli.paid_implemented());
-        assert_eq!(
-            PaidApp::ChatGptDesktop.unavailable_reason(),
-            Some("Режим PAID пока недоступен")
-        );
     }
 
     #[test]

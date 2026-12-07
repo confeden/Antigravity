@@ -653,6 +653,54 @@ fn main() {
     unix_update::finish_if_requested();
     #[cfg(windows)]
     if let Some(mode) = env::args_os().nth(1) {
+        if mode == paid_windows::CHATGPT_LAUNCH_FLAG {
+            if let Err(error) = paid_windows::launch_chatgpt_desktop(env::args().nth(2).as_deref()) {
+                dns_forwarder::log_proxy(&error);
+                utils::message_box(APP_NAME, &error);
+                std::process::exit(1);
+            }
+            return;
+        }
+        if mode == paid_windows::CHATGPT_COCKPIT_RELAUNCH_FLAG {
+            if let Err(error) = paid_windows::launch_chatgpt_cockpit_relaunch() {
+                dns_forwarder::log_proxy(&error);
+                std::process::exit(1);
+            }
+            return;
+        }
+        if mode == paid_windows::CHATGPT_FAMILY_PROBE_FLAG {
+            let mut args = env::args().skip(2);
+            let pipe = args.next();
+            let src = args.next().and_then(|arg| arg.parse().ok());
+            let paid = args.next().and_then(|arg| arg.parse().ok());
+            let result = match (pipe, src, paid) {
+                (Some(pipe), Some(src), Some(paid)) => {
+                    paid_windows::verify_chatgpt_family_probe(&pipe, src, paid)
+                }
+                _ => Err("Неверные параметры проверки семейств PAID.".into()),
+            };
+            if let Err(error) = result {
+                dns_forwarder::log_proxy(&error);
+                std::process::exit(1);
+            }
+            return;
+        }
+        if mode == paid_windows::CHATGPT_VERIFY_OWNER_FLAG {
+            let mut args = env::args().skip(2);
+            let port = args.next().and_then(|arg| arg.parse().ok());
+            let pid = args.next().and_then(|arg| arg.parse().ok());
+            let result = match (port, pid, args.next()) {
+                (Some(port), Some(pid), Some(sid)) => {
+                    paid_windows::verify_chatgpt_owner_worker(port, pid, &sid)
+                }
+                _ => Err("Неверные параметры проверки владельца PAID.".into()),
+            };
+            if let Err(error) = result {
+                dns_forwarder::log_proxy(&error);
+                std::process::exit(1);
+            }
+            return;
+        }
         if mode == "--set-paid-mode" {
             let result = match env::args().nth(2).as_deref() {
                 Some("on") => paid_windows::start(),
@@ -668,15 +716,15 @@ fn main() {
         if mode == "--set-paid-apps" {
             let raw = env::args().nth(2).unwrap_or_default();
             let err_file = env::args_os().nth(3).map(PathBuf::from);
-            let result = if raw.trim().eq_ignore_ascii_case("none") || raw.trim().is_empty() {
-                paid_windows::apply_apps(&[])
+            let apps: Vec<_> = if raw.trim().eq_ignore_ascii_case("none") || raw.trim().is_empty() {
+                Vec::new()
             } else {
-                let apps: Vec<_> = raw
-                    .split(',')
+                raw.split(',')
                     .filter_map(crate::paid::PaidApp::from_id)
-                    .collect();
-                paid_windows::apply_apps(&apps)
+                    .collect()
             };
+            let result = paid_windows::check_worker_user(env::args().nth(4).as_deref())
+                .and_then(|()| paid_windows::apply_apps(&apps));
             if let Err(error) = result {
                 dns_forwarder::log_proxy(&error);
                 if let Some(path) = err_file {

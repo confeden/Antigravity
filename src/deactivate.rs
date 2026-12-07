@@ -5,6 +5,10 @@
 use std::path::{Path, PathBuf};
 
 pub fn run(manual: &[PathBuf]) -> Vec<String> {
+    #[cfg(windows)]
+    if let Err(error) = crate::paid_windows::check_paid_cleanup() {
+        return vec![error];
+    }
     if let Err(e) = stop_services() {
         return vec![e];
     }
@@ -26,7 +30,7 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
     #[cfg(windows)]
     {
         let _ = crate::paid_windows::configure_gemini_desktop_free(false, 0);
-        if crate::paid::enabled() {
+        if crate::paid::enabled() || crate::paid_windows::has_paid_policy_state() {
             if let Err(error) = crate::paid_windows::clean() {
                 return vec![error];
             }

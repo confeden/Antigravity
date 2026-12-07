@@ -154,6 +154,10 @@ fn run() {
     let mut shortcut_armed = false;
     #[cfg(windows)]
     let mut shortcut_retry_at: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut chatgpt_guard = crate::paid_windows::ChatGptLaunchGuard::default();
+    #[cfg(windows)]
+    let mut chatgpt_guard_at: Option<Instant> = None;
 
     loop {
         // An update being installed is the one moment a poll every two seconds
@@ -170,6 +174,11 @@ fn run() {
             &mut shortcut_armed,
             &mut shortcut_retry_at,
         );
+        #[cfg(windows)]
+        if chatgpt_guard_at.is_none_or(|t| t.elapsed() >= POLL) {
+            chatgpt_guard_at = Some(Instant::now());
+            crate::paid_windows::enforce_chatgpt_launch_guard(&mut chatgpt_guard, &log);
+        }
         if updater_active {
             fast_until = Some(Instant::now() + FAST_FOR);
         }

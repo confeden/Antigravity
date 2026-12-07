@@ -1,19 +1,136 @@
 //! Persistent WFP policy for the network identities selected for strict PAID routing.
 
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 
+use sha2::{Digest, Sha256};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_SUBLAYER_NOT_FOUND, HANDLE};
+use windows_sys::Win32::Foundation::{
+    LocalFree, FWP_E_ALREADY_EXISTS, FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
+};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+};
 use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
-use windows_sys::Win32::Security::{FreeSid, PSID};
-use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
+use windows_sys::Win32::Security::{
+    FreeSid, GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::System::Rpc::{UuidCreate, RPC_C_AUTHN_WINNT};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const SUBLAYER: GUID = GUID::from_u128(0xb6a70f2c_6585_47d5_96cd_eae6d3941303);
 const LOOPBACK: u32 = u32::from_be_bytes([127, 0, 0, 1]);
+// FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME from fwpmu.h; not exported in windows-sys 0.61.
+const FAMILY_NAME: GUID = GUID::from_u128(0x81bc78fb_f28d_4886_a604_6acc261f261b);
+const MAX_GUARD_FILTERS: u32 = 65_536;
+// Stock package images and loopback ports are shared across interactive users.
+// One persistent filter with a fixed key grants exclusive ownership of the route.
+const CHATGPT_OWNER: GUID = GUID::from_u128(0x9b58e482_0d07_4e53_a7f9_cabfc1608274);
+
+struct WfpSession(HANDLE);
+
+impl Drop for WfpSession {
+    fn drop(&mut self) {
+        unsafe { FwpmEngineClose0(self.0) };
+    }
+}
+
+struct LocalAllocation(*mut c_void);
+
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn sddl(descriptor: &str) -> Result<(LocalAllocation, u32), String> {
+    let wide: Vec<u16> = descriptor.encode_utf16().chain([0]).collect();
+    let mut sd = null_mut();
+    let mut size = 0;
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), 1, &mut sd, &mut size)
+    } == 0
+    {
+        return Err(format!(
+            "Дескриптор безопасности PAID: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok((LocalAllocation(sd), size))
+}
+
+pub(super) fn current_sid() -> Result<String, String> {
+    let mut handle = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut len = 0;
+    unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut len) };
+    if len == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let mut data = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            data.as_mut_ptr().cast(),
+            len,
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
+    let mut value = null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut value) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let _free = LocalAllocation(value.cast());
+    let mut size = 0;
+    while unsafe { *value.add(size) } != 0 {
+        size += 1;
+    }
+    String::from_utf16(unsafe { std::slice::from_raw_parts(value, size) })
+        .map_err(|err| err.to_string())
+}
+
+fn guard_sublayer(sid: &str) -> GUID {
+    let digest = Sha256::digest(format!("AI Unlocker ChatGPT Desktop WFP guard\0{sid}").as_bytes());
+    GUID::from_u128(u128::from_be_bytes(digest[..16].try_into().unwrap()))
+}
+
+fn guard_filter_key(nonce: u128, index: u32, seal: bool) -> GUID {
+    let mut hash = Sha256::new();
+    hash.update(nonce.to_be_bytes());
+    hash.update(index.to_be_bytes());
+    hash.update([u8::from(seal)]);
+    GUID::from_u128(u128::from_be_bytes(
+        hash.finalize()[..16].try_into().unwrap(),
+    ))
+}
+
+fn guid_value(key: &GUID) -> u128 {
+    ((key.data1 as u128) << 96)
+        | ((key.data2 as u128) << 80)
+        | ((key.data3 as u128) << 64)
+        | u64::from_be_bytes(key.data4) as u128
+}
+
+struct GuardGeneration {
+    nonce: u128,
+    count: Cell<u32>,
+    reader_acl: LocalAllocation,
+}
 
 fn check(status: u32, operation: &str) -> Result<(), String> {
     if status == 0 {
@@ -24,12 +141,36 @@ fn check(status: u32, operation: &str) -> Result<(), String> {
 }
 
 struct Engine {
-    handle: HANDLE,
+    session: Rc<WfpSession>,
     sublayer: GUID,
     persistent: bool,
+    generation: Option<GuardGeneration>,
 }
 
 impl Engine {
+    fn chatgpt_layer(&self, sid: &str, create: bool) -> Result<Self, String> {
+        let generation = if create {
+            let mut nonce = GUID::default();
+            check(unsafe { UuidCreate(&mut nonce) } as u32, "UuidCreate")?;
+            // Relay runs unelevated. It needs READ on our individual filters,
+            // never policy enumeration, mutation or access to other providers.
+            let acl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{FWPM_ACTRL_READ:x};;;{sid})");
+            Some(GuardGeneration {
+                nonce: guid_value(&nonce),
+                count: Cell::new(0),
+                reader_acl: sddl(&acl)?.0,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            session: Rc::clone(&self.session),
+            sublayer: guard_sublayer(sid),
+            persistent: true,
+            generation,
+        })
+    }
+
     fn open(sublayer: GUID, persistent: bool) -> Result<Self, String> {
         let mut handle = null_mut();
         // A non-dynamic session owns persistent objects across relay restarts.
@@ -47,26 +188,27 @@ impl Engine {
             "FwpmEngineOpen0",
         )?;
         Ok(Self {
-            handle,
+            session: Rc::new(WfpSession(handle)),
             sublayer,
             persistent,
+            generation: None,
         })
     }
 
     fn transaction(&self, work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         check(
-            unsafe { FwpmTransactionBegin0(self.handle, 0) },
+            unsafe { FwpmTransactionBegin0(self.session.0, 0) },
             "FwpmTransactionBegin0",
         )?;
         let result = work().and_then(|()| {
             check(
-                unsafe { FwpmTransactionCommit0(self.handle) },
+                unsafe { FwpmTransactionCommit0(self.session.0) },
                 "FwpmTransactionCommit0",
             )
         });
         if result.is_err() {
             // Closing the engine also aborts an outstanding transaction.
-            unsafe { FwpmTransactionAbort0(self.handle) };
+            unsafe { FwpmTransactionAbort0(self.session.0) };
         }
         result
     }
@@ -74,17 +216,17 @@ impl Engine {
     fn clear_filters(&self) -> Result<(), String> {
         let mut enumeration = null_mut();
         check(
-            unsafe { FwpmFilterCreateEnumHandle0(self.handle, null(), &mut enumeration) },
+            unsafe { FwpmFilterCreateEnumHandle0(self.session.0, null(), &mut enumeration) },
             "FwpmFilterCreateEnumHandle0",
         )?;
         let result = self.owned_filter_keys(enumeration);
         let close = check(
-            unsafe { FwpmFilterDestroyEnumHandle0(self.handle, enumeration) },
+            unsafe { FwpmFilterDestroyEnumHandle0(self.session.0, enumeration) },
             "FwpmFilterDestroyEnumHandle0",
         );
         for key in result? {
             check(
-                unsafe { FwpmFilterDeleteByKey0(self.handle, &key) },
+                unsafe { FwpmFilterDeleteByKey0(self.session.0, &key) },
                 "FwpmFilterDeleteByKey0",
             )?;
         }
@@ -92,14 +234,22 @@ impl Engine {
     }
 
     fn remove_sublayer(&self) -> Result<(), String> {
-        self.transaction(|| {
-            self.clear_filters()?;
-            let status = unsafe { FwpmSubLayerDeleteByKey0(self.handle, &self.sublayer) };
-            if status == FWP_E_SUBLAYER_NOT_FOUND as u32 {
-                return Ok(());
-            }
-            check(status, "FwpmSubLayerDeleteByKey0")
-        })
+        self.transaction(|| self.delete_sublayer())
+    }
+
+    fn delete_sublayer(&self) -> Result<(), String> {
+        let mut layer = null_mut();
+        let status = unsafe { FwpmSubLayerGetByKey0(self.session.0, &self.sublayer, &mut layer) };
+        if status == FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            return Ok(());
+        }
+        check(status, "FwpmSubLayerGetByKey0")?;
+        free(layer);
+        self.clear_filters()?;
+        check(
+            unsafe { FwpmSubLayerDeleteByKey0(self.session.0, &self.sublayer) },
+            "FwpmSubLayerDeleteByKey0",
+        )
     }
 
     fn owned_filter_keys(&self, enumeration: HANDLE) -> Result<Vec<GUID>, String> {
@@ -108,7 +258,9 @@ impl Engine {
             let mut entries = null_mut();
             let mut count = 0;
             check(
-                unsafe { FwpmFilterEnum0(self.handle, enumeration, 128, &mut entries, &mut count) },
+                unsafe {
+                    FwpmFilterEnum0(self.session.0, enumeration, 128, &mut entries, &mut count)
+                },
                 "FwpmFilterEnum0",
             )?;
             for index in 0..count {
@@ -131,7 +283,12 @@ impl Engine {
     }
 
     fn add_sublayer(&self) -> Result<(), String> {
-        let name: Vec<u16> = "AI Unlocker PAID".encode_utf16().chain([0]).collect();
+        let label = if self.generation.is_some() {
+            "AI Unlocker ChatGPT Desktop PAID"
+        } else {
+            "AI Unlocker PAID"
+        };
+        let name: Vec<u16> = label.encode_utf16().chain([0]).collect();
         let sublayer = FWPM_SUBLAYER0 {
             subLayerKey: self.sublayer,
             displayData: FWPM_DISPLAY_DATA0 {
@@ -146,7 +303,7 @@ impl Engine {
             weight: u16::MAX,
             ..Default::default()
         };
-        let status = unsafe { FwpmSubLayerAdd0(self.handle, &sublayer, null_mut()) };
+        let status = unsafe { FwpmSubLayerAdd0(self.session.0, &sublayer, null_mut()) };
         if status != FWP_E_ALREADY_EXISTS as u32 {
             return check(status, "FwpmSubLayerAdd0");
         }
@@ -163,8 +320,29 @@ impl Engine {
         conditions: &mut [FWPM_FILTER_CONDITION0],
         action: FWP_ACTION_TYPE,
     ) -> Result<(), String> {
+        let key = if let Some(batch) = &self.generation {
+            let index = batch.count.get();
+            if index >= MAX_GUARD_FILTERS {
+                return Err("Превышено число фильтров ChatGPT Desktop".into());
+            }
+            batch.count.set(index + 1);
+            guard_filter_key(batch.nonce, index, false)
+        } else {
+            GUID::default()
+        };
+        self.filter_with_key(layer, conditions, action, key)
+    }
+
+    fn filter_with_key(
+        &self,
+        layer: GUID,
+        conditions: &mut [FWPM_FILTER_CONDITION0],
+        action: FWP_ACTION_TYPE,
+        key: GUID,
+    ) -> Result<(), String> {
         let name: Vec<u16> = "AI Unlocker PAID".encode_utf16().chain([0]).collect();
         let filter = FWPM_FILTER0 {
+            filterKey: key,
             displayData: FWPM_DISPLAY_DATA0 {
                 name: name.as_ptr().cast_mut(),
                 ..Default::default()
@@ -198,10 +376,41 @@ impl Engine {
             },
             ..Default::default()
         };
-        check(
-            unsafe { FwpmFilterAdd0(self.handle, &filter, null_mut(), null_mut()) },
-            "FwpmFilterAdd0",
-        )
+        let acl = self
+            .generation
+            .as_ref()
+            .map_or(null_mut(), |batch| batch.reader_acl.0);
+        let status = unsafe { FwpmFilterAdd0(self.session.0, &filter, acl, null_mut()) };
+        if status == FWP_E_ALREADY_EXISTS as u32 && guid_value(&key) == guid_value(&CHATGPT_OWNER) {
+            return Err(
+                "ChatGPT Desktop уже защищён маршрутом PAID другой учётной записи Windows.".into(),
+            );
+        }
+        check(status, "FwpmFilterAdd0")
+    }
+
+    fn seal_guard(&self, port: u16) -> Result<String, String> {
+        let batch = self
+            .generation
+            .as_ref()
+            .ok_or("Нет набора правил ChatGPT Desktop")?;
+        let count = batch.count.get();
+        let key = guard_filter_key(batch.nonce, count, true);
+        // A separate persistent key binds the count to the installed generation.
+        // Duplicating the existing listen block does not change policy ordering.
+        for marker in [CHATGPT_OWNER, key] {
+            self.filter_with_key(
+                FWPM_LAYER_ALE_AUTH_LISTEN_V6,
+                &mut [port_condition(
+                    FWPM_CONDITION_IP_LOCAL_PORT,
+                    FWP_MATCH_EQUAL,
+                    port,
+                )],
+                FWP_ACTION_BLOCK,
+                marker,
+            )?;
+        }
+        Ok(format!("{:032x}.{count}", batch.nonce))
     }
 
     fn reserve_listener(&self, owners: &[AppId], port: u16) -> Result<(), String> {
@@ -282,11 +491,145 @@ impl Engine {
         }
         self.block(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, &mut [identity])
     }
-}
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        unsafe { FwpmEngineClose0(self.handle) };
+    fn family_field_type(&self) -> Result<FWP_DATA_TYPE, String> {
+        let mut common = None;
+        // Query the platform's installed schema. Older Windows builds may
+        // expose only the AppContainer SID, which misses full-trust MSIX.
+        for key in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        ] {
+            let mut layer = null_mut();
+            check(
+                unsafe { FwpmLayerGetByKey0(self.session.0, &key, &mut layer) },
+                "FwpmLayerGetByKey0",
+            )?;
+            let layer_ref = unsafe { &*layer };
+            let fields = unsafe {
+                std::slice::from_raw_parts(layer_ref.field, layer_ref.numFields as usize)
+            };
+            let kind = fields
+                .iter()
+                .find(|field| {
+                    !field.fieldKey.is_null()
+                        && guid_value(unsafe { &*field.fieldKey }) == guid_value(&FAMILY_NAME)
+                })
+                .map(|field| field.dataType);
+            free(layer);
+            let kind = kind.ok_or("Windows не поддерживает фильтрацию по семейству MSIX на всех слоях WFP. PAID для ChatGPT Desktop недоступен.")?;
+            if common.is_some_and(|prior| prior != kind) {
+                return Err("Несовместимые типы идентификатора семейства MSIX в WFP".into());
+            }
+            common = Some(kind);
+        }
+        common.ok_or_else(|| "Отсутствует слой фильтрации MSIX".into())
+    }
+
+    fn allow_package_family(
+        &self,
+        name: &str,
+        kind: FWP_DATA_TYPE,
+        port: u16,
+    ) -> Result<(), String> {
+        Self::with_family_conditions(name, kind, |identity| {
+            self.allow_only_proxy(identity, port, None, false)
+        })
+    }
+
+    fn allow_service_sid(&self, sid: &str, port: u16) -> Result<(), String> {
+        let parts: Vec<_> = sid
+            .strip_prefix("S-1-5-80-")
+            .unwrap_or("")
+            .split('-')
+            .collect();
+        if parts.len() != 5 || !parts.iter().all(|n| n.parse::<u32>().is_ok()) {
+            return Err("Недопустимый SID службы ChatGPT Desktop".into());
+        }
+        let (sd, size) = sddl(&format!(
+            "O:SYG:SYD:(A;;0x{FWP_ACTRL_MATCH_FILTER:x};;;{sid})"
+        ))?;
+        let mut blob = FWP_BYTE_BLOB {
+            size,
+            data: sd.0.cast(),
+        };
+        self.allow_only_proxy(
+            condition(
+                FWPM_CONDITION_ALE_USER_ID,
+                FWP_MATCH_EQUAL,
+                FWP_SECURITY_DESCRIPTOR_TYPE,
+                FWP_CONDITION_VALUE0_0 { sd: &mut blob },
+            ),
+            port,
+            None,
+            false,
+        )
+    }
+
+    fn with_family_conditions(
+        name: &str,
+        kind: FWP_DATA_TYPE,
+        mut apply: impl FnMut(FWPM_FILTER_CONDITION0) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !valid_family(name) {
+            return Err("Недопустимое имя семейства MSIX".into());
+        }
+        let mut wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        match kind {
+            FWP_UNICODE_STRING_TYPE => apply(condition(
+                FAMILY_NAME,
+                FWP_MATCH_EQUAL_CASE_INSENSITIVE,
+                FWP_UNICODE_STRING_TYPE,
+                FWP_CONDITION_VALUE0_0 {
+                    unicodeString: wide.as_mut_ptr(),
+                },
+            )),
+            FWP_BYTE_BLOB_TYPE => {
+                // BFE may expose an opaque counted UTF-16 field. Cover both
+                // counted and NUL-terminated forms without any wildcard.
+                for spelling in [name.to_owned(), name.to_ascii_lowercase()] {
+                    let mut wide: Vec<u16> = spelling.encode_utf16().chain([0]).collect();
+                    for units in [wide.len(), wide.len() - 1] {
+                        let mut blob = FWP_BYTE_BLOB {
+                            size: (units * 2) as u32,
+                            data: wide.as_mut_ptr().cast(),
+                        };
+                        apply(condition(
+                            FAMILY_NAME,
+                            FWP_MATCH_EQUAL,
+                            kind,
+                            FWP_CONDITION_VALUE0_0 {
+                                byteBlob: &mut blob,
+                            },
+                        ))?;
+                    }
+                }
+                Ok(())
+            }
+            FWP_SECURITY_DESCRIPTOR_TYPE
+            | FWP_TOKEN_INFORMATION_TYPE
+            | FWP_TOKEN_ACCESS_INFORMATION_TYPE => {
+                // Win32 documents the management PFN condition as a security
+                // descriptor. SYSAPPID contains the exact signed package family.
+                let acl = format!("O:SYG:SYD:(XA;;0x{FWP_ACTRL_MATCH_FILTER:x};;;WD;(WIN://SYSAPPID Contains \"{name}\"))");
+                let (sd, size) = sddl(&acl)?;
+                let mut blob = FWP_BYTE_BLOB {
+                    size,
+                    data: sd.0.cast(),
+                };
+                apply(condition(
+                    FAMILY_NAME,
+                    FWP_MATCH_EQUAL,
+                    FWP_SECURITY_DESCRIPTOR_TYPE,
+                    FWP_CONDITION_VALUE0_0 { sd: &mut blob },
+                ))
+            }
+            _ => Err(format!(
+                "Windows вернула неподдерживаемый тип семейства MSIX в WFP ({kind})"
+            )),
+        }
     }
 }
 
@@ -398,6 +741,175 @@ pub(super) struct DesktopExtraProxy<'a> {
     pub programs: &'a [PathBuf],
 }
 
+pub(super) struct ChatGptGuard<'a> {
+    pub programs: &'a [PathBuf],
+    pub packages: &'a [&'a str],
+}
+
+fn valid_family(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+pub(super) const FAMILY_PROBE_FLAG: &str = "--chatgpt-family-probe";
+
+pub(super) fn run_family_probe(
+    pipe_name: &str,
+    source_port: u16,
+    paid_port: u16,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentPackageFamilyName(
+            package_family_name_length: *mut u32,
+            package_family_name: *mut u16,
+        ) -> i32;
+    }
+
+    let message = (|| -> Result<String, String> {
+        let mut len: u32 = 256;
+        let mut wide = vec![0u16; len as usize];
+        let rc = unsafe { GetCurrentPackageFamilyName(&mut len, wide.as_mut_ptr()) };
+        if rc != 0 {
+            return Err("Windows launched the probe without its package identity.".into());
+        }
+        let actual_len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        let family = String::from_utf16_lossy(&wide[..actual_len]);
+
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+            .map_err(|e| e.to_string())?;
+        socket
+            .set_linger(Some(Duration::ZERO))
+            .map_err(|e| e.to_string())?;
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, source_port));
+        socket.bind(&local.into()).map_err(|e| e.to_string())?;
+        let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, paid_port));
+        let code = match socket.connect_timeout(&remote.into(), Duration::from_secs(3)) {
+            Ok(()) => 0,
+            Err(err) => err.raw_os_error().unwrap_or(1),
+        };
+        Ok(format!("{family} {code}"))
+    })();
+
+    let line = match message {
+        Ok(ok) => ok,
+        Err(err) => format!("ERROR {err}"),
+    };
+    let pipe_path = format!(r"\\.\pipe\{pipe_name}");
+    for _ in 0..40 {
+        match std::fs::OpenOptions::new().write(true).open(&pipe_path) {
+            Ok(mut pipe) => {
+                writeln!(pipe, "{line}").map_err(|e| e.to_string())?;
+                pipe.flush().map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    Err(format!("Failed to connect probe pipe {pipe_path}"))
+}
+
+fn prove_family_filter(
+    families: &[&str],
+    paid_port: u16,
+    kind: FWP_DATA_TYPE,
+) -> Result<Vec<String>, String> {
+    if !families.iter().all(|name| valid_family(name)) {
+        return Err("Недопустимое имя семейства MSIX".into());
+    }
+    let ps_exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Не найден каталог Windows")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let native_exe = std::env::current_exe()
+        .ok()
+        .filter(|p| p.is_file() && !p.to_string_lossy().starts_with(r"\\"));
+    let (probe_image, use_native) = match native_exe {
+        Some(exe) => (exe, true),
+        None => (ps_exe, false),
+    };
+    let image = AppId::from_path(&probe_image)?;
+    let source_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .and_then(|socket| socket.local_addr())
+        .map_err(|error| error.to_string())?
+        .port();
+    let ps_families = families
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let probe_path_ps = probe_image.to_string_lossy().replace('\'', "''");
+    let run = |expected: i32| {
+        let script = format!(
+            "$families=@({ps_families})\n$paidPort={paid_port}\n$sourcePort={source_port}\n$expected={expected}\n$probeImage='{probe_path_ps}'\n$nativeProbe=${}\n$nativeFlag='{FAMILY_PROBE_FLAG}'\n{}",
+            if use_native { "true" } else { "false" },
+            include_str!("paid_family_probe.ps1")
+        );
+        let result = crate::utils::powershell_within(&script, std::time::Duration::from_secs(60))
+            .ok_or("Истекло время проверки сетевого фильтра ChatGPT Desktop.")?;
+        if result.status.success() {
+            let mut sids: Vec<String> = String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("service-sid="))
+                .map(str::to_owned)
+                .collect();
+            sids.sort();
+            sids.dedup();
+            return Ok(sids);
+        }
+        Err(format!(
+            "Windows не подтвердила сетевой фильтр семейства ChatGPT Desktop: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ))
+    };
+    // Both probes use the existing PAID listener. On reapply the previous
+    // installed guard can stay in effect. The dynamic rule affects only
+    // System32 PowerShell, from this source port, within the given package.
+    let services = run(0)?;
+    let mut test_layer = GUID::default();
+    check(unsafe { UuidCreate(&mut test_layer) } as u32, "UuidCreate")?;
+    let probe = Engine::open(test_layer, false)?;
+    probe.transaction(|| {
+        probe.add_sublayer()?;
+        for family in families {
+            Engine::with_family_conditions(family, kind, |identity| {
+                probe.block(
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    &mut [
+                        image.condition(FWP_MATCH_EQUAL),
+                        identity,
+                        port_condition(FWPM_CONDITION_IP_LOCAL_PORT, FWP_MATCH_EQUAL, source_port),
+                        port_condition(FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, paid_port),
+                        condition(
+                            FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                            FWP_MATCH_EQUAL,
+                            FWP_UINT32,
+                            FWP_CONDITION_VALUE0_0 { uint32: LOOPBACK },
+                        ),
+                        condition(
+                            FWPM_CONDITION_IP_PROTOCOL,
+                            FWP_MATCH_EQUAL,
+                            FWP_UINT8,
+                            FWP_CONDITION_VALUE0_0 { uint8: 6 },
+                        ),
+                    ],
+                )
+            })?;
+        }
+        Ok(())
+    })?;
+    if run(10013)? != services {
+        return Err("Список служб ChatGPT Desktop изменился во время проверки.".into());
+    }
+    Ok(services)
+}
+
 pub(super) fn verify_app_ids(programs: &[PathBuf]) -> Result<(), String> {
     for path in programs {
         AppId::from_path(path)?;
@@ -413,7 +925,8 @@ pub(super) fn install(
     ide_ipc: Option<IdeIpc<'_>>,
     desktop_extra: Option<DesktopExtraProxy<'_>>,
     loopback_programs: &[PathBuf],
-) -> Result<(), String> {
+    chatgpt: Option<ChatGptGuard<'_>>,
+) -> Result<String, String> {
     let relay_owners = [AppId::from_path(relay)?];
     let programs: Vec<(AppId, Option<u16>, bool)> = programs
         .iter()
@@ -432,7 +945,43 @@ pub(super) fn install(
         })
         .collect::<Result<_, String>>()?;
     let engine = Engine::open(SUBLAYER, true)?;
+    let guard = engine.chatgpt_layer(&current_sid()?, chatgpt.is_some())?;
+    let verified = chatgpt
+        .as_ref()
+        .map(|targets| {
+            let kind = guard.family_field_type()?;
+            let services = prove_family_filter(targets.packages, port, kind)?;
+            Ok::<_, String>((kind, services))
+        })
+        .transpose()?;
+    let mut receipt = String::new();
     engine.transaction(|| {
+        guard.delete_sublayer()?;
+        if let (Some(targets), Some((family_type, services))) = (chatgpt, verified) {
+            if targets.programs.is_empty() || targets.packages.is_empty() {
+                return Err(
+                    "Не найдены процессы и семейство MSIX для защиты ChatGPT Desktop".into(),
+                );
+            }
+            guard.add_sublayer()?;
+            for name in targets.packages {
+                guard.allow_package_family(name, family_type, port)?;
+                guard.allow_only_proxy(PackageSid::from_name(name)?.condition(), port, None, false)?;
+            }
+            for sid in &services {
+                guard.allow_service_sid(sid, port)?;
+            }
+            for path in targets.programs {
+                guard.allow_only_proxy(
+                    AppId::from_path(path)?.condition(FWP_MATCH_EQUAL),
+                    port,
+                    None,
+                    false,
+                )?;
+            }
+            guard.reserve_listener(&relay_owners, port)?;
+            receipt = guard.seal_guard(port)?;
+        }
         engine.add_sublayer()?;
         engine.clear_filters()?;
         for (program, second_port, allow_loopback) in &programs {
@@ -462,20 +1011,93 @@ pub(super) fn install(
             engine.reserve_listener(&owners, ipc.port)?;
         }
         Ok(())
-    })
+    })?;
+    Ok(receipt)
 }
 
 pub(super) fn remove() -> Result<(), String> {
-    Engine::open(SUBLAYER, true)?.remove_sublayer()
+    let engine = Engine::open(SUBLAYER, true)?;
+    let guard = engine.chatgpt_layer(&current_sid()?, false)?;
+    engine.transaction(|| {
+        engine.delete_sublayer()?;
+        guard.delete_sublayer()
+    })
+}
+
+fn parse_receipt(receipt: &str) -> Option<(u128, u32)> {
+    let (nonce, count) = receipt.split_once('.')?;
+    if nonce.len() != 32 || count.len() > 5 {
+        return None;
+    }
+    let nonce = u128::from_str_radix(nonce, 16).ok()?;
+    let count = count.parse().ok()?;
+    (nonce != 0 && (1..=MAX_GUARD_FILTERS).contains(&count)).then_some((nonce, count))
+}
+
+pub(super) fn verify_receipt(expected: &str) -> Result<(), String> {
+    let (nonce, count) =
+        parse_receipt(expected).ok_or("Недействительный идентификатор правил ChatGPT Desktop")?;
+    let layer = guard_sublayer(&current_sid()?);
+    let engine = Engine::open(layer, true)?;
+    // Enumerating the machine's filters requires administrator rights. Read
+    // exactly this installation's keys. Check the count-bound seal first.
+    let keys = [guard_filter_key(nonce, count, true), CHATGPT_OWNER]
+        .into_iter()
+        .chain((0..count).map(|index| guard_filter_key(nonce, index, false)));
+    for key in keys {
+        let mut filter = null_mut();
+        check(
+            unsafe { FwpmFilterGetByKey0(engine.session.0, &key, &mut filter) },
+            "FwpmFilterGetByKey0 (ChatGPT Desktop)",
+        )?;
+        let installed = unsafe { &*filter };
+        let matches = guid_value(&installed.subLayerKey) == guid_value(&layer)
+            && installed.flags & (FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_DISABLED)
+                == FWPM_FILTER_FLAG_PERSISTENT;
+        free(filter);
+        if !matches {
+            return Err("Правило ChatGPT Desktop находится вне защищённого слоя WFP".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::time::Duration;
 
     struct Fixture(GUID);
+
+    #[test]
+    fn chatgpt_guards_and_seals_have_disjoint_keys() {
+        assert_ne!(
+            guid_value(&guard_sublayer("S-1-5-21-9-1000")),
+            guid_value(&guard_sublayer("S-1-5-21-9-1001"))
+        );
+        assert_eq!(parse_receipt(&format!("{:032x}.9", 7)), Some((7, 9)));
+        for invalid in [
+            "7.9",
+            "00000000000000000000000000000007.0",
+            "00000000000000000000000000000007.65537",
+        ] {
+            assert!(parse_receipt(invalid).is_none());
+        }
+        assert_ne!(
+            guid_value(&guard_filter_key(7, 9, true)),
+            guid_value(&guard_filter_key(7, 8, true))
+        );
+        assert_ne!(
+            guid_value(&guard_filter_key(7, 9, false)),
+            guid_value(&guard_filter_key(7, 9, true))
+        );
+        assert_ne!(
+            guid_value(&guard_filter_key(7, 9, false)),
+            guid_value(&guard_filter_key(8, 9, false))
+        );
+    }
 
     impl Fixture {
         fn remove(&self) -> Result<(), String> {
@@ -489,6 +1111,51 @@ mod tests {
                 eprintln!("WFP fixture cleanup failed: {error}");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Windows VM, administrator rights and a Store PowerShell execution alias"]
+    fn full_trust_msix_is_blocked_by_its_family_without_an_exe_path_rule() {
+        let alias = std::env::var_os("AI_UNLOCKER_WFP_FIXTURE_PWSH")
+            .expect("set the full path of a Store PowerShell execution alias in the test VM");
+        let family = std::env::var("AI_UNLOCKER_WFP_FIXTURE_FAMILY")
+            .expect("set the registered package family of the Store PowerShell fixture");
+        let allowed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let other = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let allowed_port = allowed.local_addr().unwrap().port();
+        let other_port = other.local_addr().unwrap().port();
+        let probe = |port: u16| {
+            std::process::Command::new(&alias)
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("$c=[Net.Sockets.TcpClient]::new(); try {{ $c.Connect('127.0.0.1',{port}); exit 0 }} catch {{ if ($_.Exception.GetBaseException().NativeErrorCode -eq 10013) {{ exit 13 }}; exit 1 }} finally {{ $c.Dispose() }}"))
+                .status().unwrap().code()
+        };
+        assert_eq!(
+            probe(other_port),
+            Some(0),
+            "fixture alias must reach the control listener"
+        );
+
+        let layer = GUID::from_u128(0xe4c91905_7c9f_4066_987d_51541fb6ef54);
+        let fixture = Fixture(layer);
+        fixture.remove().unwrap();
+        let engine = Engine::open(layer, true).unwrap();
+        engine
+            .transaction(|| {
+                engine.add_sublayer()?;
+                engine.allow_package_family(&family, engine.family_field_type()?, allowed_port)
+            })
+            .unwrap();
+        assert_eq!(probe(allowed_port), Some(0));
+        assert_eq!(
+            probe(other_port),
+            Some(13),
+            "exact signed family must match full-trust Winsock traffic"
+        );
+        TcpStream::connect(other.local_addr().unwrap())
+            .expect("unrelated test executable must remain reachable");
+        fixture.remove().unwrap();
+        assert_eq!(probe(other_port), Some(0));
     }
 
     #[test]
@@ -507,6 +1174,15 @@ mod tests {
         let allowed_addr = allowed.local_addr().unwrap();
         let other_addr = other.local_addr().unwrap();
         let v6_addr = other_v6.local_addr().unwrap();
+        let established = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut direct = TcpStream::connect(established.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = established.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        direct.write_all(b"A").unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"A");
         for addr in [allowed_addr, other_addr, v6_addr] {
             TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         }
@@ -529,6 +1205,14 @@ mod tests {
             })
             .unwrap();
         drop(engine);
+
+        // A send may reach Winsock's local buffer before the old ALE flow is
+        // torn down. Verify the peer never receives a post-commit byte.
+        let _ = direct.write_all(b"B");
+        assert!(
+            !matches!(peer.read(&mut byte), Ok(1)),
+            "old direct flow delivered after PAID activation"
+        );
 
         TcpStream::connect_timeout(&allowed_addr, Duration::from_secs(2)).unwrap();
         TcpStream::connect_timeout(&ipc_addr, Duration::from_secs(2)).unwrap();

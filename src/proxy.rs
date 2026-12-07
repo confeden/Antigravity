@@ -67,12 +67,25 @@ fn paid_port_file() -> PathBuf {
     crate::dns_forwarder::log_dir().join("paid_proxy_port")
 }
 
-fn read_port_slot(atomic: &std::sync::atomic::AtomicU16, file: &PathBuf, default: u16) -> u16 {
+fn valid_slot_port(port: u16, default: u16, fallbacks: &[u16]) -> bool {
+    port == default || fallbacks.contains(&port)
+}
+
+pub(crate) fn is_paid_port(port: u16) -> bool {
+    valid_slot_port(port, DEFAULT_PAID_PORT, &PAID_FALLBACK_PORTS)
+}
+
+fn read_port_slot(
+    atomic: &std::sync::atomic::AtomicU16,
+    file: &PathBuf,
+    default: u16,
+    fallbacks: &[u16],
+) -> u16 {
     match atomic.load(std::sync::atomic::Ordering::Relaxed) {
         0 => fs::read_to_string(file)
             .ok()
             .and_then(|s| s.trim().parse::<u16>().ok())
-            .filter(|p| *p != 0)
+            .filter(|p| valid_slot_port(*p, default, fallbacks))
             .unwrap_or(default),
         p => p,
     }
@@ -103,12 +116,12 @@ fn adopt_port_slot(
 /// one the relay recorded, else the default. Everything that names the proxy -
 /// the variable, the door's hop, the egress probe - asks this.
 pub fn port() -> u16 {
-    read_port_slot(&PORT, &port_file(), DEFAULT_PORT)
+    read_port_slot(&PORT, &port_file(), DEFAULT_PORT, &FALLBACK_PORTS)
 }
 
 /// The port the dedicated PAID proxy listens on.
 pub fn paid_port() -> u16 {
-    read_port_slot(&PAID_PORT, &paid_port_file(), DEFAULT_PAID_PORT)
+    read_port_slot(&PAID_PORT, &paid_port_file(), DEFAULT_PAID_PORT, &PAID_FALLBACK_PORTS)
 }
 
 /// Takes `port` as this machine's, in this process and on disk.
@@ -1459,13 +1472,22 @@ fn try_builtin_exit(client: TcpStream, _host: &str, _port: u16) -> Result<(), Tc
 }
 
 #[cfg(windows)]
-fn detect_paid_app(client: &TcpStream) -> Option<crate::paid::PaidApp> {
-    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, CodexCli};
+fn detect_paid_app(
+    client: &TcpStream,
+    active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
     crate::portcheck::client_image(client).and_then(|image| {
         if is_desktop_proxy_client(&image) {
             Some(AntigravityDesktop)
         } else if is_antigravity_cli_client(&image) {
             Some(AntigravityCli)
+        } else if crate::paid_windows::is_chatgpt_desktop_image(&image)
+            || (active.contains(&ChatGptDesktop)
+                && !active.contains(&CodexCli)
+                && crate::paid_windows::is_chatgpt_shared_daemon_image(&image))
+        {
+            Some(ChatGptDesktop)
         } else if crate::paid_windows::is_codex_cli_image(&image) {
             Some(CodexCli)
         } else {
@@ -1475,7 +1497,10 @@ fn detect_paid_app(client: &TcpStream) -> Option<crate::paid::PaidApp> {
 }
 
 #[cfg(not(windows))]
-fn detect_paid_app(_client: &TcpStream) -> Option<crate::paid::PaidApp> {
+fn detect_paid_app(
+    _client: &TcpStream,
+    _active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
     None
 }
 
@@ -1525,7 +1550,9 @@ fn serve(mut client: TcpStream, _if_index: u32) {
         Request::Gone => return,
     };
     let active = crate::paid::active_apps();
-    if let Some(paid_app) = should_route_free_port_to_paid(detect_paid_app(&client), &active) {
+    if let Some(paid_app) =
+        should_route_free_port_to_paid(detect_paid_app(&client, &active), &active)
+    {
         forward_paid(client, &host, port, None, Some(paid_app), &active);
         return;
     }
@@ -1964,12 +1991,16 @@ fn serve_paid(mut client: TcpStream) {
         }
         Request::Gone => return,
     };
-    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, CodexCli};
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
     // CLI and VS Code can keep the shared environment on this port after
     // Desktop opts out. The connecting process is what identifies Desktop/CLI.
-    let app = detect_paid_app(&client);
     let active = crate::paid::active_apps();
-    if active.is_empty() || (app == Some(CodexCli) && !active.contains(&CodexCli)) {
+    let app = detect_paid_app(&client, &active);
+    let disabled_openai_client = matches!(
+        app,
+        Some(client @ (CodexCli | ChatGptDesktop)) if !active.contains(&client)
+    );
+    if active.is_empty() || disabled_openai_client {
         client.write_all(RESP_BAD_GATEWAY).ok();
         return;
     }
@@ -2006,8 +2037,39 @@ mod tests {
     }
 
     #[test]
+    fn paid_and_free_listener_state_cannot_select_the_other_route() {
+        let file = std::env::temp_dir().join(format!("aiu-route-slot-{}.test", std::process::id()));
+        let unbound = std::sync::atomic::AtomicU16::new(0);
+        for port in std::iter::once(DEFAULT_PORT).chain(FALLBACK_PORTS) {
+            std::fs::write(&file, port.to_string()).unwrap();
+            assert!(!is_paid_port(port));
+            assert_eq!(
+                read_port_slot(&unbound, &file, DEFAULT_PORT, &FALLBACK_PORTS),
+                port
+            );
+            assert_eq!(
+                read_port_slot(&unbound, &file, DEFAULT_PAID_PORT, &PAID_FALLBACK_PORTS),
+                DEFAULT_PAID_PORT
+            );
+        }
+        for port in std::iter::once(DEFAULT_PAID_PORT).chain(PAID_FALLBACK_PORTS) {
+            std::fs::write(&file, port.to_string()).unwrap();
+            assert!(is_paid_port(port));
+            assert_eq!(
+                read_port_slot(&unbound, &file, DEFAULT_PAID_PORT, &PAID_FALLBACK_PORTS),
+                port
+            );
+            assert_eq!(
+                read_port_slot(&unbound, &file, DEFAULT_PORT, &FALLBACK_PORTS),
+                DEFAULT_PORT
+            );
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn free_port_routes_active_paid_app_to_paid() {
-        use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, CodexCli};
+        use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
         assert_eq!(
             should_route_free_port_to_paid(Some(AntigravityDesktop), &[AntigravityDesktop]),
             Some(AntigravityDesktop)
@@ -2015,6 +2077,10 @@ mod tests {
         assert_eq!(
             should_route_free_port_to_paid(Some(AntigravityCli), &[AntigravityCli]),
             Some(AntigravityCli)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(ChatGptDesktop), &[ChatGptDesktop]),
+            Some(ChatGptDesktop)
         );
         assert_eq!(
             should_route_free_port_to_paid(Some(AntigravityDesktop), &[CodexCli]),

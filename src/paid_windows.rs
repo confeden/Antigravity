@@ -7,6 +7,34 @@ use std::time::Duration;
 
 use crate::paid::{PaidApp, PaidAppStatus};
 
+#[path = "paid_chatgpt.rs"]
+mod chatgpt_desktop;
+
+pub const CHATGPT_LAUNCH_FLAG: &str = chatgpt_desktop::LAUNCH_FLAG;
+pub const CHATGPT_COCKPIT_RELAUNCH_FLAG: &str = chatgpt_desktop::COCKPIT_RELAUNCH_FLAG;
+
+pub fn launch_chatgpt_desktop(family: Option<&str>) -> Result<(), String> {
+    chatgpt_desktop::launch(family)
+}
+
+pub fn launch_chatgpt_cockpit_relaunch() -> Result<(), String> {
+    chatgpt_desktop::launch_cockpit_relaunch()
+}
+
+pub type ChatGptLaunchGuard = chatgpt_desktop::LaunchGuard;
+
+pub fn enforce_chatgpt_launch_guard(guard: &mut ChatGptLaunchGuard, log: &dyn Fn(&str)) {
+    chatgpt_desktop::enforce_launch_guard(guard, log);
+}
+
+pub fn is_chatgpt_desktop_image(image: &Path) -> bool {
+    chatgpt_desktop::is_image(image)
+}
+
+pub fn is_chatgpt_shared_daemon_image(image: &Path) -> bool {
+    chatgpt_desktop::is_shared_daemon_image(image)
+}
+
 const GROUP: &str = "AI Unlocker Paid IDE";
 const CLAUDE_FAMILIES: [&str; 2] = [
     "Claude_pzs8sxrjxfjjc",
@@ -554,12 +582,68 @@ fn claude_proxy_policy(mode: &str, url: &str) -> Result<(), String> {
 }
 
 fn verify_paid_listener(port: u16) -> Result<(), String> {
+    if !crate::proxy::is_paid_port(port) {
+        return Err("Порт не принадлежит маршруту PAID.".into());
+    }
     let relay = crate::background::installed_exe();
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let known = crate::portcheck::listener_path(address)
         .is_some_and(|actual| actual.as_os_str().eq_ignore_ascii_case(relay.as_os_str()));
     if !known {
         return Err("Windows не подтвердила, что порт PAID занят службой AI Unlocker.".into());
+    }
+    Ok(())
+}
+
+pub(crate) const CHATGPT_VERIFY_OWNER_FLAG: &str = "--verify-chatgpt-paid-owner";
+pub(crate) const CHATGPT_FAMILY_PROBE_FLAG: &str = crate::paid_firewall::FAMILY_PROBE_FLAG;
+
+pub(crate) fn verify_chatgpt_family_probe(
+    pipe: &str,
+    source_port: u16,
+    paid_port: u16,
+) -> Result<(), String> {
+    crate::paid_firewall::run_family_probe(pipe, source_port, paid_port)
+}
+
+pub(crate) fn verify_chatgpt_owner_worker(port: u16, pid: u32, sid: &str) -> Result<(), String> {
+    require_admin()?;
+    check_worker_user(Some(sid))?;
+    verify_paid_listener(port)?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if crate::portcheck::tcp_listener_owner(addr) != Some(pid) {
+        return Err("Владелец порта PAID изменился при проверке.".into());
+    }
+    Ok(())
+}
+
+fn verify_chatgpt_paid_listener(port: u16) -> Result<(), String> {
+    let Err(error) = verify_paid_listener(port) else {
+        return Ok(());
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if !crate::proxy::is_paid_port(port) || crate::portcheck::listener_path(addr).is_some() {
+        return Err(error);
+    }
+    let pid = crate::portcheck::tcp_listener_owner(addr).ok_or(error)?;
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let sid = crate::paid_firewall::current_sid()?;
+    let args = format!("{CHATGPT_VERIFY_OWNER_FLAG} {port} {pid} {sid}");
+    let script = build_elevated_worker_script(&exe, &args);
+    let output = crate::utils::powershell_within(
+        &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}"),
+        Duration::from_secs(60),
+    )
+    .ok_or("Windows не ответила при проверке владельца порта PAID.")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(1223) || stderr.contains("AIU_UAC_CANCELLED") {
+            return Err("Запрос UAC для проверки порта PAID отменён.".into());
+        }
+        return Err(clean_ps_error(stderr.trim(), output.status));
+    }
+    if crate::portcheck::tcp_listener_owner(addr) != Some(pid) {
+        return Err("Владелец порта PAID изменился при проверке.".into());
     }
     Ok(())
 }
@@ -887,9 +971,7 @@ fn discover_msix_packages() -> MsixPackages {
         };
         if out.claude.is_none() && is_claude_msix_package(pkg) {
             out.claude = Some(pkg.to_string());
-        } else if out.chatgpt.is_none()
-            && (pkg.starts_with("OpenAI.Codex_") || pkg.starts_with("OpenAI.ChatGPT"))
-        {
+        } else if out.chatgpt.is_none() && chatgpt_desktop::desktop_full_name(pkg) {
             out.chatgpt = Some(pkg.to_string());
         }
     }
@@ -973,11 +1055,7 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
                     "if ($procs | Where-Object {{ ($_.Name -ieq 'codex.exe' -or $_.Name -ieq 'codex-exec-server.exe' -or $_.Name -ieq 'codex-code-mode-host.exe' -or $_.Name -ieq 'codex-voice-host.exe') -and ($_.ExecutablePath -notlike '*\\WindowsApps\\*') }}) {{ Write-Output {id} }}"
                 )
             }
-            PaidApp::ChatGptDesktop => {
-                format!(
-                    "if ($procs | Where-Object {{ $_.Name -ieq 'ChatGPT.exe' -or ($_.Name -ieq 'codex.exe' -and $_.ExecutablePath -like '*\\WindowsApps\\*') }}) {{ Write-Output {id} }}"
-                )
-            }
+            PaidApp::ChatGptDesktop => chatgpt_desktop::CHECK_RUNNING.to_owned(),
             PaidApp::GeminiDesktop => {
                 format!(
                     "if ($procs | Where-Object {{ $_.Name -ieq 'Gemini.exe' }}) {{ Write-Output {id} }}"
@@ -986,9 +1064,13 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
         };
         checks.push(check);
     }
+    let filter_arg = if apps.contains(&PaidApp::ChatGptDesktop) {
+        String::new() // Its bundled helpers have independent names.
+    } else {
+        format!(" -Filter {}", quote(&filter))
+    };
     format!(
-        "$ErrorActionPreference='Stop'; $idePaths=@({ide_paths}); $procs=@(Get-CimInstance Win32_Process -Filter {filter}); {checks}",
-        filter = quote(&filter),
+        "$ErrorActionPreference='Stop'; $idePaths=@({ide_paths}); $procs=@(Get-CimInstance Win32_Process{filter_arg}); {checks}",
         checks = checks.join("; "),
     )
 }
@@ -1045,7 +1127,14 @@ pub fn running_for(apps: &[PaidApp]) -> Result<Vec<&'static str>, String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut labels = Vec::new();
     for line in stdout.lines() {
-        if let Some(app) = PaidApp::from_id(line) {
+        let app = if let Some(value) = line.strip_prefix("chatgpt-image=") {
+            let image = Path::new(value);
+            (is_chatgpt_desktop_image(image) || is_chatgpt_shared_daemon_image(image))
+                .then_some(PaidApp::ChatGptDesktop)
+        } else {
+            PaidApp::from_id(line)
+        };
+        if let Some(app) = app {
             let label = app.label();
             if !labels.contains(&label) {
                 labels.push(label);
@@ -1092,7 +1181,7 @@ fn is_desktop_language_server(image: &Path) -> bool {
             .is_some_and(|n| n.eq_ignore_ascii_case("resources"))
 }
 
-fn env_points_to_port(value: Option<&str>, port: u16) -> bool {
+pub(crate) fn env_points_to_port(value: Option<&str>, port: u16) -> bool {
     let Some(val) = value else {
         return false;
     };
@@ -1396,7 +1485,7 @@ fn worker_error_path() -> PathBuf {
 
 fn build_elevated_worker_script(exe: &Path, args: &str) -> String {
     format!(
-        "try {{ $worker = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru }} \
+        "try {{ $worker = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru }} \
          catch [System.ComponentModel.Win32Exception] {{ \
              if ($_.Exception.NativeErrorCode -eq 1223) {{ [Console]::Error.WriteLine('AIU_UAC_CANCELLED'); exit 1223 }}; \
              throw \
@@ -1432,7 +1521,8 @@ pub fn transition_apps(desired: &[PaidApp]) -> Result<(), String> {
     }
     let _ = fs::remove_file(&err_path);
     let err_arg = err_path.to_string_lossy().replace('"', "");
-    let args = format!("--set-paid-apps {arg} \"{err_arg}\"");
+    let initiating_sid = crate::paid_firewall::current_sid()?;
+    let args = format!("--set-paid-apps {arg} \"{err_arg}\" {initiating_sid}");
     let script = build_elevated_worker_script(&exe, &args);
     let output = crate::utils::powershell_within(
         &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}"),
@@ -1458,19 +1548,38 @@ pub fn transition_apps(desired: &[PaidApp]) -> Result<(), String> {
     Err(clean_ps_error(&stderr, output.status))
 }
 
+pub(crate) fn check_worker_user(initiating_sid: Option<&str>) -> Result<(), String> {
+    if let Some(sid) = initiating_sid {
+        if crate::paid_firewall::current_sid()? != sid {
+            return Err("Для настройки PAID нужны права администратора той же учётной записи Windows.".into());
+        }
+    }
+    Ok(())
+}
+
 fn policy_file() -> PathBuf {
     crate::dns_forwarder::log_dir().join("paid-wfp-state.json")
 }
 
+pub(crate) fn has_paid_policy_state() -> bool {
+    policy_file().is_file()
+}
+
+pub(crate) fn transition_lock_path() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("paid-transition.lock")
+}
+
 fn lock_transition() -> Result<fs::File, String> {
-    let dir = crate::dns_forwarder::log_dir();
-    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let lock_path = transition_lock_path();
+    if let Some(dir) = lock_path.parent() {
+        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join("paid-transition.lock"))
+        .open(lock_path)
         .map_err(|error| error.to_string())?;
     file.try_lock().map_err(|error| match error {
         fs::TryLockError::WouldBlock => "Дождитесь окончания настройки PAID.".into(),
@@ -1490,6 +1599,10 @@ struct PolicyState {
     ide_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     package_families: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chatgpt_packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    chatgpt_receipt: String,
 }
 
 impl PolicyState {
@@ -1499,7 +1612,9 @@ impl PolicyState {
 
     fn covers(&self, apps: &[PaidApp]) -> bool {
         self.schema == POLICY_SCHEMA
-            && self.port != 0
+            && crate::proxy::is_paid_port(self.port)
+            && (!apps.contains(&PaidApp::ChatGptDesktop)
+                || (!self.chatgpt_packages.is_empty() && !self.chatgpt_receipt.is_empty()))
             && self.apps.len() == apps.len()
             && apps.iter().all(|app| self.apps.iter().any(|id| id == app.id()))
             && (!apps.contains(&PaidApp::ClaudeDesktop)
@@ -1507,18 +1622,95 @@ impl PolicyState {
                     .iter()
                     .all(|family| self.package_families.iter().any(|covered| covered == family)))
     }
+
+    fn matches_route(&self, apps: &[PaidApp]) -> bool {
+        self.covers(apps) && self.port == crate::proxy::paid_port()
+    }
+
+    fn verify(&self, apps: &[PaidApp]) -> Result<(), String> {
+        if !self.matches_route(apps) {
+            return Err("Состояние защиты PAID не совпадает с выбранными приложениями и портом.".into());
+        }
+        if apps.contains(&PaidApp::ChatGptDesktop) {
+            self.verified_chatgpt_packages()?;
+        }
+        Ok(())
+    }
+
+    fn verified_chatgpt_packages(&self) -> Result<Vec<chatgpt_desktop::Package>, String> {
+        crate::paid_firewall::verify_receipt(&self.chatgpt_receipt)?;
+        let packages = chatgpt_desktop::packages()?;
+        let daemon = chatgpt_desktop::daemon_programs()?;
+        let deployments = packages
+            .iter()
+            .map(|pkg| pkg.deployment())
+            .chain(daemon.iter().map(|path| chatgpt_desktop::daemon_deployment(path)));
+        if !self.chatgpt_packages.iter().cloned().eq(deployments) {
+            return Err("Пакеты ChatGPT изменились. Обновите защиту PAID перед запуском.".into());
+        }
+        Ok(packages)
+    }
 }
 
 pub fn protected_paid_port() -> Option<u16> {
     PolicyState::current()
         .map(|state| state.port)
-        .filter(|port| *port != 0)
+        .filter(|port| crate::proxy::is_paid_port(*port))
 }
 
 pub fn kill_switch_configured(apps: &[PaidApp]) -> bool {
-    PolicyState::current().is_some_and(|state| {
-        state.covers(apps) && state.port == crate::proxy::paid_port()
-    })
+    PolicyState::current().is_some_and(|state| state.matches_route(apps))
+}
+
+pub(crate) fn verify_kill_switch(apps: &[PaidApp]) -> Result<(), String> {
+    PolicyState::current()
+        .ok_or("Не удалось прочитать состояние защиты PAID.")?
+        .verify(apps)
+}
+
+struct CheckedReceipt {
+    receipt: String,
+    result: Option<(std::time::Instant, bool)>,
+}
+
+/// The UI polls this function while painting. A real package can contribute
+/// thousands of filters; check them off the UI thread on a new install or expiry.
+pub(crate) fn kill_switch_status(apps: &[PaidApp]) -> bool {
+    let Some(policy) = PolicyState::current().filter(|policy| policy.matches_route(apps)) else {
+        return false;
+    };
+    if !apps.contains(&PaidApp::ChatGptDesktop) {
+        return true;
+    }
+    static LAST: std::sync::Mutex<Option<CheckedReceipt>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else { return false };
+    if let Some(entry) = last.as_ref().filter(|entry| entry.receipt == policy.chatgpt_receipt) {
+        match entry.result {
+            None => return false,
+            Some((at, ok)) if at.elapsed() < Duration::from_secs(30) => return ok,
+            _ => {}
+        }
+    }
+    *last = Some(CheckedReceipt {
+        receipt: policy.chatgpt_receipt.clone(),
+        result: None,
+    });
+    let checker = std::thread::Builder::new()
+        .name("paid-filter-check".into())
+        .spawn(move || {
+            let valid = policy.verified_chatgpt_packages().is_ok();
+            if let Ok(mut last) = LAST.lock() {
+                if let Some(entry) = last.as_mut().filter(|entry| entry.receipt == policy.chatgpt_receipt) {
+                    entry.result = Some((std::time::Instant::now(), valid));
+                }
+            }
+        });
+    if checker.is_err() {
+        if let Some(entry) = last.as_mut() {
+            entry.result = Some((std::time::Instant::now(), false));
+        }
+    }
+    false
 }
 
 struct StrictTargets {
@@ -1526,6 +1718,9 @@ struct StrictTargets {
     desktop_programs: Vec<PathBuf>,
     loopback_programs: Vec<PathBuf>,
     packages: Vec<&'static str>,
+    chatgpt_packages: Vec<String>,
+    chatgpt_families: Vec<String>,
+    chatgpt_programs: Vec<PathBuf>,
     ides: Vec<Ide>,
     ide_programs: Vec<PathBuf>,
     hub: Option<crate::paid_ide_hub::Hub>,
@@ -1538,6 +1733,9 @@ impl StrictTargets {
             desktop_programs: Vec::new(),
             loopback_programs: Vec::new(),
             packages: Vec::new(),
+            chatgpt_packages: Vec::new(),
+            chatgpt_families: Vec::new(),
+            chatgpt_programs: Vec::new(),
             ides: Vec::new(),
             ide_programs: Vec::new(),
             hub: None,
@@ -1604,6 +1802,22 @@ impl StrictTargets {
             }
             targets.packages.extend(CLAUDE_FAMILIES);
         }
+        if apps.contains(&PaidApp::ChatGptDesktop) {
+            targets.chatgpt_families.extend(chatgpt_desktop::desktop_families());
+            for package in chatgpt_desktop::packages()? {
+                chatgpt_desktop::collect_exes(&package.root, &mut targets.chatgpt_programs)?;
+                targets.chatgpt_packages.push(package.deployment());
+                targets.chatgpt_families.push(package.family);
+            }
+            targets.chatgpt_families.sort();
+            targets.chatgpt_families.dedup();
+            let daemon = chatgpt_desktop::daemon_programs()?;
+            targets
+                .chatgpt_packages
+                .extend(daemon.iter().map(|path| chatgpt_desktop::daemon_deployment(path)));
+            targets.chatgpt_programs.extend(daemon);
+            targets.chatgpt_programs = dedup_paths_canonical(targets.chatgpt_programs);
+        }
         if apps.contains(&PaidApp::ClaudeCode) {
             match find_claude_code().as_deref().and_then(claude_code_native_exe) {
                 Some(exe) => targets.programs.push(exe),
@@ -1654,14 +1868,13 @@ impl StrictTargets {
                 programs: &self.desktop_programs,
             },
         );
-        let state = PolicyState {
-            schema: POLICY_SCHEMA,
-            port,
-            apps: apps.iter().map(|app| app.id().to_string()).collect(),
-            ide_port: self.hub.as_ref().map(|hub| hub.port),
-            package_families: self.packages.iter().map(|family| (*family).into()).collect(),
-        };
-        let state = serde_json::to_string(&state).map_err(|error| error.to_string())?;
+        let families: Vec<_> = self.chatgpt_families.iter().map(String::as_str).collect();
+        let chatgpt = apps.contains(&PaidApp::ChatGptDesktop).then_some(
+            crate::paid_firewall::ChatGptGuard {
+                programs: &self.chatgpt_programs,
+                packages: &families,
+            },
+        );
         let marker = policy_file();
         let previous = match fs::read_to_string(&marker) {
             Ok(text) => Some(text),
@@ -1669,7 +1882,7 @@ impl StrictTargets {
             Err(error) => return Err(error.to_string()),
         };
         crate::patch_ide::write_atomic(&marker, "pending").map_err(|error| error.to_string())?;
-        if let Err(error) = crate::paid_firewall::install(
+        let chatgpt_receipt = match crate::paid_firewall::install(
             &self.programs,
             &self.packages,
             &crate::background::installed_exe(),
@@ -1677,23 +1890,41 @@ impl StrictTargets {
             ipc,
             desktop_extra,
             &self.loopback_programs,
+            chatgpt,
         ) {
-            let restore = match previous {
-                Some(text) => crate::patch_ide::write_atomic(&marker, &text)
-                    .map_err(|error| error.to_string()),
-                None => remove_file_if_exists(&marker),
-            };
-            return match restore {
-                Ok(()) => Err(error),
-                Err(restore) => Err(format!("{error}. Восстановление состояния правил: {restore}")),
-            };
-        }
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let restore = match previous {
+                    Some(text) => crate::patch_ide::write_atomic(&marker, &text)
+                        .map_err(|error| error.to_string()),
+                    None => remove_file_if_exists(&marker),
+                };
+                return match restore {
+                    Ok(()) => Err(error),
+                    Err(restore) => Err(format!("{error}. Восстановление состояния правил: {restore}")),
+                };
+            }
+        };
         verify_paid_listener(port)?;
+        let state = PolicyState {
+            schema: POLICY_SCHEMA,
+            port,
+            apps: apps.iter().map(|app| app.id().to_string()).collect(),
+            ide_port: self.hub.as_ref().map(|hub| hub.port),
+            package_families: self.packages.iter().map(|family| (*family).into()).collect(),
+            chatgpt_packages: self.chatgpt_packages.clone(),
+            chatgpt_receipt,
+        };
+        state.verify(apps)?;
+        let state = serde_json::to_string(&state).map_err(|error| error.to_string())?;
         crate::patch_ide::write_atomic(&marker, &state).map_err(|error| error.to_string())
     }
 }
 
 fn clear_kill_switch() -> Result<(), String> {
+    if crate::paid::marker().try_exists().map_err(|error| error.to_string())? {
+        return Err("Сначала отключите активные маршруты PAID.".into());
+    }
     if crate::utils::is_admin() || policy_file().is_file() {
         crate::paid_firewall::remove()?;
         remove_file_if_exists(&policy_file())?;
@@ -1786,6 +2017,12 @@ fn configure_app_proxies(
             crate::dns::flush_client_cache();
         }
     }
+    let chatgpt_desktop = apps.contains(&PaidApp::ChatGptDesktop);
+    if previous.contains(&PaidApp::ChatGptDesktop) != chatgpt_desktop
+        || (refresh && chatgpt_desktop)
+    {
+        chatgpt_desktop::configure_shortcut(chatgpt_desktop)?;
+    }
     Ok(())
 }
 
@@ -1843,6 +2080,27 @@ fn ensure_antigravity_patched(apps: &[PaidApp]) -> Result<(), String> {
     ensure_antigravity_patched_in(apps, &installs)
 }
 
+fn check_chatgpt_transition(
+    previous: &[PaidApp],
+    desired: &[PaidApp],
+    refresh: bool,
+    inspect: impl FnOnce(&[PaidApp]) -> Result<Vec<&'static str>, String>,
+) -> Result<(), String> {
+    let active = previous.contains(&PaidApp::ChatGptDesktop);
+    let requested = desired.contains(&PaidApp::ChatGptDesktop);
+    if active == requested && !(requested && refresh) {
+        return Ok(());
+    }
+    if !inspect(&[PaidApp::ChatGptDesktop])?.is_empty() {
+        return Err("Полностью закройте ChatGPT Desktop и Codex Desktop, включая значок в трее, затем повторите переключение PAID.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_paid_cleanup() -> Result<(), String> {
+    check_chatgpt_transition(&crate::paid::active_apps(), &[], false, running_for)
+}
+
 pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     let desired = normalize_apps(desired);
     if needs_admin_for(&desired) {
@@ -1866,10 +2124,11 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
         }
     }
     let policy = PolicyState::current();
-    let refresh = policy.as_ref().is_none_or(|state| {
-        !state.covers(&previous) || state.port != crate::proxy::paid_port()
-    });
+    let refresh = policy.as_ref().is_none_or(|state| state.verify(&previous).is_err());
     let reapply = refresh || (!previous.is_empty() && desired == previous);
+    let require_closed_chatgpt =
+        || check_chatgpt_transition(&previous, &desired, refresh, running_for);
+    require_closed_chatgpt()?;
     let had_claude_desktop = previous.contains(&PaidApp::ClaudeDesktop);
     let want_claude_desktop = desired.contains(&PaidApp::ClaudeDesktop);
     if want_claude_desktop && (!had_claude_desktop || reapply) {
@@ -1966,6 +2225,9 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
             crate::paid_ide_hub::restore()?;
             remove_file_if_exists(&crate::paid::ide_marker())?;
         }
+        // A stock launch could have opened sockets between the first check and
+        // the WFP transaction. Commit alone does not drain pre-existing flows.
+        require_closed_chatgpt()?;
         write_apps(&desired)
     })();
     if let Err(error) = result {
@@ -2029,26 +2291,85 @@ pub fn disable() -> Result<(), String> {
 
 pub fn clean() -> Result<(), String> {
     let _transition = lock_transition()?;
+    check_paid_cleanup()?;
     if crate::paid::is_app_active(PaidApp::CodexCli) {
         configure_codex_cli(false)?;
     }
     configure_gemini_desktop(false)?;
     claude_proxy_policy("remove", "")?;
+    chatgpt_desktop::configure_shortcut(false)?;
     crate::paid_ide_hub::restore()?;
-    clear_kill_switch()?;
+    remove_file_if_exists(&crate::paid::ide_marker())?;
+    disable_claude_code()?;
+    let _ = crate::endpoint::remove_paid_proxy_env()?;
+    // Keep the kernel blocks through config restoration and publication. If
+    // cleanup stops here, the policy file lets a subsequent cleanup finish.
+    check_paid_cleanup()?;
+    write_apps(&[])?;
     if crate::utils::is_admin() {
         remove_firewall_rules()?;
     }
-    remove_file_if_exists(&crate::paid::ide_marker())?;
-    remove_file_if_exists(&crate::paid::marker())?;
-    disable_claude_code()?;
-    let _ = crate::endpoint::remove_paid_proxy_env()?;
+    clear_kill_switch()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elevated_worker_rejects_a_different_windows_account() {
+        let current = crate::paid_firewall::current_sid().unwrap();
+        assert!(check_worker_user(Some(&current)).is_ok());
+        assert!(check_worker_user(Some("unknown initiating account")).is_err());
+        assert!(check_worker_user(None).is_ok());
+    }
+
+    #[test]
+    fn chatgpt_transition_requires_a_verified_exit_on_enable_disable_and_repair() {
+        let desktop = [PaidApp::ChatGptDesktop];
+        for (previous, desired, refresh) in [
+            (&[][..], &desktop[..], false),
+            (&desktop[..], &[][..], false),
+            (&desktop[..], &desktop[..], true),
+        ] {
+            assert!(check_chatgpt_transition(previous, desired, refresh, |apps| {
+                assert_eq!(apps, &desktop);
+                Ok(vec![PaidApp::ChatGptDesktop.label()])
+            })
+            .is_err());
+            assert_eq!(
+                check_chatgpt_transition(previous, desired, refresh, |_| {
+                    Err("process inspection unavailable".into())
+                }),
+                Err("process inspection unavailable".into())
+            );
+            assert!(check_chatgpt_transition(previous, desired, refresh, |_| Ok(vec![])).is_ok());
+        }
+        let with_claude = [PaidApp::ChatGptDesktop, PaidApp::ClaudeCode];
+        check_chatgpt_transition(&desktop, &with_claude, false, |_| {
+            panic!("an unchanged protected ChatGPT installation need not exit")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn chatgpt_policy_needs_a_paid_port_packages_and_a_kernel_receipt() {
+        let apps = [PaidApp::ChatGptDesktop];
+        let mut policy: PolicyState = serde_json::from_value(serde_json::json!({
+            "schema": POLICY_SCHEMA, "port": crate::proxy::DEFAULT_PAID_PORT,
+            "apps": ["chatgpt-desktop"], "chatgpt_packages": ["OpenAI.Codex_example"]
+        }))
+        .unwrap();
+        assert!(!policy.covers(&apps));
+        policy.chatgpt_receipt = "installed generation".into();
+        assert!(policy.covers(&apps));
+        policy.port = crate::proxy::DEFAULT_PORT;
+        assert!(!policy.covers(&apps));
+        policy.port = crate::proxy::DEFAULT_PAID_PORT;
+        policy.chatgpt_packages.clear();
+        assert!(!policy.covers(&apps));
+    }
 
     #[test]
     fn codex_profiles_scope_proxy_to_the_command_and_restore_existing_bytes() {
@@ -2470,6 +2791,8 @@ public static class Program {{
             apps: vec!["codex-cli".into()],
             ide_port: None,
             package_families: Vec::new(),
+            chatgpt_packages: Vec::new(),
+            chatgpt_receipt: String::new(),
         };
         assert!(!legacy_policy.covers(&[PaidApp::CodexCli]));
         let current_policy = PolicyState {

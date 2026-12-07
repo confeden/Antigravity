@@ -709,7 +709,10 @@ impl PaidActivation {
             } else {
                 "Отключить маршрутизацию PAID"
             });
-            ui.label(if enable_mode {
+            let chatgpt_running = names.contains(&PaidApp::ChatGptDesktop.label());
+            ui.label(if chatgpt_running {
+                "Для переключения маршрута полностью закройте ChatGPT Desktop и Codex Desktop, включая значок в трее."
+            } else if enable_mode {
                 "Рекомендуется вручную закрыть следующие программы перед активацией:"
             } else if names.contains(&PaidApp::ClaudeDesktop.label()) {
                 "Перед отключением PAID выйдите из Claude Desktop через значок в трее."
@@ -719,7 +722,11 @@ impl PaidActivation {
             for name in names {
                 ui.label(*name);
             }
-            if enable_mode {
+            if chatgpt_running && enable_mode {
+                ui.label("После включения откройте «ChatGPT (PAID)» из меню «Пуск».");
+            } else if chatgpt_running && names.contains(&PaidApp::ClaudeDesktop.label()) {
+                ui.label("Перед отключением PAID также выйдите из Claude Desktop через значок в трее.");
+            } else if enable_mode {
                 ui.label(if names.contains(&PaidApp::ClaudeDesktop.label()) {
                     "Выйдите из Claude через трей и снова откройте его из меню «Пуск»."
                 } else {

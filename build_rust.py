@@ -1748,6 +1748,11 @@ def main(argv=None):
         help="Локальная тестовая сборка в release/ для ярлыка build_rust Portable.lnk.",
     )
     parser.add_argument(
+        "--release",
+        action="store_true",
+        help="Собрать --portable в release-профиле (stripped LTO, без UPX).",
+    )
+    parser.add_argument(
         "--allow-stale-dns-ai",
         action="store_true",
         help="Разрешить публикацию релиза, даже если адреса DNS-AI расходятся с endpoints.json.",
@@ -1786,7 +1791,8 @@ def main(argv=None):
                 f.write(synced)
 
         # 2. Build setup.
-        print("[INFO] Быстрая тестовая компиляция..." if args.portable
+        print("[INFO] Сборка portable (Release mode, stripped)..." if (args.portable and args.release)
+              else "[INFO] Быстрая тестовая компиляция..." if args.portable
               else "[INFO] Запуск параллельной компиляции (Release mode, BelowNormal)...")
         installer_compiler = None if args.portable else find_iscc()
         cargo_env = os.environ.copy()
@@ -1798,7 +1804,7 @@ def main(argv=None):
             config_rustflags("x86_64-pc-windows-msvc")
             + remap_prefix_flags(home, os.getcwd(), cargo_home)
         )
-        lld_link = None if args.portable else find_lld_link()
+        lld_link = None if (args.portable and not args.release) else find_lld_link()
         if lld_link:
             win_flags.extend(["-C", f"linker={lld_link}"])
         cargo_env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(win_flags)
@@ -1820,7 +1826,10 @@ def main(argv=None):
         _cleanup_orphaned_staging(target_dir)
 
         if args.portable:
-            command = ["cargo", "build", "--bin", "ag_unlocker", "--target-dir", target_dir]
+            command = ["cargo", "build"]
+            if args.release:
+                command.append("--release")
+            command.extend(["--bin", "ag_unlocker", "--target-dir", target_dir])
             build = cargo_build(command, env=cargo_env)
             built_exe = build.executables.get("ag_unlocker")
             if not built_exe or not os.path.isfile(built_exe):

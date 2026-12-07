@@ -90,6 +90,9 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
         let label = match o.kind {
             crate::ls_log::OverloadKind::Capacity => "Ошибка 503 (нет мощностей у Google",
             crate::ls_log::OverloadKind::Quota => "Ошибка 429 (исчерпан лимит токенов",
+            crate::ls_log::OverloadKind::Safety => {
+                "Фильтр безопасности Google (unsafe / prohibited content"
+            }
         };
         let _ = writeln!(
             out,

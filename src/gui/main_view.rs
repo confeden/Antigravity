@@ -1329,7 +1329,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         let active = crate::paid::active_apps();
         (
             !active.is_empty(),
-            !active.is_empty() && crate::paid_windows::kill_switch_configured(&active),
+            !active.is_empty() && crate::paid_windows::kill_switch_status(&active),
         )
     };
     #[cfg(not(windows))]
@@ -1726,9 +1726,7 @@ fn paid_group_section(
                         && item.found
                         && implemented
                         && (paid_eligible || on);
-                    let tip = if let Some(reason) = item.app.unavailable_reason() {
-                        reason
-                    } else if !item.found {
+                    let tip = if !item.found {
                         "Приложение не найдено"
                     } else if !paid_eligible && !item.active {
                         if item.app.supports_free() {
@@ -1752,11 +1750,12 @@ fn paid_group_section(
                     }
                     if !item.found {
                         ui.label(egui::RichText::new("Не найден").size(13.0).color(colors.muted));
-                    } else if let Some(reason) = item.app.unavailable_reason() {
-                        ui.label(egui::RichText::new(reason).size(13.0).color(colors.muted));
                     }
                 });
             });
+            if item.app == crate::paid::PaidApp::ChatGptDesktop && item.active {
+                widgets::hint(ui, "Запуск через меню «Пуск» → «ChatGPT (PAID)». Для дополнительных версий есть ярлыки с именем пакета.");
+            }
         });
     }
 }
@@ -2680,7 +2679,7 @@ mod panel_tests {
     }
 
     #[test]
-    fn paid_group_section_hides_found_and_powershell_labels_and_shows_unavailable_reason() {
+    fn paid_group_section_shows_the_protected_chatgpt_launch_entry() {
         use crate::paid::{PaidApp, PaidAppStatus, PaidGroup};
         let ctx = egui::Context::default();
         theme::apply(&ctx);
@@ -2715,7 +2714,7 @@ mod panel_tests {
                 app: PaidApp::ChatGptDesktop,
                 found: true,
                 path_hint: Some("OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0".into()),
-                active: false,
+                active: true,
             },
         ];
         let output = ctx.run_ui(input, |root| {
@@ -2755,7 +2754,7 @@ mod panel_tests {
         assert!(!texts.iter().any(|t| t == "PowerShell"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Не найден"), "{texts:?}");
         assert!(
-            texts.iter().any(|t| t == "Режим PAID пока недоступен"),
+            texts.iter().any(|t| t.contains("ChatGPT (PAID)")),
             "{texts:?}"
         );
     }

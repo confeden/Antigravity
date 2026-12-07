@@ -185,7 +185,12 @@ pub const LISTEN_PORT: u16 = 53;
 /// 68 = Stop existing group proxy tunnels when FREE is switched off.
 /// 69 = Multi-node PAID failover, RU1 load-ranked directory, and sticky route pinning.
 /// 70 = Distinguish individual account sign-in location denials in the journal.
-pub const RELAY_VERSION: u32 = 71;
+/// 72 = Protected ChatGPT Desktop launch and PAID routing for its Windows packages.
+/// 73 = Block unproxied stock ChatGPT Desktop launches during PAID and integrate Cockpit Tools CDP/relaunch.
+/// 74 = Deliver blocked-launch notice via WTSSendMessageW and Cockpit relaunches via Interactive user session from S4U Session 0.
+/// 75 = Defer Antigravity shortcut launches until PAID transition & stale processes exit, and inject fresh proxy env.
+/// 76 = Detect Google safety/unsafe blocks in Antigravity status and eliminate hot-loop PROCESS_VM_READ in ChatGPT launch guard.
+pub const RELAY_VERSION: u32 = 76;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

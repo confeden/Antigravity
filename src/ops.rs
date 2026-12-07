@@ -769,7 +769,7 @@ fn startup_housekeeping(ctx: &mut Ctx) {
     let paid_startup = {
         let apps = crate::paid::active_apps();
         if apps.is_empty()
-            || (crate::paid_windows::kill_switch_configured(&apps)
+            || (crate::paid_windows::verify_kill_switch(&apps).is_ok()
                 && !background::relay_is_outdated())
         {
             false

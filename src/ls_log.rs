@@ -77,6 +77,35 @@ const OVERLOAD_503: &str = "unavailable (code 503)";
 /// server overload.
 const OVERLOAD_429: &str = "resource_exhausted (code 429)";
 const OVERLOAD_TRAFFIC: &str = "experiencing high traffic";
+/// Google blocked the turn or action via its safety / prohibited-content policy
+/// (`FINISH_REASON_PROHIBITED_CONTENT`, `The response was blocked by content safety
+/// filters.`, etc.). The request reached Google and is not an Unlocker or PAID failure.
+const SAFETY_MARKERS: &[&str] = &[
+    "blocked by content safety filters",
+    "flagged as potentially unsafe",
+    "finish_reason_prohibited_content",
+    "finish_reason_generated_content_safety",
+    "finish_reason_generated_content_prohibited",
+    "finish_reason_generated_audio_safety",
+    "finish_reason_generated_image_safety",
+    "finish_reason_generated_video_safety",
+    "finish_reason_generated_content_blocklist",
+    "finish_reason_blocklist",
+    "finish_reason_input_minor_safety",
+    "finish_reason_output_minor_safety",
+    "finish_reason_input_identifiable_person_safety",
+    "finish_reason_input_speech_safety",
+    "finish_reason_output_audio_safety",
+    "finish_reason_image_prohibited_input_content",
+    "finish_reason_image_recitation",
+    "granular_finish_reason_blocklist",
+    "granular_finish_reason_recitation",
+    "\"finishreason\": \"safety\"",
+    "\"finishreason\": \"prohibited_content\"",
+    "\"finishreason\": \"blocklist\"",
+    "\"blockreason\": \"safety\"",
+    "\"blockreason\": \"prohibited_content\"",
+];
 /// Google's own fault, not a capacity one: `INTERNAL (code 500)`. Counted for
 /// the report only - the card does not tell anyone to pick another model for it.
 const SERVER_500: &str = "internal (code 500)";
@@ -619,9 +648,11 @@ pub struct History {
 pub enum OverloadKind {
     Capacity,
     Quota,
+    Safety,
 }
 
-/// The newest 503 "no capacity" or 429 token/credit exhaustion a client log carries.
+/// The newest 503 "no capacity", 429 token/credit exhaustion, or Google
+/// content-safety block a client log carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Overload {
     pub ago: Duration,
@@ -631,7 +662,8 @@ pub struct Overload {
     pub model: String,
 }
 
-/// Classifies a line where Google rejected the request due to capacity or quota.
+/// Classifies a line where Google rejected the request due to capacity, quota,
+/// or content-safety filtering.
 fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
     if [OVERLOAD_503, OVERLOAD_TRAFFIC]
         .iter()
@@ -640,6 +672,11 @@ fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
         Some(OverloadKind::Capacity)
     } else if contains_ci(line, OVERLOAD_429.as_bytes()) {
         Some(OverloadKind::Quota)
+    } else if SAFETY_MARKERS
+        .iter()
+        .any(|n| contains_ci(line, n.as_bytes()))
+    {
+        Some(OverloadKind::Safety)
     } else {
         None
     }
@@ -685,11 +722,18 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             let answered = is_answer(line.as_bytes());
             let dropped = is_stream_drop(line.as_bytes());
             let overload = overload_kind(line.as_bytes());
-            let server_error =
-                overload.is_some() || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
+            let server_error = matches!(
+                overload,
+                Some(OverloadKind::Capacity | OverloadKind::Quota)
+            ) || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
             let account_location = is_account_location_error(line.as_bytes());
-            if refusals == 0 && !answered && !dropped && !server_error && !unauthorized
+            if refusals == 0
+                && !answered
+                && !dropped
+                && overload.is_none()
+                && !server_error
+                && !unauthorized
                 && !account_location
             {
                 continue;
@@ -1781,6 +1825,18 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert_eq!(
             overload_kind(b"Run: attempt 1 failed (INTERNAL (code 500): Internal error encountered.)"),
             None
+        );
+        assert_eq!(
+            overload_kind(b"The response was blocked by content safety filters."),
+            Some(OverloadKind::Safety)
+        );
+        assert_eq!(
+            overload_kind(b"stream ended with FINISH_REASON_PROHIBITED_CONTENT"),
+            Some(OverloadKind::Safety)
+        );
+        assert_eq!(
+            overload_kind(b"This action has been flagged as potentially unsafe."),
+            Some(OverloadKind::Safety)
         );
         assert!(contains_ci(
             b"attempt 1 failed (INTERNAL (code 500): x",

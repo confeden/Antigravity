@@ -132,10 +132,11 @@ pub fn flush_client_cache() -> bool {
     // No such export: the whole cache, then. Heavier than needed and not free
     // for the rest of the machine, so it is the fallback and not the first
     // choice.
-    std::process::Command::new("ipconfig")
-        .arg("/flushdns")
+    let mut cmd = std::process::Command::new("ipconfig");
+    cmd.arg("/flushdns")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::utils::no_window(&mut cmd)
         .status()
         .is_ok_and(|s| s.success())
 }

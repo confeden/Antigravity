@@ -19,6 +19,9 @@ use windows_sys::Win32::System::Threading::*;
 pub const FLAG: &str = "--desktop-launch";
 pub const SHORTCUT_FLAG: &str = "--desktop-shortcut";
 const OWNER: &str = "AGUnlocker";
+const PAID_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const PAID_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const ELECTRON_SETTLE_DELAY: Duration = Duration::from_millis(300);
 
 pub fn shortcut_helper() -> PathBuf {
     crate::dns_forwarder::log_dir().join("ag_launch.exe")
@@ -85,7 +88,7 @@ fn configure_shortcut(enable: bool) -> Result<(), String> {
     let script = format!(
         r#"$ErrorActionPreference='Stop'; $enable={enable}; $flag='{SHORTCUT_FLAG}';
 $helper='{helper}'; $source='{source}';
-$path=Join-Path ([Environment]::GetFolderPath('Programs')) 'Antigravity.lnk';
+$app = $null;
 if ($enable) {{
     $key = 'HKCU:\Software\121a0be4-63bd-531e-acf8-fc3924c7e984';
     if (!(Test-Path -LiteralPath $key)) {{ return }}
@@ -95,7 +98,17 @@ if ($enable) {{
     $app = Join-Path $install.InstallLocation 'Antigravity.exe';
     if (!(Test-Path -LiteralPath $app -PathType Leaf)) {{ return }}
 }}
-{SHORTCUT_SCRIPT}"#,
+function Apply-Shortcut([string]$path) {{
+{SHORTCUT_SCRIPT}
+}}
+foreach ($folder in @('Programs', 'Desktop')) {{
+    $dir = [Environment]::GetFolderPath($folder)
+    if ($dir) {{ Apply-Shortcut (Join-Path $dir 'Antigravity.lnk') }}
+}}
+if ($env:APPDATA) {{
+    $tb = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Antigravity.lnk'
+    Apply-Shortcut $tb
+}}"#,
         helper = quote(&shortcut_helper()),
         source = quote(&crate::background::installed_exe()),
     );
@@ -111,6 +124,139 @@ if ($enable) {{
     }
 }
 
+fn is_install_antigravity_process(app: &Path, path: &Path) -> bool {
+    if path.as_os_str().eq_ignore_ascii_case(app.as_os_str()) {
+        return true;
+    }
+    let Some(install_root) = app.parent() else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(install_root) else {
+        return false;
+    };
+    let lower_rel = rel.to_string_lossy().to_ascii_lowercase();
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower_name = file_name.to_ascii_lowercase();
+    lower_name.starts_with("language_server")
+        && lower_name.ends_with(".exe")
+        && (lower_rel.starts_with("resources\\bin\\") || lower_rel.starts_with("resources/bin/"))
+}
+
+fn stale_processes_in_install(
+    app: &Path,
+    procs: &[(u32, String, Option<PathBuf>, Vec<u16>)],
+    paid_active: bool,
+    paid_port: u16,
+) -> Vec<u32> {
+    procs
+        .iter()
+        .filter_map(|(pid, _, path, block)| {
+            let path = path.as_deref()?;
+            if !is_install_antigravity_process(app, path) {
+                return None;
+            }
+            let ag_proxy = crate::stale_env::block_var_value(block, crate::endpoint::PROXY_ENV_VAR);
+            let points_to_paid = crate::paid_windows::env_points_to_port(ag_proxy.as_deref(), paid_port);
+            let stale = if paid_active {
+                !points_to_paid
+            } else {
+                points_to_paid
+            };
+            stale.then_some(*pid)
+        })
+        .collect()
+}
+
+fn wait_for_transition_lock_at(lock_path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut waited = false;
+    loop {
+        let locked = match fs::OpenOptions::new().read(true).write(true).open(lock_path) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => false,
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(fs::TryLockError::Error(_)) => false,
+            },
+            Err(_) => false,
+        };
+        if !locked || Instant::now() >= deadline {
+            return waited;
+        }
+        waited = true;
+        std::thread::sleep(PAID_POLL_INTERVAL);
+    }
+}
+
+fn wait_for_launch_readiness(app: &Path) -> bool {
+    let mut waited =
+        wait_for_transition_lock_at(&crate::paid_windows::transition_lock_path(), PAID_READY_TIMEOUT);
+    let paid_active = crate::paid::is_app_active(crate::paid::PaidApp::AntigravityDesktop);
+    let paid_port = crate::proxy::paid_port();
+    let deadline = Instant::now() + PAID_READY_TIMEOUT;
+    loop {
+        let procs = crate::stale_env::running_processes_with_env();
+        let stale = stale_processes_in_install(app, &procs, paid_active, paid_port);
+        if stale.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            crate::watchdog::log(&format!(
+                "Desktop launch: timed out waiting for old Antigravity processes to exit ({stale:?})"
+            ));
+            break;
+        }
+        waited = true;
+        std::thread::sleep(PAID_POLL_INTERVAL);
+    }
+    waited
+}
+
+fn resolve_launch_proxy_env(
+    paid_active: bool,
+    paid_port: u16,
+    free_wanted: bool,
+    free_url: &str,
+    inherited_proxy: Option<&str>,
+) -> Option<Option<String>> {
+    if paid_active {
+        return Some(Some(crate::proxy::url_at(paid_port)));
+    }
+    if inherited_proxy.is_some_and(|v| crate::paid_windows::env_points_to_port(Some(v), paid_port))
+    {
+        return Some(if free_wanted {
+            Some(free_url.to_owned())
+        } else {
+            None
+        });
+    }
+    None
+}
+
+fn configure_launch_proxy_env(cmd: &mut Command) {
+    let paid_active = crate::paid::is_app_active(crate::paid::PaidApp::AntigravityDesktop);
+    let paid_port = crate::proxy::paid_port();
+    let free_wanted = crate::settings::free_bypass_wanted();
+    let free_url = crate::proxy::proxy_url();
+    let inherited = std::env::var(crate::endpoint::PROXY_ENV_VAR).ok();
+    match resolve_launch_proxy_env(
+        paid_active,
+        paid_port,
+        free_wanted,
+        &free_url,
+        inherited.as_deref(),
+    ) {
+        Some(Some(url)) => {
+            cmd.env(crate::endpoint::PROXY_ENV_VAR, url);
+        }
+        Some(None) => {
+            cmd.env_remove(crate::endpoint::PROXY_ENV_VAR);
+        }
+        None => {}
+    }
+}
+
 pub fn run_shortcut() {
     let mut args = std::env::args_os().skip(2);
     let Some(app) = args.next().map(PathBuf::from).filter(|p| is_desktop_exe(p)) else {
@@ -118,6 +264,9 @@ pub fn run_shortcut() {
         return;
     };
     let args: Vec<_> = args.collect();
+    if wait_for_launch_readiness(&app) {
+        std::thread::sleep(ELECTRON_SETTLE_DELAY);
+    }
     let has_updated = args.iter().any(|a| a == "--updated");
     if crate::settings::auto_patch_wanted() {
         let server = app
@@ -134,7 +283,10 @@ pub fn run_shortcut() {
             crate::watchdog::log(&format!("Desktop launch patch skipped: {e}"));
         }
     }
-    if let Err(e) = Command::new(&app).args(args).spawn() {
+    let mut cmd = Command::new(&app);
+    cmd.args(args);
+    configure_launch_proxy_env(&mut cmd);
+    if let Err(e) = cmd.spawn() {
         report_launch_error(&e.to_string());
     }
 }
@@ -635,6 +787,95 @@ if ($link.TargetPath -ne $app -or $link.Arguments -or $link.WorkingDirectory -ne
         );
         assert!(stamp_matches(&stamp, &server));
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stale_process_detection_and_transition_wait_defer_cleanly() {
+        let app = PathBuf::from(r"C:\Apps\Antigravity\Antigravity.exe");
+        let ls = PathBuf::from(r"C:\Apps\Antigravity\resources\bin\language_server.exe");
+        let other_ls = PathBuf::from(r"C:\Other\resources\bin\language_server.exe");
+        let make_block = |vars: &[&str]| {
+            let mut out = Vec::new();
+            for var in vars {
+                out.extend(var.encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        let procs = vec![
+            (
+                10,
+                "Antigravity.exe".into(),
+                Some(app.clone()),
+                make_block(&["AG_LS_PROXY=http://127.0.0.1:53129"]),
+            ),
+            (
+                11,
+                "language_server.exe".into(),
+                Some(ls.clone()),
+                make_block(&[]),
+            ),
+            (
+                12,
+                "Antigravity.exe".into(),
+                Some(app.clone()),
+                make_block(&["AG_LS_PROXY=http://127.0.0.1:53130"]),
+            ),
+            (
+                13,
+                "language_server.exe".into(),
+                Some(other_ls),
+                make_block(&[]),
+            ),
+        ];
+        assert_eq!(stale_processes_in_install(&app, &procs, true, 53130), vec![10, 11]);
+        assert_eq!(stale_processes_in_install(&app, &procs, false, 53130), vec![12]);
+
+        assert_eq!(
+            resolve_launch_proxy_env(true, 53130, false, "http://127.0.0.1:53129", None),
+            Some(Some("http://127.0.0.1:53130".into()))
+        );
+        assert_eq!(
+            resolve_launch_proxy_env(
+                false,
+                53130,
+                false,
+                "http://127.0.0.1:53129",
+                Some("http://127.0.0.1:53130"),
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            resolve_launch_proxy_env(
+                false,
+                53130,
+                false,
+                "http://127.0.0.1:53129",
+                Some("http://custom-proxy:8080"),
+            ),
+            None
+        );
+
+        let dir = std::env::temp_dir().join(format!("agu-lock-wait-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("paid-transition.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(file);
+        });
+        assert!(wait_for_transition_lock_at(&lock_path, Duration::from_secs(3)));
+        release.join().unwrap();
+        assert!(!wait_for_transition_lock_at(&lock_path, Duration::from_secs(1)));
         fs::remove_dir_all(&dir).ok();
     }
 }

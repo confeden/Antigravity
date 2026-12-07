@@ -574,6 +574,17 @@ pub fn headline(f: &Facts) -> Headline {
                 ),
                 action: None,
             },
+            crate::ls_log::OverloadKind::Safety => Headline {
+                tone: Tone::Action,
+                title: "Ответ заблокирован фильтром безопасности Google".into(),
+                detail: format!(
+                    "Фильтр безопасности Google отклонил запрос или ответ (unsafe / prohibited \
+                     content){which} — {}. Анлокер и сервер PAID тут ни при чём: запрос дошёл до \
+                     Google и сработало ограничение контента. Измените формулировку или начните новый чат.",
+                    ago_text(*ago)
+                ),
+                action: None,
+            },
         };
     }
 
@@ -1377,6 +1388,28 @@ mod tests {
             ..quota
         };
         assert_ne!(headline(&refused_after).title, "Закончился лимит токенов");
+    }
+
+    #[test]
+    fn a_safety_block_explains_google_filter_not_unlocker_or_paid() {
+        let safety = Facts {
+            overloaded: Some((secs(30), crate::ls_log::OverloadKind::Safety, String::new())),
+            answer: Some(secs(900)),
+            ..working()
+        };
+        let h = headline(&safety);
+        assert_eq!(h.title, "Ответ заблокирован фильтром безопасности Google");
+        assert!(h.detail.contains("PAID"), "{}", h.detail);
+        assert!(h.detail.contains("unsafe"), "{}", h.detail);
+
+        let answered = Facts {
+            answer: Some(secs(5)),
+            ..safety
+        };
+        assert_ne!(
+            headline(&answered).title,
+            "Ответ заблокирован фильтром безопасности Google"
+        );
     }
 
     #[test]

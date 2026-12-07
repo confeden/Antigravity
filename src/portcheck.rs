@@ -133,6 +133,11 @@ pub fn listener_path(addr: SocketAddr) -> Option<std::path::PathBuf> {
     listener_pid(addr, Proto::Tcp).and_then(process_image)
 }
 
+#[cfg(windows)]
+pub(crate) fn tcp_listener_owner(addr: SocketAddr) -> Option<u32> {
+    tcp_listener_pid(addr)
+}
+
 /// The PID holding `addr` itself, or on the wildcard for its port - the two
 /// that can stand in its way. A listener on another loopback address with the
 /// same port does not, and blaming it would send the user after the wrong
