@@ -2,8 +2,6 @@
 
 Утилита локальной сетевой маршрутизации, настройки DNS/прокси и совместимости среды для Windows, Linux и macOS, поддерживающая Antigravity 2.0, Antigravity IDE, Antigravity CLI и расширение Antigravity для VS Code. Настройка выполняется локально один раз для компьютера, а после обновлений клиента локальная конфигурация автоматически восстанавливается.
 
-Видеоинструкция: https://youtu.be/aybWT_7wtqA
-
 ## Установка
 
 1. Скачайте установщик `AI_Unlocker_setup-<версия>.exe` в [Releases](https://github.com/confeden/Antigravity/releases), запустите его и откройте **AI Unlocker** из меню «Пуск». Установите Antigravity с [официального сайта](https://antigravity.google/download).
