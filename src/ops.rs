@@ -1665,8 +1665,26 @@ fn repair(ctx: &mut Ctx) {
     ctx.log(Level::Ok, "Служба обхода переустановлена и запущена.");
     #[cfg(windows)]
     {
-        let apps = crate::paid::active_apps();
+        let mut apps = crate::paid::active_apps();
         if !apps.is_empty() {
+            let installs = collect_install_rows_fast();
+            let discovered = crate::paid_windows::discover_apps(&installs);
+            let missing: Vec<_> = apps
+                .iter()
+                .copied()
+                .filter(|app| discovered.iter().any(|row| row.app == *app && !row.found))
+                .collect();
+            if !missing.is_empty() {
+                let names: Vec<_> = missing.iter().map(|app| app.label()).collect();
+                ctx.log(
+                    Level::Warn,
+                    format!(
+                        "Пропускаю отсутствующие приложения в PAID: {}",
+                        names.join(", ")
+                    ),
+                );
+                apps.retain(|app| !missing.contains(app));
+            }
             match crate::paid_windows::apply_apps(&apps) {
                 Ok(()) => ctx.log(Level::Ok, "Защита PAID применена."),
                 Err(error) => ctx.log(Level::Err, format!("Не удалось применить защиту PAID: {error}")),

@@ -189,6 +189,10 @@ const FIXING_FOR: Duration = Duration::from_secs(10 * 60);
 /// more. A note stamped earlier is an answer to something else (I58).
 const EPISODE_SLACK: u64 = 3;
 
+/// Margin before `answer_at` for the relay's `last_ok` proof: `watch_client_logs`
+/// polls on its own cadence and `answer_at` is quantized to whole seconds.
+const ROUTE_PROOF_SLACK: u64 = 15;
+
 /// Whether the relay's note answers a refusal stamped at `refusal_at`.
 fn answers(episode_at: u64, refusal_at: u64) -> bool {
     episode_at.saturating_add(EPISODE_SLACK) >= refusal_at
@@ -236,8 +240,9 @@ impl Facts {
         let route = answer.and_then(|ago| {
             let answer_at = crate::gate::now_unix().saturating_sub(ago.as_secs());
             let proof = relay?.last_ok.as_ref()?;
-            (proof.at.saturating_add(EPISODE_SLACK) >= answer_at
-                && proof.at <= answer_at.saturating_add(10)
+            // Do not reject `proof.at > answer_at`: when a newer answer lands,
+            // the relay updates `last_ok` before `gate::watch` rescans the log.
+            (proof.at.saturating_add(ROUTE_PROOF_SLACK) >= answer_at
                 && !proof.route.is_empty())
             .then(|| proof.route.clone())
         });
@@ -1585,6 +1590,29 @@ mod tests {
         let facts_paid_proof = Facts::read(&s, &paid_proof_view, Duration::ZERO);
         assert_eq!(
             facts_paid_proof.route.as_deref(),
+            Some(crate::routes::PAID_LABEL)
+        );
+
+        // Newer proof recorded by relay while gate watcher still holds an
+        // older answered sighting must keep the route badge visible.
+        let ahead_proof_view = View {
+            answered: Some(crate::ls_log::Sighting {
+                ago: secs(30),
+                count: 1,
+            }),
+            relay: Some(crate::gate::Report {
+                at: now,
+                last_ok: Some(crate::gate::Proof {
+                    at: now,
+                    route: crate::routes::PAID_LABEL.into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let facts_ahead = Facts::read(&s, &ahead_proof_view, Duration::ZERO);
+        assert_eq!(
+            facts_ahead.route.as_deref(),
             Some(crate::routes::PAID_LABEL)
         );
     }

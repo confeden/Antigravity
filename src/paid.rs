@@ -865,6 +865,7 @@ struct RouteState {
     cached_nodes: Vec<String>,
     cached_relays: Vec<String>,
     cache_expires_at: Option<Instant>,
+    cooldowns: HashMap<String, Instant>,
 }
 
 fn is_valid_relay_host(raw: &str) -> bool {
@@ -935,6 +936,7 @@ fn route_state() -> &'static Mutex<RouteState> {
             cached_nodes: DEFAULT_NODES.iter().map(|s| (*s).to_string()).collect(),
             cached_relays: DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect(),
             cache_expires_at: None,
+            cooldowns: HashMap::new(),
         })
     })
 }
@@ -1352,20 +1354,60 @@ fn current_route_plan() -> Vec<RouteHop> {
             }
         }
     }
-    let Ok(state) = route_state().lock() else {
+    let Ok(mut state) = route_state().lock() else {
         return build_route_plan_with_relays(None, false, false, &[], &[]);
     };
     let now = Instant::now();
+    state.cooldowns.retain(|_, until| *until > now);
+    let ordered_nodes = deprioritize_nodes(&state.cached_nodes, &state.cooldowns, now);
+    let pinned_active = state
+        .pinned
+        .as_deref()
+        .filter(|p| !state.cooldowns.contains_key(*p));
+    let pinned_via_relay = pinned_active.is_some() && state.pinned_via_relay;
     let recheck_direct = state
         .direct_recheck_at
         .map_or(false, |at| now >= at);
     build_route_plan_with_relays(
-        state.pinned.as_deref(),
-        state.pinned_via_relay,
+        pinned_active,
+        pinned_via_relay,
         recheck_direct,
-        &state.cached_nodes,
+        &ordered_nodes,
         &state.cached_relays,
     )
+}
+
+const NODE_COOLDOWN: Duration = Duration::from_secs(90);
+
+fn deprioritize_nodes(
+    nodes: &[String],
+    cooldowns: &HashMap<String, Instant>,
+    now: Instant,
+) -> Vec<String> {
+    let mut healthy = Vec::with_capacity(nodes.len());
+    let mut cooled = Vec::new();
+    for host in nodes {
+        if cooldowns.get(host).is_some_and(|&until| now < until) {
+            cooled.push(host.clone());
+        } else {
+            healthy.push(host.clone());
+        }
+    }
+    healthy.extend(cooled);
+    healthy
+}
+
+fn note_route_cooldown(host: &str) {
+    let Ok(mut state) = route_state().lock() else {
+        return;
+    };
+    state
+        .cooldowns
+        .insert(host.to_string(), Instant::now() + NODE_COOLDOWN);
+    if state.pinned.as_deref() == Some(host) {
+        state.pinned = None;
+        state.pinned_via_relay = false;
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -1390,6 +1432,7 @@ fn record_route_success(hop: &RouteHop) {
         let changed = state.pinned.as_deref() != Some(hop.tls_sni.as_str());
         state.pinned = Some(hop.tls_sni.clone());
         state.pinned_via_relay = hop.via_relay;
+        state.cooldowns.remove(&hop.tls_sni);
         state.direct_recheck_at = hop
             .via_relay
             .then(|| Instant::now() + DIRECT_RECHECK_INTERVAL);
@@ -1418,27 +1461,29 @@ fn execute_gateway_hops<T>(
     mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
     status_of: impl Fn(&T) -> u16,
 ) -> Result<(usize, T), String> {
-    let started = Instant::now();
+    let mut failover_started: Option<Instant> = None;
     let mut errors = Vec::new();
     let mut last_429: Option<(usize, T)> = None;
     let mut last_502: Option<(usize, T)> = None;
-    let mut bad_upstream_nodes: Vec<String> = Vec::new();
+    let mut skipped_nodes: Vec<String> = Vec::new();
+    let mut bad_upstream_count: usize = 0;
     for (idx, hop) in hops.iter().enumerate() {
-        // A 502 came from the exit node dialing upstream; retrying another port or
-        // the relay leg to that exact same exit node hits the same blocked dial path.
-        if bad_upstream_nodes.iter().any(|n| n == &hop.tls_sni) {
+        // A 502 or 429 came from the exit node itself; retrying another port or
+        // the relay leg to that exact same exit node hits the same degraded node.
+        if skipped_nodes.iter().any(|n| n == &hop.tls_sni) {
             continue;
         }
-        if last_502.is_some()
-            && (bad_upstream_nodes.len() > MAX_502_FAILOVERS
-                || started.elapsed() >= GATEWAY_502_FAILOVER_BUDGET)
-        {
-            break;
+        if let Some(fs) = failover_started {
+            if bad_upstream_count > MAX_502_FAILOVERS
+                || fs.elapsed() >= GATEWAY_502_FAILOVER_BUDGET
+            {
+                break;
+            }
         }
-        let per_hop_timeout = if last_502.is_some() {
+        let per_hop_timeout = if let Some(fs) = failover_started {
             reply_timeout.min(
                 GATEWAY_502_FAILOVER_BUDGET
-                    .saturating_sub(started.elapsed())
+                    .saturating_sub(fs.elapsed())
                     .max(CONNECT_TIMEOUT),
             )
         } else {
@@ -1447,11 +1492,16 @@ fn execute_gateway_hops<T>(
         match attempt(hop, per_hop_timeout) {
             Ok(reply) => match status_of(&reply) {
                 429 => {
+                    skipped_nodes.push(hop.tls_sni.clone());
                     last_429 = Some((idx, reply));
                     errors.push(format!("{} — 429", hop.label()));
                 }
                 502 => {
-                    bad_upstream_nodes.push(hop.tls_sni.clone());
+                    skipped_nodes.push(hop.tls_sni.clone());
+                    bad_upstream_count += 1;
+                    if failover_started.is_none() {
+                        failover_started = Some(Instant::now());
+                    }
                     if last_502.is_none() {
                         last_502 = Some((idx, reply));
                     }
@@ -1509,6 +1559,8 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
     )?;
     if reply.status == 200 {
         record_route_success(&plan[idx]);
+    } else if matches!(reply.status, 429 | 502) {
+        note_route_cooldown(&plan[idx].tls_sni);
     }
     Ok(reply)
 }
@@ -2066,6 +2118,62 @@ mod tests {
         .unwrap();
         assert_eq!(all_bad, 502);
         assert_eq!(capped.len(), 1 + MAX_502_FAILOVERS);
+    }
+
+    #[test]
+    fn gateway_429_skips_remaining_hops_of_same_node() {
+        let ordered = vec![
+            "eu2-aiu.nova-app.eu".to_string(),
+            "eu4-aiu.nova-app.eu".to_string(),
+        ];
+        let plan = build_route_plan(Some("eu2-aiu.nova-app.eu"), false, false, &ordered);
+        let mut tried = Vec::new();
+        let (idx, status) = execute_gateway_hops(
+            &plan,
+            TUNNEL_REPLY_TIMEOUT,
+            |hop, _| {
+                tried.push((hop.tls_sni.clone(), hop.port, hop.via_relay));
+                Ok(if hop.tls_sni == "eu4-aiu.nova-app.eu" {
+                    200u16
+                } else {
+                    429u16
+                })
+            },
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(plan[idx].tls_sni, "eu4-aiu.nova-app.eu");
+        assert_eq!(
+            tried,
+            vec![
+                ("eu2-aiu.nova-app.eu".to_string(), 443, false),
+                ("eu4-aiu.nova-app.eu".to_string(), 443, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn deprioritize_nodes_moves_cooled_nodes_to_end_until_expired() {
+        let now = Instant::now();
+        let nodes = vec![
+            "eu1-aiu.nova-app.eu".to_string(),
+            "eu2-aiu.nova-app.eu".to_string(),
+            "eu3-aiu.nova-app.eu".to_string(),
+        ];
+        let mut cooldowns = HashMap::new();
+        cooldowns.insert("eu1-aiu.nova-app.eu".to_string(), now + NODE_COOLDOWN);
+        let ordered = deprioritize_nodes(&nodes, &cooldowns, now);
+        assert_eq!(
+            ordered,
+            vec![
+                "eu2-aiu.nova-app.eu".to_string(),
+                "eu3-aiu.nova-app.eu".to_string(),
+                "eu1-aiu.nova-app.eu".to_string(),
+            ]
+        );
+        let after_expiry = deprioritize_nodes(&nodes, &cooldowns, now + NODE_COOLDOWN);
+        assert_eq!(after_expiry, nodes);
     }
 
     #[test]

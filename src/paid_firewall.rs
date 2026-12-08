@@ -147,6 +147,12 @@ struct Engine {
     generation: Option<GuardGeneration>,
 }
 
+#[derive(Clone, Copy)]
+struct FamilyField {
+    key: GUID,
+    kind: FWP_DATA_TYPE,
+}
+
 impl Engine {
     fn chatgpt_layer(&self, sid: &str, create: bool) -> Result<Self, String> {
         let generation = if create {
@@ -492,10 +498,8 @@ impl Engine {
         self.block(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, &mut [identity])
     }
 
-    fn family_field_type(&self) -> Result<FWP_DATA_TYPE, String> {
+    fn find_layer_field_type(&self, field_key: &GUID) -> Result<Option<FWP_DATA_TYPE>, String> {
         let mut common = None;
-        // Query the platform's installed schema. Older Windows builds may
-        // expose only the AppContainer SID, which misses full-trust MSIX.
         for key in [
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -515,26 +519,64 @@ impl Engine {
                 .iter()
                 .find(|field| {
                     !field.fieldKey.is_null()
-                        && guid_value(unsafe { &*field.fieldKey }) == guid_value(&FAMILY_NAME)
+                        && guid_value(unsafe { &*field.fieldKey }) == guid_value(field_key)
                 })
                 .map(|field| field.dataType);
             free(layer);
-            let kind = kind.ok_or("Windows не поддерживает фильтрацию по семейству MSIX на всех слоях WFP. PAID для ChatGPT Desktop недоступен.")?;
+            let Some(kind) = kind else {
+                return Ok(None);
+            };
             if common.is_some_and(|prior| prior != kind) {
-                return Err("Несовместимые типы идентификатора семейства MSIX в WFP".into());
+                return Ok(None);
             }
             common = Some(kind);
         }
-        common.ok_or_else(|| "Отсутствует слой фильтрации MSIX".into())
+        Ok(common)
+    }
+
+    fn family_candidates(&self) -> Result<Vec<FamilyField>, String> {
+        // Query the platform's installed schema. Older Windows 10 builds omit
+        // ALE_PACKAGE_FAMILY_NAME, and some builds do not populate it for
+        // runFullTrust Desktop Bridge tokens; WIN://SYSAPPID via ALE_USER_ID
+        // evaluates the package claim directly from the process token.
+        let mut candidates = Vec::new();
+        if let Some(kind) = self.find_layer_field_type(&FAMILY_NAME)? {
+            candidates.push(FamilyField {
+                key: FAMILY_NAME,
+                kind,
+            });
+        }
+        if let Some(kind) = self.find_layer_field_type(&FWPM_CONDITION_ALE_USER_ID)? {
+            if matches!(
+                kind,
+                FWP_SECURITY_DESCRIPTOR_TYPE
+                    | FWP_TOKEN_INFORMATION_TYPE
+                    | FWP_TOKEN_ACCESS_INFORMATION_TYPE
+            ) {
+                candidates.push(FamilyField {
+                    key: FWPM_CONDITION_ALE_USER_ID,
+                    kind,
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return Err("Windows не поддерживает фильтрацию по семейству MSIX на всех слоях WFP. PAID для ChatGPT Desktop недоступен.".into());
+        }
+        Ok(candidates)
+    }
+
+    #[cfg(test)]
+    fn family_field(&self) -> Result<FamilyField, String> {
+        Ok(self.family_candidates()?[0])
     }
 
     fn allow_package_family(
         &self,
         name: &str,
-        kind: FWP_DATA_TYPE,
+        field: FamilyField,
         port: u16,
     ) -> Result<(), String> {
-        Self::with_family_conditions(name, kind, |identity| {
+        Self::with_family_conditions(name, field, |identity| {
             self.allow_only_proxy(identity, port, None, false)
         })
     }
@@ -570,23 +612,26 @@ impl Engine {
 
     fn with_family_conditions(
         name: &str,
-        kind: FWP_DATA_TYPE,
+        field: FamilyField,
         mut apply: impl FnMut(FWPM_FILTER_CONDITION0) -> Result<(), String>,
     ) -> Result<(), String> {
         if !valid_family(name) {
             return Err("Недопустимое имя семейства MSIX".into());
         }
-        let mut wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        match kind {
-            FWP_UNICODE_STRING_TYPE => apply(condition(
-                FAMILY_NAME,
-                FWP_MATCH_EQUAL_CASE_INSENSITIVE,
-                FWP_UNICODE_STRING_TYPE,
-                FWP_CONDITION_VALUE0_0 {
-                    unicodeString: wide.as_mut_ptr(),
-                },
-            )),
-            FWP_BYTE_BLOB_TYPE => {
+        let is_family_name = guid_value(&field.key) == guid_value(&FAMILY_NAME);
+        match field.kind {
+            FWP_UNICODE_STRING_TYPE if is_family_name => {
+                let mut wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                apply(condition(
+                    field.key,
+                    FWP_MATCH_EQUAL_CASE_INSENSITIVE,
+                    FWP_UNICODE_STRING_TYPE,
+                    FWP_CONDITION_VALUE0_0 {
+                        unicodeString: wide.as_mut_ptr(),
+                    },
+                ))
+            }
+            FWP_BYTE_BLOB_TYPE if is_family_name => {
                 // BFE may expose an opaque counted UTF-16 field. Cover both
                 // counted and NUL-terminated forms without any wildcard.
                 for spelling in [name.to_owned(), name.to_ascii_lowercase()] {
@@ -597,9 +642,9 @@ impl Engine {
                             data: wide.as_mut_ptr().cast(),
                         };
                         apply(condition(
-                            FAMILY_NAME,
+                            field.key,
                             FWP_MATCH_EQUAL,
-                            kind,
+                            field.kind,
                             FWP_CONDITION_VALUE0_0 {
                                 byteBlob: &mut blob,
                             },
@@ -620,14 +665,15 @@ impl Engine {
                     data: sd.0.cast(),
                 };
                 apply(condition(
-                    FAMILY_NAME,
+                    field.key,
                     FWP_MATCH_EQUAL,
                     FWP_SECURITY_DESCRIPTOR_TYPE,
                     FWP_CONDITION_VALUE0_0 { sd: &mut blob },
                 ))
             }
             _ => Err(format!(
-                "Windows вернула неподдерживаемый тип семейства MSIX в WFP ({kind})"
+                "Windows вернула неподдерживаемый тип семейства MSIX в WFP ({})",
+                field.kind
             )),
         }
     }
@@ -756,15 +802,34 @@ fn valid_family(name: &str) -> bool {
 
 pub(super) const FAMILY_PROBE_FLAG: &str = "--chatgpt-family-probe";
 
+fn probe_local_connect(source_port: u16, paid_port: u16) -> Result<i32, String> {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+        .map_err(|e| e.to_string())?;
+    socket
+        .set_linger(Some(Duration::ZERO))
+        .map_err(|e| e.to_string())?;
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, source_port));
+    socket.bind(&local.into()).map_err(|e| e.to_string())?;
+    let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, paid_port));
+    Ok(
+        match socket.connect_timeout(&remote.into(), Duration::from_secs(3)) {
+            Ok(()) => 0,
+            Err(err) => err.raw_os_error().unwrap_or(1),
+        },
+    )
+}
+
 pub(super) fn run_family_probe(
     pipe_name: &str,
     source_port: u16,
     paid_port: u16,
 ) -> Result<(), String> {
     use std::io::Write;
-    use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Duration;
-    use socket2::{Domain, Protocol, Socket, Type};
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -783,19 +848,7 @@ pub(super) fn run_family_probe(
         }
         let actual_len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
         let family = String::from_utf16_lossy(&wide[..actual_len]);
-
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
-            .map_err(|e| e.to_string())?;
-        socket
-            .set_linger(Some(Duration::ZERO))
-            .map_err(|e| e.to_string())?;
-        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, source_port));
-        socket.bind(&local.into()).map_err(|e| e.to_string())?;
-        let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, paid_port));
-        let code = match socket.connect_timeout(&remote.into(), Duration::from_secs(3)) {
-            Ok(()) => 0,
-            Err(err) => err.raw_os_error().unwrap_or(1),
-        };
+        let code = probe_local_connect(source_port, paid_port)?;
         Ok(format!("{family} {code}"))
     })();
 
@@ -817,24 +870,28 @@ pub(super) fn run_family_probe(
     Err(format!("Failed to connect probe pipe {pipe_path}"))
 }
 
+fn canonical_win32_exe(path: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let text = canonical.to_string_lossy();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    if stripped.starts_with(r"\\") {
+        return None;
+    }
+    let resolved = PathBuf::from(stripped);
+    resolved.is_file().then_some(resolved)
+}
+
 fn prove_family_filter(
     families: &[&str],
     paid_port: u16,
-    kind: FWP_DATA_TYPE,
+    field: FamilyField,
+    probe_image: &Path,
+    use_native: bool,
 ) -> Result<Vec<String>, String> {
     if !families.iter().all(|name| valid_family(name)) {
         return Err("Недопустимое имя семейства MSIX".into());
     }
-    let ps_exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Не найден каталог Windows")?)
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let native_exe = std::env::current_exe()
-        .ok()
-        .filter(|p| p.is_file() && !p.to_string_lossy().starts_with(r"\\"));
-    let (probe_image, use_native) = match native_exe {
-        Some(exe) => (exe, true),
-        None => (ps_exe, false),
-    };
-    let image = AppId::from_path(&probe_image)?;
+    let image = AppId::from_path(probe_image)?;
     let source_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .and_then(|socket| socket.local_addr())
         .map_err(|error| error.to_string())?
@@ -878,7 +935,7 @@ fn prove_family_filter(
     probe.transaction(|| {
         probe.add_sublayer()?;
         for family in families {
-            Engine::with_family_conditions(family, kind, |identity| {
+            Engine::with_family_conditions(family, field, |identity| {
                 probe.block(
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     &mut [
@@ -904,10 +961,63 @@ fn prove_family_filter(
         }
         Ok(())
     })?;
+    let control = if use_native {
+        probe_local_connect(source_port, paid_port)?
+    } else {
+        let ctrl = format!(
+            "$s=[Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,[Net.Sockets.SocketType]::Stream,[Net.Sockets.ProtocolType]::Tcp); try {{ $s.ExclusiveAddressUse=$true; $s.LingerState=[Net.Sockets.LingerOption]::new($true,0); $s.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,{source_port})); $c=0; try {{ $s.Connect([Net.IPAddress]::Loopback,{paid_port}) }} catch {{ $c=$_.Exception.GetBaseException().NativeErrorCode }}; Write-Output $c }} finally {{ $s.Dispose() }}"
+        );
+        crate::utils::powershell_within(&ctrl, std::time::Duration::from_secs(15))
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i32>().ok())
+            .ok_or("Не удалось выполнить контрольную проверку фильтра семейства MSIX.")?
+    };
+    if control != 0 {
+        return Err(format!(
+            "Фильтр семейства MSIX заблокировал обычный процесс вне пакета (Winsock {control})."
+        ));
+    }
     if run(10013)? != services {
         return Err("Список служб ChatGPT Desktop изменился во время проверки.".into());
     }
     Ok(services)
+}
+
+fn select_family_filter(
+    guard: &Engine,
+    families: &[&str],
+    paid_port: u16,
+) -> Result<(FamilyField, Vec<String>), String> {
+    let candidates = guard.family_candidates()?;
+    let ps_exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Не найден каталог Windows")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let native_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| canonical_win32_exe(&p));
+    let mut probe_images = Vec::new();
+    if let Some(exe) = native_exe {
+        probe_images.push((exe, true));
+    }
+    if ps_exe.is_file() {
+        probe_images.push((ps_exe, false));
+    }
+    let mut last_err = None;
+    for (probe_image, use_native) in &probe_images {
+        for &field in &candidates {
+            match prove_family_filter(families, paid_port, field, probe_image, *use_native) {
+                Ok(services) => return Ok((field, services)),
+                Err(err) => {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "WFP family filter candidate {:032x} (native={use_native}) failed probe: {err}",
+                        guid_value(&field.key)
+                    ));
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        "Windows не подтвердила сетевой фильтр семейства ChatGPT Desktop.".into()
+    }))
 }
 
 pub(super) fn verify_app_ids(programs: &[PathBuf]) -> Result<(), String> {
@@ -948,16 +1058,12 @@ pub(super) fn install(
     let guard = engine.chatgpt_layer(&current_sid()?, chatgpt.is_some())?;
     let verified = chatgpt
         .as_ref()
-        .map(|targets| {
-            let kind = guard.family_field_type()?;
-            let services = prove_family_filter(targets.packages, port, kind)?;
-            Ok::<_, String>((kind, services))
-        })
+        .map(|targets| select_family_filter(&guard, targets.packages, port))
         .transpose()?;
     let mut receipt = String::new();
     engine.transaction(|| {
         guard.delete_sublayer()?;
-        if let (Some(targets), Some((family_type, services))) = (chatgpt, verified) {
+        if let (Some(targets), Some((family_field, services))) = (chatgpt, verified) {
             if targets.programs.is_empty() || targets.packages.is_empty() {
                 return Err(
                     "Не найдены процессы и семейство MSIX для защиты ChatGPT Desktop".into(),
@@ -965,7 +1071,7 @@ pub(super) fn install(
             }
             guard.add_sublayer()?;
             for name in targets.packages {
-                guard.allow_package_family(name, family_type, port)?;
+                guard.allow_package_family(name, family_field, port)?;
                 guard.allow_only_proxy(PackageSid::from_name(name)?.condition(), port, None, false)?;
             }
             for sid in &services {
@@ -1072,6 +1178,62 @@ mod tests {
     struct Fixture(GUID);
 
     #[test]
+    fn family_conditions_cover_family_name_and_ale_user_id_fallback() {
+        let mut seen = Vec::new();
+        Engine::with_family_conditions(
+            "OpenAI.Codex_2p2nqsd0c76g0",
+            FamilyField {
+                key: FWPM_CONDITION_ALE_USER_ID,
+                kind: FWP_TOKEN_ACCESS_INFORMATION_TYPE,
+            },
+            |cond| {
+                seen.push((
+                    guid_value(&cond.fieldKey),
+                    cond.matchType,
+                    cond.conditionValue.r#type,
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![(
+                guid_value(&FWPM_CONDITION_ALE_USER_ID),
+                FWP_MATCH_EQUAL,
+                FWP_SECURITY_DESCRIPTOR_TYPE,
+            )]
+        );
+
+        let err = Engine::with_family_conditions(
+            "OpenAI.Codex_2p2nqsd0c76g0",
+            FamilyField {
+                key: FWPM_CONDITION_ALE_USER_ID,
+                kind: FWP_UNICODE_STRING_TYPE,
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("неподдерживаемый тип"), "{err}");
+    }
+
+    #[test]
+    fn family_candidates_includes_ale_user_id_fallback() {
+        let engine = Engine::open(SUBLAYER, false).unwrap();
+        let candidates = engine.family_candidates().unwrap();
+        assert!(
+            candidates
+                .iter()
+                .any(|f| guid_value(&f.key) == guid_value(&FWPM_CONDITION_ALE_USER_ID)),
+            "expected ALE_USER_ID fallback candidate"
+        );
+        let exe = std::env::current_exe().unwrap();
+        let resolved = canonical_win32_exe(&exe).unwrap();
+        assert!(resolved.is_file());
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
     fn chatgpt_guards_and_seals_have_disjoint_keys() {
         assert_ne!(
             guid_value(&guard_sublayer("S-1-5-21-9-1000")),
@@ -1143,7 +1305,7 @@ mod tests {
         engine
             .transaction(|| {
                 engine.add_sublayer()?;
-                engine.allow_package_family(&family, engine.family_field_type()?, allowed_port)
+                engine.allow_package_family(&family, engine.family_field()?, allowed_port)
             })
             .unwrap();
         assert_eq!(probe(allowed_port), Some(0));

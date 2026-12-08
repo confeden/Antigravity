@@ -108,8 +108,8 @@ impl Kind {
 /// hosts through the provider pool itself and dials only a substituted address
 /// (`proxy::gate_direct_addrs`), so nothing demotes it there any more.
 const DEFAULT_ORDER: [Kind; N] = [
-    Kind::Group,
     Kind::Own,
+    Kind::Group,
     Kind::Relay,
     Kind::Exits,
     Kind::Direct,
@@ -117,21 +117,13 @@ const DEFAULT_ORDER: [Kind; N] = [
 ];
 
 /// Routes taken first whenever usable and not benched, ahead of anything
-/// measured (owner, 2026-10-05: «если активен прокси от моей группы - то все
-/// запросы к моделям должны идти сначала на него … всё так же как с кастомным
-/// прокси»). The group's server first: it is the one the owner runs and
-/// vouches for; the user's own proxy right after it.
-const PINNED: [Kind; 2] = [Kind::Group, Kind::Own];
+/// measured (owner, 2026-12-08: own proxy first when active, then group proxy,
+/// then DNS/Direct fallback).
+const PINNED: [Kind; 2] = [Kind::Own, Kind::Group];
 
-/// The pinned pair in force: whichever of the group code and the user's own
-/// proxy was added later leads (owner, 2026-10-05: «в зависимости от того какой
-/// был добавлен позднее»).
+/// The pinned pair in force: always Own first (when configured/usable), then Group.
 fn pinned_now() -> [Kind; 2] {
-    if crate::settings::own_proxy_first() {
-        [Kind::Own, Kind::Group]
-    } else {
-        PINNED
-    }
+    PINNED
 }
 
 /// A measurement older than this says nothing about the route now. Probes run
@@ -1616,22 +1608,23 @@ mod tests {
     }
 
     #[test]
-    fn the_later_added_of_group_and_own_leads() {
-        let mut s = blank();
+    fn own_proxy_always_leads_ahead_of_group_and_rest() {
+        let s = blank();
         let all = |_: Kind| true;
-        assert_eq!(order_with(&s, all)[..2], [Kind::Group, Kind::Own]);
-        s.pinned = [Kind::Own, Kind::Group];
-        let order = order_with(&s, all);
-        assert_eq!(order[..2], [Kind::Own, Kind::Group]);
+        assert_eq!(order_with(&s, all)[..2], [Kind::Own, Kind::Group]);
+        assert_eq!(pinned_now(), [Kind::Own, Kind::Group]);
+        // Without Own, Group leads ahead of everything else.
+        let no_own = order_with(&s, |k| k != Kind::Own);
+        assert_eq!(no_own[0], Kind::Group);
         // Everything else keeps its own order behind the pair.
         assert_eq!(
-            order[2..],
+            order_with(&s, all)[2..],
             [Kind::Relay, Kind::Exits, Kind::Direct, Kind::Vpn]
         );
     }
 
     #[test]
-    fn free_license_prefers_group_and_own_before_dns_even_when_dns_is_faster_or_streaming() {
+    fn free_license_prefers_own_then_group_before_dns_even_when_dns_is_faster_or_streaming() {
         let mut s = blank();
         s.samples[Kind::Direct.index()] = sample(20);
         s.samples[Kind::Group.index()] = sample(400);
@@ -1641,7 +1634,11 @@ mod tests {
         let usable = |k: Kind| matches!(k, Kind::Group | Kind::Own | Kind::Direct);
         let mut ordered = order_with(&s, usable);
         promote_streaming_leader(&mut ordered, &s.pinned, s.leader, |k| k == Kind::Direct);
-        assert_eq!(ordered, vec![Kind::Group, Kind::Own, Kind::Direct]);
+        assert_eq!(ordered, vec![Kind::Own, Kind::Group, Kind::Direct]);
+        // Without Own, Group still beats DNS.
+        let mut no_own = order_with(&s, |k| matches!(k, Kind::Group | Kind::Direct));
+        promote_streaming_leader(&mut no_own, &s.pinned, s.leader, |k| k == Kind::Direct);
+        assert_eq!(no_own, vec![Kind::Group, Kind::Direct]);
     }
 
     #[test]
@@ -1665,8 +1662,8 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                Kind::Group,
                 Kind::Own,
+                Kind::Group,
                 Kind::Relay,
                 Kind::Exits,
                 Kind::Direct,
@@ -1825,7 +1822,7 @@ mod tests {
     }
 
     #[test]
-    fn the_group_proxy_goes_first_then_the_users_own_whatever_is_measured() {
+    fn own_proxy_goes_first_then_group_whatever_is_measured() {
         let mut s = blank();
         s.samples[Kind::Group.index()] = sample(900);
         s.samples[Kind::Own.index()] = sample(800);
@@ -1833,7 +1830,9 @@ mod tests {
         s.ok_at[Kind::Direct.index()] = Some(Instant::now());
         s.leader = Some(Kind::Direct);
         let order = order_with(&s, |_| true);
-        assert_eq!(order[..3], [Kind::Group, Kind::Own, Kind::Direct]);
+        assert_eq!(order[..3], [Kind::Own, Kind::Group, Kind::Direct]);
+        // Own not usable -> Group leads.
+        assert_eq!(order_with(&s, |k| k != Kind::Own)[0], Kind::Group);
         // Group not usable (switch off, no key, probe failed): Own leads.
         assert_eq!(order_with(&s, |k| k != Kind::Group)[0], Kind::Own);
     }

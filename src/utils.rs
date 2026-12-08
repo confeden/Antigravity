@@ -644,28 +644,36 @@ pub struct LocalClock {
     pub second_of_day: u32,
 }
 
+/// Formats `second_of_day` (`0..86400`) as `HH:MM:SS`.
+pub fn format_hms(second_of_day: u32) -> String {
+    let s = second_of_day % 86_400;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+}
+
 impl LocalClock {
     pub fn hms(&self) -> String {
-        format!(
-            "{:02}:{:02}:{:02}",
-            self.second_of_day / 3600,
-            (self.second_of_day / 60) % 60,
-            self.second_of_day % 60
-        )
+        format_hms(self.second_of_day)
     }
+}
+
+/// Computes `now - ago` rounded to the nearest second using sub-second clock
+/// precision so whole-second quantization jitter cannot jump `±1 s` across frames.
+fn hms_ago_from(now_second_of_day: u32, now_millis: u16, ago: std::time::Duration) -> String {
+    let now_ms = i64::from(now_second_of_day % 86_400) * 1000 + i64::from(now_millis % 1000);
+    let ago_ms = (ago.as_millis() % 86_400_000) as i64;
+    let secs = (now_ms - ago_ms + 500).div_euclid(1000).rem_euclid(86_400) as u32;
+    format_hms(secs)
 }
 
 /// Formats `(now - ago)` in local wall-clock `HH:MM:SS`.
 pub fn local_hms_ago(ago: std::time::Duration) -> Option<String> {
-    let c = local_clock()?;
-    let delta = (ago.as_secs() % 86_400) as i64;
-    let secs = (c.second_of_day as i64 - delta).rem_euclid(86_400) as u32;
-    Some(format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    ))
+    let (c, millis) = local_clock_millis()?;
+    Some(hms_ago_from(c.second_of_day, millis, ago))
+}
+
+#[cfg(target_os = "windows")]
+pub fn local_clock() -> Option<LocalClock> {
+    local_clock_millis().map(|(c, _)| c)
 }
 
 /// `GetLocalTime`, because this is the only place in the tool that needs a
@@ -674,7 +682,7 @@ pub fn local_hms_ago(ago: std::time::Duration) -> Option<String> {
 /// `None` where there is no such call: a caller that cannot compare against a
 /// local clock says nothing rather than guessing at an offset.
 #[cfg(target_os = "windows")]
-pub fn local_clock() -> Option<LocalClock> {
+fn local_clock_millis() -> Option<(LocalClock, u16)> {
     #[repr(C)]
     #[derive(Default)]
     struct SystemTime {
@@ -692,17 +700,27 @@ pub fn local_clock() -> Option<LocalClock> {
     }
     let mut t = SystemTime::default();
     unsafe { GetLocalTime(&mut t) };
-    Some(LocalClock {
-        month: t.month,
-        day: t.day,
-        second_of_day: t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32,
-    })
+    Some((
+        LocalClock {
+            month: t.month,
+            day: t.day,
+            second_of_day: t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32,
+        },
+        t.milliseconds,
+    ))
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn local_clock() -> Option<LocalClock> {
+    local_clock_millis().map(|(c, _)| c)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_clock_millis() -> Option<(LocalClock, u16)> {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now = since_epoch.as_secs() as i64;
+    let millis = since_epoch.subsec_millis() as u16;
     #[repr(C)]
     struct Tm {
         tm_sec: i32,
@@ -726,11 +744,14 @@ pub fn local_clock() -> Option<LocalClock> {
         return None;
     }
     let tm = unsafe { tm.assume_init() };
-    Some(LocalClock {
-        month: (tm.tm_mon + 1) as u16,
-        day: tm.tm_mday as u16,
-        second_of_day: tm.tm_hour as u32 * 3600 + tm.tm_min as u32 * 60 + tm.tm_sec as u32,
-    })
+    Some((
+        LocalClock {
+            month: (tm.tm_mon + 1) as u16,
+            day: tm.tm_mday as u16,
+            second_of_day: tm.tm_hour as u32 * 3600 + tm.tm_min as u32 * 60 + tm.tm_sec as u32,
+        },
+        millis,
+    ))
 }
 
 #[cfg(test)]
@@ -850,5 +871,23 @@ mod tests {
 
         assert_eq!(bare, "VISIBLE", "the bug should reproduce without the flag");
         assert_ne!(flagged, "VISIBLE", "CREATE_NO_WINDOW must hide the console");
+    }
+
+    #[test]
+    fn hms_ago_from_does_not_jitter_across_second_boundaries() {
+        // Event at 16:15:30.200; checked at 16:15:31.950 (ago = 1.750s) and
+        // 100ms later at 16:15:32.050 (ago = 1.850s): both must stay 16:15:30.
+        let before_tick = hms_ago_from(
+            16 * 3600 + 15 * 60 + 31,
+            950,
+            std::time::Duration::from_millis(1750),
+        );
+        let after_tick = hms_ago_from(
+            16 * 3600 + 15 * 60 + 32,
+            50,
+            std::time::Duration::from_millis(1850),
+        );
+        assert_eq!(before_tick, "16:15:30");
+        assert_eq!(after_tick, "16:15:30");
     }
 }

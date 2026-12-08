@@ -217,14 +217,24 @@ pub(crate) fn repair_bootstrap(install: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn antigravity_paid_programs(installs: &[PathBuf], label: &str) -> Vec<PathBuf> {
+    installs
+        .iter()
+        .filter(|path| crate::install_label(path) == label)
+        .flat_map(|path| crate::patch_binary::binary_targets(path))
+        .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+        .collect()
+}
+
 pub fn discover_apps(installs: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
     let active = crate::paid::active_apps();
     let msix = discover_msix_packages();
     let find_ag = |label: &str| -> (bool, Option<String>) {
         match installs
             .iter()
-            .find(|row| row.label == label)
-            .and_then(|row| row.path.as_ref())
+            .filter(|row| row.label == label)
+            .filter_map(|row| row.path.as_ref())
+            .find(|path| !antigravity_paid_programs(std::slice::from_ref(path), label).is_empty())
         {
             Some(path) => (true, Some(path.display().to_string())),
             None => (false, None),
@@ -1930,11 +1940,7 @@ impl StrictTargets {
                 if !apps.contains(&app) {
                     continue;
                 }
-                let programs: Vec<_> = installs.iter()
-                    .filter(|path| crate::install_label(path) == label)
-                    .flat_map(|path| crate::patch_binary::binary_targets(path))
-                    .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
-                    .collect();
+                let programs = antigravity_paid_programs(&installs, label);
                 if programs.is_empty() {
                     return Err(format!("Не найдены сетевые компоненты {label} для защиты PAID"));
                 }
@@ -1998,6 +2004,88 @@ impl StrictTargets {
         targets.desktop_programs = dedup_paths_canonical(targets.desktop_programs);
         targets.loopback_programs = dedup_paths_canonical(targets.loopback_programs);
         Ok(targets)
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.programs.extend(other.programs);
+        self.programs = dedup_paths_canonical(std::mem::take(&mut self.programs));
+        self.desktop_programs.extend(other.desktop_programs);
+        self.desktop_programs = dedup_paths_canonical(std::mem::take(&mut self.desktop_programs));
+        self.loopback_programs.extend(other.loopback_programs);
+        self.loopback_programs = dedup_paths_canonical(std::mem::take(&mut self.loopback_programs));
+        for pkg in other.packages {
+            if !self.packages.contains(&pkg) {
+                self.packages.push(pkg);
+            }
+        }
+        for pkg in other.chatgpt_packages {
+            if !self.chatgpt_packages.contains(&pkg) {
+                self.chatgpt_packages.push(pkg);
+            }
+        }
+        self.chatgpt_families.extend(other.chatgpt_families);
+        self.chatgpt_families.sort();
+        self.chatgpt_families.dedup();
+        self.chatgpt_programs.extend(other.chatgpt_programs);
+        self.chatgpt_programs = dedup_paths_canonical(std::mem::take(&mut self.chatgpt_programs));
+        for ide in other.ides {
+            if !self.ides.iter().any(|existing| existing.exe == ide.exe) {
+                self.ides.push(ide);
+            }
+        }
+        self.ide_programs.extend(other.ide_programs);
+        self.ide_programs = dedup_paths_canonical(std::mem::take(&mut self.ide_programs));
+        if self.hub.is_none() {
+            self.hub = other.hub;
+        }
+    }
+
+    fn find_available_with(
+        apps: &[PaidApp],
+        mut find_one: impl FnMut(PaidApp) -> Result<Self, String>,
+    ) -> (Self, Vec<PaidApp>) {
+        let mut combined = Self {
+            programs: Vec::new(),
+            desktop_programs: Vec::new(),
+            loopback_programs: Vec::new(),
+            packages: Vec::new(),
+            chatgpt_packages: Vec::new(),
+            chatgpt_families: Vec::new(),
+            chatgpt_programs: Vec::new(),
+            ides: Vec::new(),
+            ide_programs: Vec::new(),
+            hub: None,
+        };
+        let mut present = Vec::new();
+        for &app in apps {
+            if let Ok(single) = find_one(app) {
+                combined.merge(single);
+                present.push(app);
+            }
+        }
+        (combined, present)
+    }
+
+    fn find_available(apps: &[PaidApp]) -> (Self, Vec<PaidApp>) {
+        Self::find_available_with(apps, |app| Self::find(&[app]))
+    }
+
+    fn find_for_hold(previous: &[PaidApp], desired: &[PaidApp]) -> Result<Option<(Self, Vec<PaidApp>)>, String> {
+        let removed: Vec<PaidApp> = previous
+            .iter()
+            .copied()
+            .filter(|app| !desired.contains(app))
+            .collect();
+        let (extra, kept_removed) = Self::find_available(&removed);
+        if kept_removed.is_empty() {
+            return Ok(None);
+        }
+        let mut apps = kept_removed;
+        apps.extend(desired.iter().copied());
+        let apps = normalize_apps(&apps);
+        let mut targets = Self::find(desired)?;
+        targets.merge(extra);
+        Ok(Some((targets, apps)))
     }
 
     fn install(&self, apps: &[PaidApp], port: u16) -> Result<(), String> {
@@ -2181,12 +2269,23 @@ fn configure_app_proxies(
     Ok(())
 }
 
+#[cfg(test)]
+#[cfg(test)]
 fn ensure_antigravity_patched_in(
     apps: &[PaidApp],
     installs: &[PathBuf],
 ) -> Result<(), String> {
+    ensure_antigravity_patched_with(apps, installs, true)
+}
+
+fn ensure_antigravity_patched_with(
+    apps: &[PaidApp],
+    installs: &[PathBuf],
+    kill_locked: bool,
+) -> Result<(), String> {
     for (app, label) in [
         (PaidApp::AntigravityDesktop, "Antigravity 2.0"),
+        (PaidApp::AntigravityIde, "Antigravity IDE"),
         (PaidApp::AntigravityCli, "Antigravity CLI"),
         (PaidApp::AntigravityVscode, "Antigravity для VS Code"),
     ] {
@@ -2199,30 +2298,46 @@ fn ensure_antigravity_patched_in(
                 .files
                 .iter()
                 .any(|(_, state)| *state == crate::patch_binary::FileState::Unpatched);
-            if !unpatched {
-                continue;
-            }
-            let msg = format!(
-                "{label}: найден непропатченный компонент ({}), применяю патч перед PAID",
-                inst.display()
-            );
-            crate::portable_log::write("paid", &msg);
-            crate::dns_forwarder::log_proxy(&msg);
-            let summary = crate::patch_binary::patch_all_binaries(inst);
-            let after = crate::patch_binary::inspect_install(inst);
-            if after
-                .files
-                .iter()
-                .any(|(_, state)| *state == crate::patch_binary::FileState::Unpatched)
-            {
-                let detail = summary
-                    .last_error
-                    .as_deref()
-                    .map(|err| format!(" ({err})"))
-                    .unwrap_or_default();
-                return Err(format!(
-                    "Не удалось автоматически пропатчить {label} перед включением PAID{detail}. Закройте {label} и повторите попытку."
-                ));
+            if unpatched {
+                let msg = format!(
+                    "{label}: найден непропатченный компонент ({}), применяю патч перед PAID",
+                    inst.display()
+                );
+                crate::portable_log::write("paid", &msg);
+                crate::dns_forwarder::log_proxy(&msg);
+                let summary = crate::patch_binary::patch_all_binaries(inst);
+                let after = crate::patch_binary::inspect_install(inst);
+                if after
+                    .files
+                    .iter()
+                    .any(|(_, state)| *state == crate::patch_binary::FileState::Unpatched)
+                {
+                    let detail = summary
+                        .last_error
+                        .as_deref()
+                        .map(|err| format!(" ({err})"))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "Не удалось автоматически пропатчить {label} перед включением PAID{detail}. Закройте {label} и повторите попытку."
+                    ));
+                }
+            } else {
+                for (bin, state) in &before.files {
+                    if *state != crate::patch_binary::FileState::Patched {
+                        continue;
+                    }
+                    if let Err(err) = crate::patch_binary::ensure_proxy_patch(bin, kill_locked) {
+                        if kill_locked {
+                            return Err(format!(
+                                "Не удалось обновить прокси-патч {label} ({err}). Закройте {label} и повторите попытку."
+                            ));
+                        }
+                        crate::dns_forwarder::log_proxy(&format!(
+                            "{label}: отложено обновление прокси-патча для {} ({err})",
+                            bin.display()
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2230,9 +2345,13 @@ fn ensure_antigravity_patched_in(
 }
 
 fn ensure_antigravity_patched(apps: &[PaidApp]) -> Result<(), String> {
+    ensure_antigravity_patched_mode(apps, true)
+}
+
+fn ensure_antigravity_patched_mode(apps: &[PaidApp], kill_locked: bool) -> Result<(), String> {
     let mut installs = crate::discover_installs_fast();
     installs.extend(crate::settings::manual_paths());
-    ensure_antigravity_patched_in(apps, &installs)
+    ensure_antigravity_patched_with(apps, &installs, kill_locked)
 }
 
 fn check_chatgpt_transition(
@@ -2296,10 +2415,7 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
 
     let next = (!desired.is_empty()).then(|| StrictTargets::find(&desired)).transpose()?;
     let hold = if adds && removes {
-        let mut apps = previous.clone();
-        apps.extend(desired.iter().copied());
-        let apps = normalize_apps(&apps);
-        Some((StrictTargets::find(&apps)?, apps))
+        StrictTargets::find_for_hold(&previous, &desired)?
     } else {
         None
     };
@@ -2396,7 +2512,12 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
                     }
                     clear_kill_switch()
                 } else if adds {
-                    StrictTargets::find(&previous)?.install(&previous, port)
+                    let (targets, kept) = StrictTargets::find_available(&previous);
+                    if kept.is_empty() {
+                        clear_kill_switch()
+                    } else {
+                        targets.install(&kept, port)
+                    }
                 } else {
                     Ok(())
                 }
@@ -2525,7 +2646,7 @@ pub fn repair_antigravity_paid_state() -> Result<Vec<String>, String> {
     }
 
     let apps = crate::paid::active_apps();
-    let _ = ensure_antigravity_patched(&apps);
+    let _ = ensure_antigravity_patched_mode(&apps, false);
     Ok(notes)
 }
 
@@ -3480,6 +3601,31 @@ public static class Program {{
     }
 
     #[test]
+    fn ensure_antigravity_patched_in_upgrades_already_inexigible_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "unlocker-paid-upgrade-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let agy = dir.join("agy.exe");
+        fs::write(
+            &agy,
+            b"padding..inexigible..https_proxy..HTTPS_PROXY..padding",
+        )
+        .unwrap();
+        ensure_antigravity_patched_in(&[PaidApp::AntigravityCli], &[dir.clone()]).unwrap();
+        let upgraded = fs::read(&agy).unwrap();
+        assert!(
+            upgraded
+                .windows(crate::endpoint::PROXY_ENV_VAR.len())
+                .any(|w| w == crate::endpoint::PROXY_ENV_VAR.as_bytes()),
+            "expected AG_LS_PROXY in upgraded binary"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn antigravity_foreign_proxy_backup_and_restore_preserves_jsonc() {
         let dir = std::env::temp_dir().join(format!(
             "unlocker-ag-proxy-backup-{}",
@@ -3547,5 +3693,65 @@ public static class Program {{
             ),
             vec!["Antigravity IDE"]
         );
+    }
+
+    #[test]
+    fn discover_apps_requires_exe_network_targets_for_antigravity_desktop() {
+        let dir = std::env::temp_dir().join(format!(
+            "unlocker-discover-ag-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("resources/bin")).unwrap();
+
+        let rows = vec![crate::ops::InstallRow {
+            label: "Antigravity 2.0",
+            path: Some(dir.clone()),
+            patched: None,
+            manual: false,
+        }];
+        let empty = discover_apps(&rows);
+        let desktop = empty
+            .iter()
+            .find(|item| item.app == PaidApp::AntigravityDesktop)
+            .unwrap();
+        assert!(!desktop.found, "leftover folder without .exe targets must not be marked found");
+
+        fs::write(dir.join("resources/bin/language_server.exe"), b"stub").unwrap();
+        let present = discover_apps(&rows);
+        let desktop = present
+            .iter()
+            .find(|item| item.app == PaidApp::AntigravityDesktop)
+            .unwrap();
+        assert!(desktop.found, "folder with language_server.exe must be marked found");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_available_with_skips_missing_removed_apps() {
+        let (targets, kept) = StrictTargets::find_available_with(
+            &[PaidApp::AntigravityDesktop, PaidApp::CodexCli],
+            |app| match app {
+                PaidApp::AntigravityDesktop => {
+                    Err("Не найдены сетевые компоненты Antigravity 2.0 для защиты PAID".into())
+                }
+                PaidApp::CodexCli => Ok(StrictTargets {
+                    programs: vec![PathBuf::from(r"C:\Apps\codex.exe")],
+                    desktop_programs: Vec::new(),
+                    loopback_programs: Vec::new(),
+                    packages: Vec::new(),
+                    chatgpt_packages: Vec::new(),
+                    chatgpt_families: Vec::new(),
+                    chatgpt_programs: Vec::new(),
+                    ides: Vec::new(),
+                    ide_programs: Vec::new(),
+                    hub: None,
+                }),
+                _ => unreachable!(),
+            },
+        );
+        assert_eq!(kept, vec![PaidApp::CodexCli]);
+        assert_eq!(targets.programs, vec![PathBuf::from(r"C:\Apps\codex.exe")]);
     }
 }

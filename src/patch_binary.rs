@@ -544,20 +544,40 @@ mod plugin_proxy_patch {
     const PE_MACHINE_AMD64: u16 = 0x8664;
     const PE32_PLUS_MAGIC: u16 = 0x020b;
     const GOPCLNTAB_MAGIC: [u8; 8] = [0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08];
-    const RET_SEQ: [u8; 9] = [0x48, 0x89, 0xf0, 0x31, 0xdb, 0x31, 0xc9, 0xc9, 0xc3];
-    const STUB_LEN: usize = 24;
+    const PROXY_STUB_LEN: usize = 24;
+    const DIAL_STUB_LEN: usize = 70;
+    // Candidate ModRM base registers for `*Proxy` in `proxy.New` (`rcx`, `rdx`, `rbx`, `rsi`, `rdi`).
+    const PROXY_REGS: [u8; 5] = [6, 7, 3, 1, 2];
 
+    #[derive(Clone, Copy)]
     struct Section {
+        virtual_size: u32,
         virtual_address: u32,
         raw_size: u32,
         raw_ptr: u32,
     }
 
-    struct TargetLayout {
+    struct ProxyNewLayout {
         fn_fo: usize,
         fn_size: usize,
         fn_va: u64,
         funcval_va: u64,
+    }
+
+    struct SafeDialLayout {
+        fn_fo: usize,
+        fn_size: usize,
+        fn_va: u64,
+        is_blocked_ip_va: u64,
+        parse_addr_port_va: u64,
+        cave_fo: usize,
+        cave_va: u64,
+        slack_len: usize,
+    }
+
+    struct TargetLayouts {
+        proxy_new: Option<ProxyNewLayout>,
+        safe_dial: Option<SafeDialLayout>,
     }
 
     fn read_u16(data: &[u8], off: usize) -> Option<u16> {
@@ -607,6 +627,7 @@ mod plugin_proxy_patch {
             let raw_name = data.get(hdr..hdr.checked_add(8)?)?;
             let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
             let name = &raw_name[..name_len];
+            let virtual_size = read_u32(data, hdr + 8)?;
             let virtual_address = read_u32(data, hdr + 12)?;
             let raw_size = read_u32(data, hdr + 16)?;
             let raw_ptr = read_u32(data, hdr + 20)?;
@@ -615,6 +636,7 @@ mod plugin_proxy_patch {
                 return None;
             }
             let sec = Section {
+                virtual_size,
                 virtual_address,
                 raw_size,
                 raw_ptr,
@@ -628,7 +650,20 @@ mod plugin_proxy_patch {
         Some((image_base, text?, rdata?))
     }
 
-    fn locate_target(data: &[u8]) -> Option<TargetLayout> {
+    fn va_to_text_fo(image_base: u64, text: Section, va: u64, size: usize, data_len: usize) -> Option<usize> {
+        let fn_rva = va.checked_sub(image_base)?;
+        let rel_in_text = fn_rva.checked_sub(text.virtual_address as u64)?;
+        if rel_in_text.checked_add(size as u64)? > text.raw_size as u64 {
+            return None;
+        }
+        let fn_fo = (text.raw_ptr as usize).checked_add(usize::try_from(rel_in_text).ok()?)?;
+        if fn_fo.checked_add(size)? > data_len {
+            return None;
+        }
+        Some(fn_fo)
+    }
+
+    fn locate_targets(data: &[u8]) -> Option<TargetLayouts> {
         let (image_base, text, rdata) = find_pe64_sections(data)?;
         let rdata_start = rdata.raw_ptr as usize;
         let rdata_end = rdata_start.checked_add(rdata.raw_size as usize)?;
@@ -663,8 +698,11 @@ mod plugin_proxy_patch {
                 image_base.checked_add(text.virtual_address as u64)?
             };
 
-            let mut proxy_new: Option<(u64, usize)> = None;
+            let mut proxy_new_fn: Option<(u64, usize)> = None;
             let mut pfe_va: Option<u64> = None;
+            let mut safe_dial_fn: Option<(u64, usize)> = None;
+            let mut is_blocked_ip_va: Option<u64> = None;
+            let mut parse_addr_port_va: Option<u64> = None;
             for i in 0..nfunc {
                 let entry_off = read_u32(data, ftab + i * 8)?;
                 let func_off = read_u32(data, ftab + i * 8 + 4)? as usize;
@@ -680,60 +718,103 @@ mod plugin_proxy_patch {
                     let next_entry_off = read_u32(data, ftab + (i + 1) * 8)?;
                     let fn_size = usize::try_from(next_entry_off.checked_sub(entry_off)?).ok()?;
                     let fn_va = base_va.checked_add(entry_off as u64)?;
-                    proxy_new = Some((fn_va, fn_size));
+                    proxy_new_fn = Some((fn_va, fn_size));
                 } else if name == b"net/http.ProxyFromEnvironment" {
                     pfe_va = Some(base_va.checked_add(entry_off as u64)?);
+                } else if name == b"google3/devtools/ai/sandbox/proxy.safeDialControl" {
+                    let next_entry_off = read_u32(data, ftab + (i + 1) * 8)?;
+                    let fn_size = usize::try_from(next_entry_off.checked_sub(entry_off)?).ok()?;
+                    let fn_va = base_va.checked_add(entry_off as u64)?;
+                    safe_dial_fn = Some((fn_va, fn_size));
+                } else if name == b"google3/devtools/ai/sandbox/proxy.isBlockedIP" {
+                    is_blocked_ip_va = Some(base_va.checked_add(entry_off as u64)?);
+                } else if name == b"net/netip.ParseAddrPort" {
+                    parse_addr_port_va = Some(base_va.checked_add(entry_off as u64)?);
                 }
-                if proxy_new.is_some() && pfe_va.is_some() {
+                if proxy_new_fn.is_some()
+                    && pfe_va.is_some()
+                    && safe_dial_fn.is_some()
+                    && is_blocked_ip_va.is_some()
+                    && parse_addr_port_va.is_some()
+                {
                     break;
                 }
             }
 
-            let (Some((fn_va, fn_size)), Some(pfe_va)) = (proxy_new, pfe_va) else {
-                continue;
-            };
-            let needle = pfe_va.to_le_bytes();
-            let mut funcval_rel: Option<usize> = None;
-            let mut offset = 0usize;
-            while offset + 8 <= rdata_bytes.len() {
-                if rdata_bytes[offset..offset + 8] == needle {
-                    if funcval_rel.is_some() {
-                        funcval_rel = None;
-                        break;
+            let proxy_new = (|| {
+                let (fn_va, fn_size) = proxy_new_fn?;
+                let pfe_va = pfe_va?;
+                let needle = pfe_va.to_le_bytes();
+                let mut funcval_rel: Option<usize> = None;
+                let mut offset = 0usize;
+                while offset + 8 <= rdata_bytes.len() {
+                    if rdata_bytes[offset..offset + 8] == needle {
+                        if funcval_rel.is_some() {
+                            funcval_rel = None;
+                            break;
+                        }
+                        funcval_rel = Some(offset);
                     }
-                    funcval_rel = Some(offset);
+                    offset += 8;
                 }
-                offset += 8;
+                let funcval_va = image_base
+                    .checked_add(rdata.virtual_address as u64)?
+                    .checked_add(funcval_rel? as u64)?;
+                let fn_fo = va_to_text_fo(image_base, text, fn_va, fn_size, data.len())?;
+                Some(ProxyNewLayout {
+                    fn_fo,
+                    fn_size,
+                    fn_va,
+                    funcval_va,
+                })
+            })();
+
+            let safe_dial = (|| {
+                let (fn_va, fn_size) = safe_dial_fn?;
+                let is_blocked_ip_va = is_blocked_ip_va?;
+                let parse_addr_port_va = parse_addr_port_va?;
+                let fn_fo = va_to_text_fo(image_base, text, fn_va, fn_size, data.len())?;
+                let slack_len = text.raw_size.checked_sub(text.virtual_size)? as usize;
+                let cave_fo = (text.raw_ptr as usize).checked_add(text.virtual_size as usize)?;
+                let cave_va = image_base
+                    .checked_add(text.virtual_address as u64)?
+                    .checked_add(text.virtual_size as u64)?;
+                if cave_fo.checked_add(slack_len)? > data.len() {
+                    return None;
+                }
+                Some(SafeDialLayout {
+                    fn_fo,
+                    fn_size,
+                    fn_va,
+                    is_blocked_ip_va,
+                    parse_addr_port_va,
+                    cave_fo,
+                    cave_va,
+                    slack_len,
+                })
+            })();
+
+            if proxy_new.is_some() || safe_dial.is_some() {
+                return Some(TargetLayouts {
+                    proxy_new,
+                    safe_dial,
+                });
             }
-            let funcval_va = image_base
-                .checked_add(rdata.virtual_address as u64)?
-                .checked_add(funcval_rel? as u64)?;
-            let fn_rva = fn_va.checked_sub(image_base)?;
-            let rel_in_text = fn_rva.checked_sub(text.virtual_address as u64)?;
-            if rel_in_text.checked_add(fn_size as u64)? > text.raw_size as u64 {
-                return None;
-            }
-            let fn_fo = (text.raw_ptr as usize).checked_add(usize::try_from(rel_in_text).ok()?)?;
-            if fn_fo.checked_add(fn_size)? > data.len() {
-                return None;
-            }
-            return Some(TargetLayout {
-                fn_fo,
-                fn_size,
-                fn_va,
-                funcval_va,
-            });
         }
         None
     }
 
-    fn build_stub(lea_disp32: i32) -> [u8; STUB_LEN] {
-        let mut stub = [0u8; STUB_LEN];
-        stub[0..4].copy_from_slice(&[0x48, 0x8b, 0x56, 0x20]);
+    fn proxy_ret_seq(reg: u8) -> [u8; 9] {
+        [0x48, 0x89, 0xc0 | (reg << 3), 0x31, 0xdb, 0x31, 0xc9, 0xc9, 0xc3]
+    }
+
+    fn build_proxy_stub(reg: u8, lea_disp32: i32) -> [u8; PROXY_STUB_LEN] {
+        let mut stub = [0u8; PROXY_STUB_LEN];
+        stub[0..4].copy_from_slice(&[0x48, 0x8b, 0x50 | reg, 0x20]);
         stub[4..7].copy_from_slice(&[0x48, 0x8d, 0x05]);
         stub[7..11].copy_from_slice(&lea_disp32.to_le_bytes());
         stub[11..15].copy_from_slice(&[0x48, 0x89, 0x42, 0x48]);
-        stub[15..24].copy_from_slice(&RET_SEQ);
+        stub[15..24].copy_from_slice(&proxy_ret_seq(reg));
         stub
     }
 
@@ -759,35 +840,43 @@ mod plugin_proxy_patch {
         false
     }
 
-    pub(crate) fn patch_bytes(data: &mut [u8]) -> bool {
-        let Some(layout) = locate_target(data) else {
-            return false;
-        };
+    fn patch_proxy_new(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
         let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
-        if !fn_bytes.windows(4).any(|w| w == [0x48, 0x89, 0x46, 0x20]) {
-            return false;
-        }
         if references_funcval(fn_bytes, layout.fn_va, layout.funcval_va) {
             return false;
         }
-        let mut ret_pos: Option<usize> = None;
-        for (i, win) in fn_bytes.windows(RET_SEQ.len()).enumerate() {
-            if win == RET_SEQ {
-                if ret_pos.is_some() {
+        let mut matched: Option<(u8, usize)> = None;
+        for reg in PROXY_REGS {
+            let mov_tr = [0x48, 0x89, 0x40 | reg, 0x20];
+            if !fn_bytes.windows(4).any(|w| w == mov_tr) {
+                continue;
+            }
+            let ret_seq = proxy_ret_seq(reg);
+            let mut reg_ret: Option<usize> = None;
+            for (i, win) in fn_bytes.windows(ret_seq.len()).enumerate() {
+                if win == ret_seq {
+                    if reg_ret.is_some() {
+                        return false;
+                    }
+                    reg_ret = Some(i);
+                }
+            }
+            if let Some(pos) = reg_ret {
+                if matched.is_some() {
                     return false;
                 }
-                ret_pos = Some(i);
+                matched = Some((reg, pos));
             }
         }
-        let Some(ret_rel) = ret_pos else {
+        let Some((reg, ret_rel)) = matched else {
             return false;
         };
         let trailing_cc = fn_bytes.iter().rev().take_while(|&&b| b == 0xcc).count();
-        if trailing_cc < STUB_LEN {
+        if trailing_cc < PROXY_STUB_LEN {
             return false;
         }
         let cave_rel = fn_bytes.len() - trailing_cc;
-        if ret_rel + RET_SEQ.len() > cave_rel {
+        if ret_rel + 9 > cave_rel {
             return false;
         }
         let cave_va = layout.fn_va + cave_rel as u64;
@@ -799,17 +888,14 @@ mod plugin_proxy_patch {
         else {
             return false;
         };
-        let stub = build_stub(lea_disp32);
-        fn_bytes[cave_rel..cave_rel + STUB_LEN].copy_from_slice(&stub);
+        let stub = build_proxy_stub(reg, lea_disp32);
+        fn_bytes[cave_rel..cave_rel + PROXY_STUB_LEN].copy_from_slice(&stub);
         fn_bytes[ret_rel] = 0xe9;
         fn_bytes[ret_rel + 1..ret_rel + 5].copy_from_slice(&jmp_rel32.to_le_bytes());
         true
     }
 
-    pub(crate) fn unpatch_bytes(data: &mut [u8]) -> bool {
-        let Some(layout) = locate_target(data) else {
-            return false;
-        };
+    fn unpatch_proxy_new(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
         let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
         if fn_bytes.len() < 9 {
             return false;
@@ -827,7 +913,7 @@ mod plugin_proxy_patch {
                     continue;
                 }
                 let cave_rel = cave_rel_i as usize;
-                if cave_rel + STUB_LEN > fn_bytes.len() || i + 9 > cave_rel {
+                if cave_rel + PROXY_STUB_LEN > fn_bytes.len() || i + 9 > cave_rel {
                     continue;
                 }
                 let cave_va = layout.fn_va + cave_rel as u64;
@@ -836,15 +922,197 @@ mod plugin_proxy_patch {
                 else {
                     continue;
                 };
-                let expected = build_stub(lea_disp32);
-                if fn_bytes[cave_rel..cave_rel + STUB_LEN] == expected {
-                    fn_bytes[i..i + 5].copy_from_slice(&[0x48, 0x89, 0xf0, 0x31, 0xdb]);
-                    fn_bytes[cave_rel..cave_rel + STUB_LEN].fill(0xcc);
-                    return true;
+                for reg in PROXY_REGS {
+                    let expected = build_proxy_stub(reg, lea_disp32);
+                    if fn_bytes[cave_rel..cave_rel + PROXY_STUB_LEN] == expected {
+                        fn_bytes[i..i + 5].copy_from_slice(&[
+                            0x48,
+                            0x89,
+                            0xc0 | (reg << 3),
+                            0x31,
+                            0xdb,
+                        ]);
+                        fn_bytes[cave_rel..cave_rel + PROXY_STUB_LEN].fill(0xcc);
+                        return true;
+                    }
                 }
             }
         }
         false
+    }
+
+    fn find_call_in_fn(fn_bytes: &[u8], fn_va: u64, target_va: u64) -> Option<usize> {
+        if fn_bytes.len() < 5 {
+            return None;
+        }
+        let mut found: Option<usize> = None;
+        for i in 0..=fn_bytes.len() - 5 {
+            if fn_bytes[i] == 0xe8 {
+                let disp = i32::from_le_bytes([
+                    fn_bytes[i + 1],
+                    fn_bytes[i + 2],
+                    fn_bytes[i + 3],
+                    fn_bytes[i + 4],
+                ]);
+                if (fn_va as i128) + (i as i128) + 5 + (disp as i128) == target_va as i128 {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+            }
+        }
+        found
+    }
+
+    fn push_bytes(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) -> usize {
+        let at = *pos;
+        buf[at..at + bytes.len()].copy_from_slice(bytes);
+        *pos += bytes.len();
+        at
+    }
+
+    /// Allows `127.0.0.1` ONLY on AI Unlocker proxy ports (`53129..=53130` and
+    /// `43129..=48130` pairs); every other loopback/private address still chains
+    /// into `isBlockedIP` untouched.
+    fn build_dial_stub(cave_va: u64, is_blocked_ip_va: u64) -> Option<[u8; DIAL_STUB_LEN]> {
+        const LOOPBACK_V4_MAPPED: u64 = 0x0000_ffff_7f00_0001;
+        let mut code = [0u8; DIAL_STUB_LEN];
+        let mut n = 0usize;
+
+        // 0..3: testq %rax, %rax; 3..5: jne orig
+        push_bytes(&mut code, &mut n, &[0x48, 0x85, 0xc0]);
+        let j1_off = push_bytes(&mut code, &mut n, &[0x75, 0x00]);
+        // 5..15: movabs $0x0000ffff7f000001, %r8
+        push_bytes(&mut code, &mut n, &[0x49, 0xb8]);
+        push_bytes(&mut code, &mut n, &LOOPBACK_V4_MAPPED.to_le_bytes());
+        // 15..18: cmpq %r8, %rbx; 18..20: jne orig
+        push_bytes(&mut code, &mut n, &[0x49, 0x39, 0xd8]);
+        let j2_off = push_bytes(&mut code, &mut n, &[0x75, 0x00]);
+        // 20..27: leal -53129(%rdi), %r8d; 27..31: cmpl $1, %r8d; 31..33: jbe allow
+        push_bytes(&mut code, &mut n, &[0x44, 0x8d, 0x87]);
+        push_bytes(&mut code, &mut n, &(-53129i32).to_le_bytes());
+        push_bytes(&mut code, &mut n, &[0x41, 0x83, 0xf8, 0x01]);
+        let j3_off = push_bytes(&mut code, &mut n, &[0x76, 0x00]);
+        // 33..40: leal -43129(%rdi), %r8d; 40..45: movl $6, %edx
+        push_bytes(&mut code, &mut n, &[0x44, 0x8d, 0x87]);
+        push_bytes(&mut code, &mut n, &(-43129i32).to_le_bytes());
+        push_bytes(&mut code, &mut n, &[0xba]);
+        push_bytes(&mut code, &mut n, &6u32.to_le_bytes());
+        // loop (45..62): cmpl $1, %r8d; jbe allow; subl $1000, %r8d; decl %edx; jne loop
+        let loop_off = push_bytes(&mut code, &mut n, &[0x41, 0x83, 0xf8, 0x01]);
+        let j4_off = push_bytes(&mut code, &mut n, &[0x76, 0x00]);
+        push_bytes(&mut code, &mut n, &[0x41, 0x81, 0xe8]);
+        push_bytes(&mut code, &mut n, &1000i32.to_le_bytes());
+        push_bytes(&mut code, &mut n, &[0xff, 0xca]);
+        let back = (loop_off as isize - (n as isize + 2)) as i8;
+        push_bytes(&mut code, &mut n, &[0x75, back as u8]);
+        // orig (62..67): jmp isBlockedIP
+        let orig_off = n;
+        let jmp_rel = i32::try_from((is_blocked_ip_va as i128) - ((cave_va as i128) + (orig_off as i128) + 5)).ok()?;
+        push_bytes(&mut code, &mut n, &[0xe9]);
+        push_bytes(&mut code, &mut n, &jmp_rel.to_le_bytes());
+        // allow (67..70): xorl %eax, %eax; retq
+        let allow_off = push_bytes(&mut code, &mut n, &[0x31, 0xc0, 0xc3]);
+
+        debug_assert_eq!(n, DIAL_STUB_LEN);
+        code[j1_off + 1] = (orig_off - (j1_off + 2)) as u8;
+        code[j2_off + 1] = (orig_off - (j2_off + 2)) as u8;
+        code[j3_off + 1] = (allow_off - (j3_off + 2)) as u8;
+        code[j4_off + 1] = (allow_off - (j4_off + 2)) as u8;
+        Some(code)
+    }
+
+    fn patch_safe_dial(data: &mut [u8], layout: &SafeDialLayout) -> bool {
+        if layout.slack_len < DIAL_STUB_LEN {
+            return false;
+        }
+        if !data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN]
+            .iter()
+            .all(|&b| b == 0xcc)
+        {
+            return false;
+        }
+        let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
+        let Some(parse_pos) = find_call_in_fn(fn_bytes, layout.fn_va, layout.parse_addr_port_va)
+        else {
+            return false;
+        };
+        let Some(call_pos) = find_call_in_fn(fn_bytes, layout.fn_va, layout.is_blocked_ip_va)
+        else {
+            return false;
+        };
+        if parse_pos >= call_pos || fn_bytes.get(call_pos + 5..call_pos + 7) != Some(&[0x84, 0xc0][..]) {
+            return false;
+        }
+        let Some(stub) = build_dial_stub(layout.cave_va, layout.is_blocked_ip_va) else {
+            return false;
+        };
+        let Ok(call_rel) =
+            i32::try_from((layout.cave_va as i128) - ((layout.fn_va as i128) + (call_pos as i128) + 5))
+        else {
+            return false;
+        };
+        fn_bytes[call_pos + 1..call_pos + 5].copy_from_slice(&call_rel.to_le_bytes());
+        data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN].copy_from_slice(&stub);
+        true
+    }
+
+    fn unpatch_safe_dial(data: &mut [u8], layout: &SafeDialLayout) -> bool {
+        if layout.slack_len < DIAL_STUB_LEN {
+            return false;
+        }
+        let Some(expected) = build_dial_stub(layout.cave_va, layout.is_blocked_ip_va) else {
+            return false;
+        };
+        if data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN] != expected {
+            return false;
+        }
+        let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
+        let Some(call_pos) = find_call_in_fn(fn_bytes, layout.fn_va, layout.cave_va) else {
+            return false;
+        };
+        if fn_bytes.get(call_pos + 5..call_pos + 7) != Some(&[0x84, 0xc0][..]) {
+            return false;
+        }
+        let Ok(orig_rel) = i32::try_from(
+            (layout.is_blocked_ip_va as i128) - ((layout.fn_va as i128) + (call_pos as i128) + 5),
+        ) else {
+            return false;
+        };
+        fn_bytes[call_pos + 1..call_pos + 5].copy_from_slice(&orig_rel.to_le_bytes());
+        data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN].fill(0xcc);
+        true
+    }
+
+    pub(crate) fn patch_bytes(data: &mut [u8]) -> bool {
+        let Some(layouts) = locate_targets(data) else {
+            return false;
+        };
+        let p1 = layouts
+            .proxy_new
+            .as_ref()
+            .is_some_and(|l| patch_proxy_new(data, l));
+        let p2 = layouts
+            .safe_dial
+            .as_ref()
+            .is_some_and(|l| patch_safe_dial(data, l));
+        p1 || p2
+    }
+
+    pub(crate) fn unpatch_bytes(data: &mut [u8]) -> bool {
+        let Some(layouts) = locate_targets(data) else {
+            return false;
+        };
+        let p1 = layouts
+            .proxy_new
+            .as_ref()
+            .is_some_and(|l| unpatch_proxy_new(data, l));
+        let p2 = layouts
+            .safe_dial
+            .as_ref()
+            .is_some_and(|l| unpatch_safe_dial(data, l));
+        p1 || p2
     }
 }
 
@@ -863,6 +1131,28 @@ pub(crate) fn unpatch_plugin_proxy_bytes(data: &mut [u8]) -> bool {
 /// binary is already renamed, `Err` only when neither name is present, which
 /// callers report rather than treat as a failed patch.
 pub fn patch_proxy_var(bin_path: &Path) -> Result<usize, String> {
+    patch_proxy_var_with(bin_path, true)
+}
+
+#[cfg(windows)]
+pub(crate) fn ensure_proxy_patch(bin_path: &Path, kill_locked: bool) -> Result<bool, String> {
+    let old_bytes = proxy_var_original();
+    let _transaction = PatchLock::acquire(bin_path)?;
+    let mut data = fs::read(bin_path).map_err(|e| e.to_string())?;
+    let replaced = replace_all(&mut data, &old_bytes, PROXY_VAR_NEW.as_bytes());
+    let plugin_changed = patch_plugin_proxy_bytes(&mut data);
+    if replaced == 0 && !plugin_changed {
+        return Ok(false);
+    }
+    if kill_locked {
+        write_binary(bin_path, &data)?;
+    } else {
+        write_atomic(bin_path, &data).map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
+fn patch_proxy_var_with(bin_path: &Path, kill_locked: bool) -> Result<usize, String> {
     let old_bytes = proxy_var_original();
     #[cfg(windows)]
     let _transaction = PatchLock::acquire(bin_path)?;
@@ -873,7 +1163,11 @@ pub fn patch_proxy_var(bin_path: &Path) -> Result<usize, String> {
     }
     let plugin_changed = patch_plugin_proxy_bytes(&mut data);
     if replaced > 0 || plugin_changed {
-        write_binary(bin_path, &data)?;
+        if kill_locked {
+            write_binary(bin_path, &data)?;
+        } else {
+            write_atomic(bin_path, &data).map_err(|e| e.to_string())?;
+        }
     }
     Ok(replaced)
 }
@@ -1958,9 +2252,9 @@ mod plugin_proxy_tests {
         buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
     }
 
-    fn synthetic_pe64() -> Vec<u8> {
+    fn synthetic_pe64(reg: u8, include_safe_dial: bool) -> Vec<u8> {
         const IMAGE_BASE: u64 = 0x1_4000_0000;
-        let mut pe = vec![0u8; 0x600];
+        let mut pe = vec![0u8; 0x800];
         pe[0..2].copy_from_slice(b"MZ");
         put_u32(&mut pe, 0x3c, 0x80);
         pe[0x80..0x84].copy_from_slice(b"PE\0\0");
@@ -1973,69 +2267,116 @@ mod plugin_proxy_tests {
         put_u64(&mut pe, 0x98 + 24, IMAGE_BASE);
         // Section headers at 0x188
         pe[0x188..0x18d].copy_from_slice(b".text");
-        put_u32(&mut pe, 0x188 + 8, 0x200);
+        put_u32(&mut pe, 0x188 + 8, 0x100); // virtual_size (leaves 0x100 slack before raw_size)
         put_u32(&mut pe, 0x188 + 12, 0x1000);
-        put_u32(&mut pe, 0x188 + 16, 0x200);
-        put_u32(&mut pe, 0x188 + 20, 0x200);
+        put_u32(&mut pe, 0x188 + 16, 0x200); // raw_size
+        put_u32(&mut pe, 0x188 + 20, 0x200); // raw_ptr
 
         pe[0x1b0..0x1b6].copy_from_slice(b".rdata");
-        put_u32(&mut pe, 0x1b0 + 8, 0x200);
+        put_u32(&mut pe, 0x1b0 + 8, 0x400);
         put_u32(&mut pe, 0x1b0 + 12, 0x2000);
-        put_u32(&mut pe, 0x1b0 + 16, 0x200);
+        put_u32(&mut pe, 0x1b0 + 16, 0x400);
         put_u32(&mut pe, 0x1b0 + 20, 0x400);
 
         // .text (0x200..0x400):
-        // 0x00: net/http.ProxyFromEnvironment
+        // 0x00..0x20: net/http.ProxyFromEnvironment
         // 0x20..0x60: google3/devtools/ai/sandbox/proxy.New
+        // 0x60..0x80: net/netip.ParseAddrPort
+        // 0x80..0xa0: google3/devtools/ai/sandbox/proxy.isBlockedIP
+        // 0xa0..0x100: google3/devtools/ai/sandbox/proxy.safeDialControl
+        // 0x100..0x200: .text trailing 0xcc slack
         let fn_fo = 0x220;
-        pe[fn_fo..fn_fo + 4].copy_from_slice(&[0x48, 0x89, 0x46, 0x20]); // mov [rsi+0x20], rax
-        pe[fn_fo + 16..fn_fo + 25]
-            .copy_from_slice(&[0x48, 0x89, 0xf0, 0x31, 0xdb, 0x31, 0xc9, 0xc9, 0xc3]);
+        pe[fn_fo..fn_fo + 4].copy_from_slice(&[0x48, 0x89, 0x40 | reg, 0x20]); // mov [reg+0x20], rax
+        pe[fn_fo + 16..fn_fo + 25].copy_from_slice(&[
+            0x48,
+            0x89,
+            0xc0 | (reg << 3),
+            0x31,
+            0xdb,
+            0x31,
+            0xc9,
+            0xc9,
+            0xc3,
+        ]);
         pe[fn_fo + 40..fn_fo + 64].fill(0xcc);
 
-        // .rdata (0x400..0x600):
+        if include_safe_dial {
+            let sd_fo = 0x2a0;
+            // call net/netip.ParseAddrPort (0x1060 from 0x10a0 -> rel = 0x1060 - 0x10a5 = -0x45)
+            pe[sd_fo] = 0xe8;
+            put_i32(&mut pe, sd_fo + 1, -0x45);
+            // call google3/devtools/ai/sandbox/proxy.isBlockedIP (0x1080 from 0x10b0 -> rel = 0x1080 - 0x10b5 = -0x35)
+            pe[sd_fo + 16] = 0xe8;
+            put_i32(&mut pe, sd_fo + 17, -0x35);
+            pe[sd_fo + 21..sd_fo + 23].copy_from_slice(&[0x84, 0xc0]); // test %al, %al
+            pe[0x300..0x400].fill(0xcc);
+        }
+
+        // .rdata (0x400..0x800):
         // funcval at 0x400 -> VA of net/http.ProxyFromEnvironment (IMAGE_BASE + 0x1000)
         put_u64(&mut pe, 0x400, IMAGE_BASE + 0x1000);
 
         // gopclntab at 0x420
         let pcln = 0x420;
         pe[pcln..pcln + 8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08]);
-        put_u64(&mut pe, pcln + 8, 2); // nfunc
+        let nfunc = if include_safe_dial { 5u64 } else { 2u64 };
+        put_u64(&mut pe, pcln + 8, nfunc);
         put_u64(&mut pe, pcln + 24, 0); // textStart = 0 (use image_base + .text VA)
         put_u64(&mut pe, pcln + 32, 0x48); // funcnameOffset -> 0x468
-        put_u64(&mut pe, pcln + 64, 0xc0); // pclnOffset -> 0x4e0
+        put_u64(&mut pe, pcln + 64, 0x140); // pclnOffset -> 0x560
 
-        let name0 = b"net/http.ProxyFromEnvironment\0";
-        let name1 = b"google3/devtools/ai/sandbox/proxy.New\0";
-        pe[0x468..0x468 + name0.len()].copy_from_slice(name0);
-        let name1_off = name0.len();
-        pe[0x468 + name1_off..0x468 + name1_off + name1.len()].copy_from_slice(name1);
+        let names: [&[u8]; 5] = [
+            b"net/http.ProxyFromEnvironment\0",
+            b"google3/devtools/ai/sandbox/proxy.New\0",
+            b"net/netip.ParseAddrPort\0",
+            b"google3/devtools/ai/sandbox/proxy.isBlockedIP\0",
+            b"google3/devtools/ai/sandbox/proxy.safeDialControl\0",
+        ];
+        let mut name_offs = [0i32; 5];
+        let mut cur = 0usize;
+        for idx in 0..nfunc as usize {
+            name_offs[idx] = cur as i32;
+            pe[0x468 + cur..0x468 + cur + names[idx].len()].copy_from_slice(names[idx]);
+            cur += names[idx].len();
+        }
 
-        // ftab at 0x4e0
-        put_u32(&mut pe, 0x4e0, 0x00);
-        put_u32(&mut pe, 0x4e4, 0x18); // _func 0 at 0x4f8
-        put_u32(&mut pe, 0x4e8, 0x20);
-        put_u32(&mut pe, 0x4ec, 0x20); // _func 1 at 0x500
-        put_u32(&mut pe, 0x4f0, 0x60); // sentinel next_entry_off
-        put_i32(&mut pe, 0x4f8 + 4, 0);
-        put_i32(&mut pe, 0x500 + 4, name1_off as i32);
+        // ftab at 0x560
+        let ftab = 0x560usize;
+        let entries: [(u32, u32); 6] = [
+            (0x00, 0x30),
+            (0x20, 0x38),
+            (0x60, 0x40),
+            (0x80, 0x48),
+            (0xa0, 0x50),
+            (0x100, 0),
+        ];
+        for idx in 0..nfunc as usize {
+            let (entry_off, func_rel) = entries[idx];
+            put_u32(&mut pe, ftab + idx * 8, entry_off);
+            put_u32(&mut pe, ftab + idx * 8 + 4, func_rel);
+            put_i32(&mut pe, ftab + func_rel as usize + 4, name_offs[idx]);
+        }
+        let end_entry = if include_safe_dial { 0x100 } else { 0x60 };
+        put_u32(&mut pe, ftab + (nfunc as usize) * 8, end_entry);
 
         pe
     }
 
     #[test]
     fn patches_and_reverts_synthetic_pe64_idempotently() {
-        let original = synthetic_pe64();
-        let mut data = original.clone();
+        for (reg, include_safe_dial) in [(6u8, false), (6u8, true), (7u8, true)] {
+            let original = synthetic_pe64(reg, include_safe_dial);
+            let mut data = original.clone();
 
-        assert!(patch_plugin_proxy_bytes(&mut data));
-        assert_ne!(data, original);
-        // Second call must be an idempotent no-op.
-        assert!(!patch_plugin_proxy_bytes(&mut data));
+            assert!(patch_plugin_proxy_bytes(&mut data), "reg={reg} dial={include_safe_dial}");
+            assert_ne!(data, original);
+            // Second call must be an idempotent no-op.
+            assert!(!patch_plugin_proxy_bytes(&mut data), "reg={reg} dial={include_safe_dial}");
 
-        assert!(unpatch_plugin_proxy_bytes(&mut data));
-        assert_eq!(data, original);
-        assert!(!unpatch_plugin_proxy_bytes(&mut data));
+            assert!(unpatch_plugin_proxy_bytes(&mut data), "reg={reg} dial={include_safe_dial}");
+            assert_eq!(data, original, "reg={reg} dial={include_safe_dial}");
+            assert!(!unpatch_plugin_proxy_bytes(&mut data), "reg={reg} dial={include_safe_dial}");
+        }
     }
 
     #[test]
@@ -2044,7 +2385,7 @@ mod plugin_proxy_tests {
         assert!(!patch_plugin_proxy_bytes(&mut garbage));
         assert_eq!(garbage, b"not a PE executable");
 
-        let mut already = synthetic_pe64();
+        let mut already = synthetic_pe64(6, false);
         // Simulate upstream already emitting `lea rax, [rip + disp]` targeting funcval (0x140002000)
         // from 0x140001028 (end = 0x14000102f, disp = 0xfd1).
         already[0x228..0x22f].copy_from_slice(&[0x48, 0x8d, 0x05, 0xd1, 0x0f, 0x00, 0x00]);
@@ -2054,29 +2395,60 @@ mod plugin_proxy_tests {
     }
 
     #[test]
-    #[ignore = "reads installed 200 MB Antigravity language_server.exe"]
+    fn safe_dial_stub_ports_match_proxy_port_slots() {
+        assert_eq!(crate::proxy::DEFAULT_PORT, 53129);
+        assert_eq!(crate::proxy::DEFAULT_PAID_PORT, 53130);
+        for k in 0..6u16 {
+            let free = 43129 + k * 1000;
+            let paid = 43130 + k * 1000;
+            assert!(crate::proxy::is_paid_port(paid));
+            assert!(!crate::proxy::is_paid_port(free));
+        }
+    }
+
+    #[test]
+    #[ignore = "reads installed 200 MB Antigravity binaries"]
     fn live_scratch_roundtrip() {
         let local = std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA");
-        let src = Path::new(&local)
+        let ls = Path::new(&local)
             .join("Programs")
             .join("Antigravity")
             .join("resources")
             .join("bin")
             .join("language_server.exe");
-        let original = fs::read(&src).expect("read installed language_server.exe");
-        let mut data = original.clone();
-        assert!(
-            patch_plugin_proxy_bytes(&mut data),
-            "expected patch_plugin_proxy_bytes to patch installed binary"
-        );
-        assert!(
-            !patch_plugin_proxy_bytes(&mut data),
-            "expected second patch to be idempotent"
-        );
-        assert!(
-            unpatch_plugin_proxy_bytes(&mut data),
-            "expected unpatch_plugin_proxy_bytes to revert"
-        );
-        assert_eq!(data, original, "unpatch must be byte-exact");
+        let mut targets = vec![ls];
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let agy = Path::new(&profile).join(r".gemini\bin\agy.exe");
+            if agy.is_file() {
+                targets.push(agy);
+            }
+        }
+        for src in targets {
+            let original = fs::read(&src).expect("read installed binary");
+            let mut data = original.clone();
+            assert!(
+                patch_plugin_proxy_bytes(&mut data),
+                "expected patch_plugin_proxy_bytes to patch {}",
+                src.display()
+            );
+            assert!(
+                !patch_plugin_proxy_bytes(&mut data),
+                "expected second patch to be idempotent for {}",
+                src.display()
+            );
+            // Optional: keep a patched copy of the language server for a manual
+            // `plugin-cli` run against the live PAID proxy.
+            if let Some(out) = std::env::var_os("AIU_PLUGIN_PATCH_OUT") {
+                if src.file_name().is_some_and(|n| n == "language_server.exe") {
+                    fs::write(&out, &data).expect("write patched copy");
+                }
+            }
+            assert!(
+                unpatch_plugin_proxy_bytes(&mut data),
+                "expected unpatch_plugin_proxy_bytes to revert {}",
+                src.display()
+            );
+            assert_eq!(data, original, "unpatch must be byte-exact for {}", src.display());
+        }
     }
 }

@@ -263,7 +263,7 @@ fn page_content(app: &mut App, ui: &mut egui::Ui) {
         }
         Page::Tariffs => {
             title(app, ui, Page::Tariffs.label());
-            tariffs_page(ui);
+            tariffs_page(ui, &mut app.main_view.page);
         }
         Page::Settings => {
             title(app, ui, Page::Settings.label());
@@ -286,10 +286,14 @@ struct TariffLink {
 #[derive(serde::Deserialize)]
 struct TariffSection {
     title: String,
+    #[serde(default)]
+    badge: Option<String>,
     subtitle: String,
     points: Vec<String>,
     #[serde(default)]
     support_note: Option<TariffLink>,
+    #[serde(default)]
+    os_note: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -309,37 +313,56 @@ fn tariffs_doc() -> &'static TariffsDoc {
 #[derive(Debug, PartialEq, Eq)]
 enum InlineSegment<'a> {
     Plain(&'a str),
+    Bold(&'a str),
     Link { label: &'a str, url: &'a str },
 }
 
 fn parse_inline_links(text: &str) -> Vec<InlineSegment<'_>> {
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        if let Some(mid) = rest[open + 1..].find("](") {
-            let label_end = open + 1 + mid;
-            let url_start = label_end + 2;
-            if let Some(close) = rest[url_start..].find(')') {
-                let url_end = url_start + close;
-                let url = &rest[url_start..url_end];
-                if url.starts_with("https://") {
-                    if open > 0 {
-                        out.push(InlineSegment::Plain(&rest[..open]));
+    while !rest.is_empty() {
+        let next_link = rest.find('[');
+        let next_bold = rest.find("**");
+        if let Some(l) = next_link.filter(|&l| next_bold.is_none_or(|b| l < b)) {
+            if let Some(mid) = rest[l + 1..].find("](") {
+                let label_end = l + 1 + mid;
+                let url_start = label_end + 2;
+                if let Some(close) = rest[url_start..].find(')') {
+                    let url_end = url_start + close;
+                    let url = &rest[url_start..url_end];
+                    if url.starts_with("https://") {
+                        if l > 0 {
+                            out.push(InlineSegment::Plain(&rest[..l]));
+                        }
+                        out.push(InlineSegment::Link {
+                            label: &rest[l + 1..label_end],
+                            url,
+                        });
+                        rest = &rest[url_end + 1..];
+                        continue;
                     }
-                    out.push(InlineSegment::Link {
-                        label: &rest[open + 1..label_end],
-                        url,
-                    });
-                    rest = &rest[url_end + 1..];
-                    continue;
                 }
             }
+            out.push(InlineSegment::Plain(&rest[..l + 1]));
+            rest = &rest[l + 1..];
+        } else if let Some(b) = next_bold {
+            if let Some(end) = rest[b + 2..].find("**") {
+                if b > 0 {
+                    out.push(InlineSegment::Plain(&rest[..b]));
+                }
+                let inner = &rest[b + 2..b + 2 + end];
+                if !inner.is_empty() {
+                    out.push(InlineSegment::Bold(inner));
+                }
+                rest = &rest[b + 2 + end + 2..];
+                continue;
+            }
+            out.push(InlineSegment::Plain(&rest[..b + 2]));
+            rest = &rest[b + 2..];
+        } else {
+            out.push(InlineSegment::Plain(rest));
+            break;
         }
-        out.push(InlineSegment::Plain(&rest[..open + 1]));
-        rest = &rest[open + 1..];
-    }
-    if !rest.is_empty() {
-        out.push(InlineSegment::Plain(rest));
     }
     out
 }
@@ -364,8 +387,27 @@ fn split_word_tokens(text: &str) -> Vec<&str> {
 
 fn render_inline_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32) {
     let segments = parse_inline_links(text);
-    if segments.iter().all(|s| matches!(s, InlineSegment::Plain(_))) {
-        ui.add(egui::Label::new(egui::RichText::new(text).size(size).color(color)).wrap());
+    if !segments.iter().any(|s| matches!(s, InlineSegment::Link { .. })) {
+        let mut job = egui::text::LayoutJob::default();
+        for seg in segments {
+            match seg {
+                InlineSegment::Plain(s) => {
+                    egui::RichText::new(s)
+                        .size(size)
+                        .color(color)
+                        .append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+                }
+                InlineSegment::Bold(s) => {
+                    egui::RichText::new(s)
+                        .size(size)
+                        .strong()
+                        .color(color)
+                        .append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+                }
+                InlineSegment::Link { .. } => {}
+            }
+        }
+        ui.add(egui::Label::new(job).wrap());
         return;
     }
     let colors = theme::palette(ui);
@@ -378,6 +420,16 @@ fn render_inline_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Col
                         ui.add(
                             egui::Label::new(egui::RichText::new(token).size(size).color(color))
                                 .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                }
+                InlineSegment::Bold(s) => {
+                    for token in split_word_tokens(s) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(token).size(size).strong().color(color),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
                         );
                     }
                 }
@@ -403,7 +455,7 @@ fn render_inline_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Col
     });
 }
 
-fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool) {
+fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool, page: &mut Page) {
     let colors = theme::palette(ui);
     let fill = if highlight { colors.soft } else { colors.card };
     let title_color = if highlight { colors.accent_text } else { colors.text };
@@ -415,15 +467,39 @@ fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&section.title)
-                            .size(15.5)
-                            .strong()
-                            .color(title_color),
-                    )
-                    .wrap(),
-                );
+                ui.horizontal(|ui| {
+                    if let Some(badge) = &section.badge {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (b_fill, b_ink) = if highlight {
+                                (colors.card, colors.accent_text)
+                            } else {
+                                (colors.chrome, colors.muted)
+                            };
+                            widgets::badge(ui, badge, b_fill, b_ink);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&section.title)
+                                            .size(15.5)
+                                            .strong()
+                                            .color(title_color),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&section.title)
+                                    .size(15.5)
+                                    .strong()
+                                    .color(title_color),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
@@ -447,28 +523,42 @@ fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool) {
                     );
                     render_inline_text(ui, &combined, 13.5, colors.text);
                 }
+                if let Some(os_note) = &section.os_note {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(colors.card)
+                        .stroke(egui::Stroke::new(1.0, colors.line))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            render_inline_text(ui, os_note, 12.5, colors.text);
+                        });
+                }
+                if highlight && !crate::paid::enabled() {
+                    ui.add_space(8.0);
+                    if ui.button("Перейти к подключению PAID").clicked() {
+                        *page = Page::Overview;
+                    }
+                }
             });
         });
 }
 
-fn tariffs_page(ui: &mut egui::Ui) {
+fn tariffs_page(ui: &mut egui::Ui, page: &mut Page) {
     let doc = tariffs_doc();
     let colors = theme::palette(ui);
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&doc.intro).size(13.5).color(colors.text)).wrap());
-                ui.add_space(12.0);
-                ui.columns(2, |cols| {
-                    tariff_card(&mut cols[0], &doc.free, false);
-                    tariff_card(&mut cols[1], &doc.paid, true);
-                });
-                ui.add_space(12.0);
-                ui.add(egui::Label::new(egui::RichText::new(&doc.outro).size(13.5).color(colors.muted)).wrap());
-                ui.add_space(8.0);
-            });
+    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+        ui.add(egui::Label::new(egui::RichText::new(&doc.intro).size(13.5).color(colors.text)).wrap());
+        ui.add_space(12.0);
+        ui.columns(2, |cols| {
+            tariff_card(&mut cols[0], &doc.free, false, page);
+            tariff_card(&mut cols[1], &doc.paid, true, page);
         });
+        ui.add_space(12.0);
+        ui.add(egui::Label::new(egui::RichText::new(&doc.outro).size(13.5).color(colors.muted)).wrap());
+        ui.add_space(8.0);
+    });
 }
 
 fn license_header(ui: &mut egui::Ui, label: &str, active: bool) {
@@ -996,7 +1086,11 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Модель ответила").size(22.0).strong());
                         if let Some(ago) = f.answer {
-                            let label = crate::utils::local_hms_ago(ago)
+                            let label = app
+                                .gate
+                                .answered_stamp
+                                .map(crate::utils::format_hms)
+                                .or_else(|| crate::utils::local_hms_ago(ago))
                                 .map_or_else(|| status::ago_text(ago), |t| format!("в {t}"));
                             ui.label(egui::RichText::new(label).size(12.5).color(colors.muted));
                         }
@@ -1402,18 +1496,40 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
 
     #[cfg(windows)]
     if let Some((toggled, turn_on)) = toggle_app {
-        let mut next = crate::paid::active_apps();
-        if turn_on {
-            if !next.contains(&toggled) {
-                next.push(toggled);
-            }
-        } else {
-            next.retain(|item| *item != toggled);
-        }
+        let next = next_paid_apps_after_toggle(
+            &crate::paid::active_apps(),
+            &paid_apps,
+            toggled,
+            turn_on,
+        );
         app.paid_activation.request_apps(next, ui.ctx());
     }
     #[cfg(not(windows))]
     let _ = toggle_app;
+}
+
+#[cfg(any(windows, test))]
+fn next_paid_apps_after_toggle(
+    active: &[crate::paid::PaidApp],
+    paid_apps: &[crate::paid::PaidAppStatus],
+    toggled: crate::paid::PaidApp,
+    turn_on: bool,
+) -> Vec<crate::paid::PaidApp> {
+    let mut next: Vec<crate::paid::PaidApp> = active
+        .iter()
+        .copied()
+        .filter(|item| {
+            *item == toggled || !paid_apps.iter().any(|status| status.app == *item && !status.found)
+        })
+        .collect();
+    if turn_on {
+        if !next.contains(&toggled) {
+            next.push(toggled);
+        }
+    } else {
+        next.retain(|item| *item != toggled);
+    }
+    next
 }
 
 fn paid_app_for_label(label: &str) -> Option<crate::paid::PaidApp> {
@@ -1495,11 +1611,15 @@ fn integration_row(
                 let can_toggle = cfg!(windows)
                     && !app.is_busy()
                     && !paid_busy
-                    && row.path.is_some()
+                    && (status.found || paid_on)
                     && status.app.paid_implemented()
                     && (paid_eligible || paid_on);
-                let tip = if row.path.is_none() {
-                    "Приложение не найдено"
+                let tip = if !status.found && !status.active {
+                    if row.path.is_some() {
+                        "Сетевые компоненты для PAID не найдены"
+                    } else {
+                        "Приложение не найдено"
+                    }
                 } else if !paid_eligible && !status.active {
                     "Нужна выданная лицензия PAID"
                 } else if status.active {
@@ -1703,10 +1823,10 @@ fn paid_group_section(
                     let implemented = item.app.paid_implemented();
                     let can_toggle = cfg!(windows)
                         && idle
-                        && item.found
+                        && (item.found || on)
                         && implemented
                         && (paid_eligible || on);
-                    let tip = if !item.found {
+                    let tip = if !item.found && !item.active {
                         "Приложение не найдено"
                     } else if !paid_eligible && !item.active {
                         if item.app.supports_free() {
@@ -3912,12 +4032,17 @@ mod panel_tests {
         );
         assert!(TARIFFS_JSON.contains("https://t.me/nova_txt/582434/584142"));
         assert!(!doc.outro.is_empty());
+        assert!(doc.free.badge.is_some());
+        assert!(doc.paid.badge.is_some());
+        assert!(doc.paid.os_note.is_some());
 
-        let segs = parse_inline_links("Текст [ссылка](https://example.com) конец.");
+        let segs = parse_inline_links("Текст **жирный** и [ссылка](https://example.com) конец.");
         assert_eq!(
             segs,
             vec![
                 InlineSegment::Plain("Текст "),
+                InlineSegment::Bold("жирный"),
+                InlineSegment::Plain(" и "),
                 InlineSegment::Link {
                     label: "ссылка",
                     url: "https://example.com",
@@ -3999,5 +4124,71 @@ mod panel_tests {
         output.drop_without_applying_deltas();
         assert!(texts.iter().any(|t| t.contains("Патч применён")), "{texts:?}");
         assert!(!texts.iter().any(|t| t == "Отключить"), "{texts:?}");
+    }
+
+    #[test]
+    fn toggling_gpt_drops_stale_missing_antigravity_desktop() {
+        use crate::paid::{PaidApp, PaidAppStatus};
+
+        let active = vec![PaidApp::AntigravityDesktop];
+        let statuses = vec![
+            PaidAppStatus {
+                app: PaidApp::AntigravityDesktop,
+                found: false,
+                path_hint: None,
+                active: true,
+            },
+            PaidAppStatus {
+                app: PaidApp::ChatGptDesktop,
+                found: true,
+                path_hint: Some("OpenAI.ChatGPT-Desktop".into()),
+                active: false,
+            },
+        ];
+        assert_eq!(
+            next_paid_apps_after_toggle(&active, &statuses, PaidApp::ChatGptDesktop, true),
+            vec![PaidApp::ChatGptDesktop]
+        );
+        assert_eq!(
+            next_paid_apps_after_toggle(&active, &statuses, PaidApp::AntigravityDesktop, false),
+            Vec::<PaidApp>::new()
+        );
+    }
+
+    #[test]
+    fn tariffs_page_renders_without_nested_scroll_or_overlap() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut page = Page::Tariffs;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("main-page", page))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            tariffs_page(ui, &mut page);
+                        });
+                });
+            },
+        );
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|t| t.contains("выделенные европейские серверы")));
+        assert!(texts.iter().any(|t| t.contains("Полный доступ")));
     }
 }

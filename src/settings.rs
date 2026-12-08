@@ -489,6 +489,7 @@ pub(crate) fn free_bypass_wanted() -> bool {
 }
 
 /// The user's own proxy was set after the group code, so it goes first.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn own_proxy_first() -> bool {
     let c = cached();
     c.own_proxy_at > c.group_key_at

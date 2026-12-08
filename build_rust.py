@@ -1693,39 +1693,61 @@ def sync_tariffs_to_vitrina():
     with open(tariffs_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    def render_inline_links(text):
+    def render_inline_markup(text):
         parts = []
         pos = 0
-        for m in re.finditer(r"\[([^\]]+)\]\((https://[^)]+)\)", text):
+        pattern = re.compile(r"\[([^\]]+)\]\((https://[^)]+)\)|\*\*([^*]+)\*\*")
+        for m in pattern.finditer(text):
             parts.append(_html.escape(text[pos:m.start()]))
-            parts.append(
-                f'<a href="{_html.escape(m.group(2))}" target="_blank" rel="noopener noreferrer">'
-                f'{_html.escape(m.group(1))}</a>'
-            )
+            if m.group(1) is not None:
+                parts.append(
+                    f'<a href="{_html.escape(m.group(2))}" target="_blank" rel="noopener noreferrer">'
+                    f'{_html.escape(m.group(1))}</a>'
+                )
+            else:
+                parts.append(f'<strong>{_html.escape(m.group(3))}</strong>')
             pos = m.end()
         parts.append(_html.escape(text[pos:]))
         return "".join(parts)
 
-    def render_section(sec):
-        items = "\n".join(f"            <li>{render_inline_links(p)}</li>" for p in sec["points"])
-        note_html = ""
+    def render_section(sec, is_paid=False):
+        items = "\n".join(f"                <li>{render_inline_markup(p)}</li>" for p in sec["points"])
+        badge_html = ""
+        if sec.get("badge"):
+            badge_html = f'\n                <span class="tariff-badge">{_html.escape(sec["badge"])}</span>'
+        footer_parts = []
         note = sec.get("support_note")
         if note:
-            note_html = (
-                f'\n          <p class="muted">{_html.escape(note["prefix"])}'
+            footer_parts.append(
+                f'                <p class="muted">{_html.escape(note["prefix"])}'
                 f'<a href="{_html.escape(note["url"])}" target="_blank" rel="noopener noreferrer">'
                 f'{_html.escape(note["link_text"])}</a>{_html.escape(note["suffix"])}</p>'
             )
+        if sec.get("os_note"):
+            footer_parts.append(
+                f'                <p class="tariff-os-note">{render_inline_markup(sec["os_note"])}</p>'
+            )
+        footer_html = ""
+        if footer_parts:
+            footer_html = "\n              <div class=\"tariff-apps\">\n" + "\n".join(footer_parts) + "\n              </div>"
+        card_cls = "tariff-card is-paid" if is_paid else "tariff-card"
         return (
-            f'          <p><strong>{_html.escape(sec["title"])}</strong> — {_html.escape(sec["subtitle"])}</p>\n'
-            f"          <ul>\n{items}\n          </ul>{note_html}"
+            f'            <section class="{card_cls}">\n'
+            f'              <div class="tariff-card-head">\n'
+            f'                <h3>{_html.escape(sec["title"])}</h3>{badge_html}\n'
+            f'              </div>\n'
+            f'              <p class="tariff-sub">{_html.escape(sec["subtitle"])}</p>\n'
+            f'              <ul>\n{items}\n              </ul>{footer_html}\n'
+            f'            </section>'
         )
 
     inner = "\n".join([
-        f'          <p>{render_inline_links(data["intro"])}</p>',
-        render_section(data["free"]),
-        render_section(data["paid"]),
-        f'          <p class="muted">{render_inline_links(data["outro"])}</p>',
+        f'          <p>{render_inline_markup(data["intro"])}</p>',
+        '          <div class="tariff-grid">',
+        render_section(data["free"], is_paid=False),
+        render_section(data["paid"], is_paid=True),
+        '          </div>',
+        f'          <p class="muted">{render_inline_markup(data["outro"])}</p>',
     ])
     replacement = f"<!-- TARIFFS:START -->\n{inner}\n          <!-- TARIFFS:END -->"
     with open(vitrina_html, "r", encoding="utf-8") as f:
@@ -1772,7 +1794,7 @@ def main(argv=None):
     print("[INFO] Starting build process...")
     sync_tariffs_to_vitrina()
 
-    VERSION = "2.38.0.4"
+    VERSION = "2.39.0"
     version = VERSION
     cargo_version = ".".join(version.split("_")[0].split(".")[:3])
     print(f"[INFO] Build version: {version}")

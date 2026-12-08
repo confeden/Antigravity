@@ -441,6 +441,8 @@ pub struct View {
     pub seen: Option<crate::ls_log::Sighting>,
     /// The newest model answer in the client's log, the same way.
     pub answered: Option<crate::ls_log::Sighting>,
+    /// Exact local wall-clock `second_of_day` from the newest `answered` log line.
+    pub answered_stamp: Option<u32>,
     /// Generation connection drops over the same horizon as answers.
     pub dropped: Option<crate::ls_log::Sighting>,
     /// The newest refusal over the same horizon as `answered`. `seen` stops at
@@ -652,6 +654,7 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
     // forward without reading the file again.
     let mut found: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut answered: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut answered_stamp: Option<u32> = None;
     let mut dropped: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut refused_long: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut verify: Option<(crate::ls_log::Verification, Instant)> = None;
@@ -709,6 +712,9 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
             let h = crate::ls_log::history(&logs, RECENT, ANSWER_RECENT);
             let at = Instant::now();
             found = h.refused_recent.map(|s| (s, at)).or(found);
+            if h.answered.is_some() {
+                answered_stamp = h.answered_stamp;
+            }
             answered = h.answered.map(|s| (s, at)).or(answered);
             dropped = h.dropped.map(|s| (s, at)).or(dropped);
             refused_long = h.refused.map(|s| (s, at)).or(refused_long);
@@ -723,6 +729,10 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
                 .or(direct_blocked_10013);
         }
 
+        let view_answered = answered.and_then(|(s, at)| {
+            let ago = s.ago + at.elapsed();
+            (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
+        });
         let view = View {
             // Carried forward rather than re-read. `count` is as of the last
             // scan, which is exact whenever anything is happening — a client
@@ -732,10 +742,8 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
                 let ago = s.ago + at.elapsed();
                 (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
             }),
-            answered: answered.and_then(|(s, at)| {
-                let ago = s.ago + at.elapsed();
-                (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
-            }),
+            answered: view_answered,
+            answered_stamp: view_answered.and(answered_stamp),
             dropped: dropped.and_then(|(s, at)| {
                 let ago = s.ago + at.elapsed();
                 (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
@@ -853,6 +861,7 @@ fn worth_sending(fresh: &View, shown: &View) -> bool {
     };
     newer(fresh.seen, shown.seen)
         || newer(fresh.answered, shown.answered)
+        || (fresh.answered.is_some() && fresh.answered_stamp != shown.answered_stamp)
         || newer(fresh.dropped, shown.dropped)
         || newer(fresh.refused_long, shown.refused_long)
         || newer(fresh.unauthorized, shown.unauthorized)
@@ -881,6 +890,7 @@ mod tests {
         let shown = View {
             seen: seen(120, 2),
             answered: None,
+            answered_stamp: None,
             dropped: None,
             refused_long: None,
             verify: None,
@@ -990,6 +1000,7 @@ mod tests {
         let shown = View {
             seen: None,
             answered: None,
+            answered_stamp: None,
             dropped: None,
             refused_long: None,
             verify: None,

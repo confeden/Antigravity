@@ -663,6 +663,8 @@ pub struct History {
     pub refused: Option<Sighting>,
     /// The newest model answer inside `horizon`, and how many.
     pub answered: Option<Sighting>,
+    /// Wall-clock `second_of_day` parsed directly from the newest `answered` log line.
+    pub answered_stamp: Option<u32>,
     /// Model generation requests whose connections closed inside `horizon`.
     pub dropped: Option<Sighting>,
     /// The newest account-verification demand inside `horizon`.
@@ -777,7 +779,10 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             {
                 continue;
             }
-            let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
+            let Some(stamp) = parse_stamp(line) else {
+                continue;
+            };
+            let Some(ago) = age_secs(stamp, now) else {
                 continue;
             };
             let ago = Duration::from_secs(ago as u64);
@@ -821,6 +826,9 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
                 }
             }
             if answered {
+                if out.answered.is_none_or(|s| ago <= s.ago) {
+                    out.answered_stamp = Some(stamp.2);
+                }
                 bump(&mut out.answered, ago, 1);
             }
             if dropped {
@@ -860,7 +868,10 @@ fn newest_matching(
             // one some future build writes differently. Either way it cannot be
             // placed in time, and an unplaceable refusal is not evidence of
             // anything happening *now*.
-            let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
+            let Some(stamp) = parse_stamp(line) else {
+                continue;
+            };
+            let Some(ago) = age_secs(stamp, now) else {
                 continue;
             };
             let ago = Duration::from_secs(ago as u64);
