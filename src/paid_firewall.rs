@@ -560,7 +560,9 @@ impl Engine {
             }
         }
         if candidates.is_empty() {
-            return Err("Windows не поддерживает фильтрацию по семейству MSIX на всех слоях WFP. PAID для ChatGPT Desktop недоступен.".into());
+            return Err(
+                "Windows не поддерживает фильтрацию по семейству MSIX на всех слоях WFP.".into(),
+            );
         }
         Ok(candidates)
     }
@@ -803,12 +805,12 @@ fn valid_family(name: &str) -> bool {
 pub(super) const FAMILY_PROBE_FLAG: &str = "--chatgpt-family-probe";
 
 fn probe_local_connect(source_port: u16, paid_port: u16) -> Result<i32, String> {
+    use socket2::{Domain, Protocol, Socket, Type};
     use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Duration;
-    use socket2::{Domain, Protocol, Socket, Type};
 
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
-        .map_err(|e| e.to_string())?;
+    let socket =
+        Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
     socket
         .set_linger(Some(Duration::ZERO))
         .map_err(|e| e.to_string())?;
@@ -968,7 +970,12 @@ fn prove_family_filter(
             "$s=[Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,[Net.Sockets.SocketType]::Stream,[Net.Sockets.ProtocolType]::Tcp); try {{ $s.ExclusiveAddressUse=$true; $s.LingerState=[Net.Sockets.LingerOption]::new($true,0); $s.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,{source_port})); $c=0; try {{ $s.Connect([Net.IPAddress]::Loopback,{paid_port}) }} catch {{ $c=$_.Exception.GetBaseException().NativeErrorCode }}; Write-Output $c }} finally {{ $s.Dispose() }}"
         );
         crate::utils::powershell_within(&ctrl, std::time::Duration::from_secs(15))
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i32>().ok())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+            })
             .ok_or("Не удалось выполнить контрольную проверку фильтра семейства MSIX.")?
     };
     if control != 0 {
@@ -982,7 +989,75 @@ fn prove_family_filter(
     Ok(services)
 }
 
+/// Service SIDs of `CodexSandboxService.<package name>` without a package
+/// probe. Same checks as the probe script: LocalSystem with a service SID.
+fn chatgpt_service_sids(families: &[&str]) -> Result<Vec<String>, String> {
+    if !families.iter().all(|name| valid_family(name)) {
+        return Err("Недопустимое имя семейства MSIX".into());
+    }
+    let ps_families = families
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        r#"$ErrorActionPreference='Stop'
+foreach ($family in @({ps_families})) {{
+    $serviceName = 'CodexSandboxService.' + $family.Split('_')[0]
+    $serviceKey = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Services' $serviceName
+    if (Test-Path -LiteralPath $serviceKey) {{
+        $service = Get-ItemProperty -LiteralPath $serviceKey
+        if ($service.ObjectName -ne 'LocalSystem' -or $service.ServiceSidType -notin @(1, 3)) {{
+            throw "$serviceName has no supported LocalSystem service SID."
+        }}
+        $account = [Security.Principal.NTAccount]::new('NT SERVICE', $serviceName)
+        Write-Output ('service-sid=' + $account.Translate([Security.Principal.SecurityIdentifier]).Value)
+    }}
+}}"#
+    );
+    let result = crate::utils::powershell_within(&script, std::time::Duration::from_secs(30))
+        .ok_or("Истекло время поиска службы ChatGPT Desktop.")?;
+    if !result.status.success() {
+        return Err(format!(
+            "Не удалось определить SID службы ChatGPT Desktop: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    let mut sids: Vec<String> = String::from_utf8_lossy(&result.stdout)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("service-sid="))
+        .map(str::to_owned)
+        .collect();
+    sids.sort();
+    sids.dedup();
+    Ok(sids)
+}
+
+/// The proven family field and service SIDs. `None` for the field means this
+/// Windows (typically Windows 10) confirmed neither ALE_PACKAGE_FAMILY_NAME
+/// nor WIN://SYSAPPID; the guard then rests on the package's App IDs, its
+/// AppContainer SID and the sandbox service SID, which cover every image the
+/// package ships but not a system binary (cmd.exe, powershell.exe) launched
+/// with the package token.
 fn select_family_filter(
+    guard: &Engine,
+    families: &[&str],
+    paid_port: u16,
+) -> Result<(Option<FamilyField>, Vec<String>), String> {
+    match prove_any_family_filter(guard, families, paid_port) {
+        Ok((field, services)) => Ok((Some(field), services)),
+        Err(err) => {
+            let services = chatgpt_service_sids(families)?;
+            crate::dns_forwarder::log_proxy(&format!(
+                "ChatGPT Desktop: WFP family filter unavailable ({err}). Guard uses package EXE App IDs, package SID and {} service SID(s); system binaries started with the package token are not covered.",
+                services.len()
+            ));
+            Ok((None, services))
+        }
+    }
+}
+
+fn prove_any_family_filter(
     guard: &Engine,
     families: &[&str],
     paid_port: u16,
@@ -1071,8 +1146,15 @@ pub(super) fn install(
             }
             guard.add_sublayer()?;
             for name in targets.packages {
-                guard.allow_package_family(name, family_field, port)?;
-                guard.allow_only_proxy(PackageSid::from_name(name)?.condition(), port, None, false)?;
+                if let Some(field) = family_field {
+                    guard.allow_package_family(name, field, port)?;
+                }
+                guard.allow_only_proxy(
+                    PackageSid::from_name(name)?.condition(),
+                    port,
+                    None,
+                    false,
+                )?;
             }
             for sid in &services {
                 guard.allow_service_sid(sid, port)?;
