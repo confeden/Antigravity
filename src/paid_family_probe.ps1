@@ -57,7 +57,7 @@ foreach ($package in $packages) {
     }
     $manifest = Get-AppxPackageManifest -Package $package.PackageFullName
     $app = @($manifest.Package.Applications.Application | Where-Object {
-        $_.Executable -and [IO.Path]::GetFileName($_.Executable) -in @('ChatGPT.exe', 'Codex.exe')
+        $_.Executable -and [IO.Path]::GetFileName($_.Executable) -in @('ChatGPT.exe', 'ChatGPT Classic.exe', 'Codex.exe')
     }) | Select-Object -First 1
     if (!$app.Id) { throw "No ChatGPT application entry in $($package.PackageFullName)." }
     $pipeName = 'AIUnlocker-WFP-' + [Guid]::NewGuid().ToString('N')

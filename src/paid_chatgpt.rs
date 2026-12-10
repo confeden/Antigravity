@@ -53,7 +53,7 @@ foreach ($p in $procs) {
     if ($p.ExecutablePath -like '*\WindowsApps\OpenAI.*\*' -or
         $p.ExecutablePath -like '*\packages\app-server-daemon\*') {
         Write-Output ('chatgpt-image=' + $p.ExecutablePath)
-    } elseif (!$p.ExecutablePath -and $p.Name -in @('ChatGPT.exe', 'Codex.exe')) {
+    } elseif (!$p.ExecutablePath -and $p.Name -in @('ChatGPT.exe', 'ChatGPT Classic.exe', 'Codex.exe')) {
         Write-Output 'chatgpt-desktop'
     }
 }
@@ -63,6 +63,13 @@ const PUBLISHER: &str = "2p2nqsd0c76g0";
 const RUNTIME_PUBLISHER: &str = "3k8sg7r9htsxt";
 const DESKTOP_NAMES: &[&str] = &["OpenAI.Codex", "OpenAI.ChatGPT-Desktop", "OpenAI.ChatGPT"];
 const RUNTIME_PREFIX: &str = "OpenAI.CodexPrimaryRuntime.v";
+const GUI_EXE_NAMES: &[&str] = &["ChatGPT.exe", "ChatGPT Classic.exe", "Codex.exe"];
+
+fn is_gui_exe_name(name: &str) -> bool {
+    GUI_EXE_NAMES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
 
 fn is_desktop(name: &str, publisher: &str) -> bool {
     publisher.eq_ignore_ascii_case(PUBLISHER)
@@ -249,9 +256,10 @@ impl Package {
             return Err(error());
         }
         let exe = self.root.join(entry);
-        if !exe.file_name().is_some_and(|p| {
-            p.eq_ignore_ascii_case("ChatGPT.exe") || p.eq_ignore_ascii_case("Codex.exe")
-        }) || !exe.is_file()
+        if !exe
+            .file_name()
+            .and_then(|p| p.to_str())
+            .is_some_and(is_gui_exe_name) || !exe.is_file()
             || !exe
                 .parent()
                 .is_some_and(|p| p.join("resources/app.asar").is_file())
@@ -280,7 +288,7 @@ $records = @(foreach ($pkg in $packages) {
         $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName
         $entries = @($manifest.Package.Applications.Application | Where-Object {
             $_.EntryPoint -eq 'Windows.FullTrustApplication' -and
-            [IO.Path]::GetFileName($_.Executable) -in @('ChatGPT.exe','Codex.exe')
+            [IO.Path]::GetFileName($_.Executable) -in @('ChatGPT.exe','ChatGPT Classic.exe','Codex.exe')
         })
         if ($entries.Count -ne 1) { throw ('Unsupported ChatGPT MSIX manifest: ' + $pkg.PackageFullName) }
         $entry = [string]$entries[0].Executable
@@ -685,7 +693,8 @@ pub(super) fn launch_cockpit_relaunch() -> Result<(), String> {
 fn is_desktop_gui_image(image: &Path) -> bool {
     let gui_name = image
         .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("ChatGPT.exe") || n.eq_ignore_ascii_case("Codex.exe"));
+        .and_then(|n| n.to_str())
+        .is_some_and(is_gui_exe_name);
     let under_resources = image
         .components()
         .any(|c| matches!(c, Component::Normal(s) if s.eq_ignore_ascii_case("resources")));
@@ -1491,6 +1500,9 @@ if (@(Inspect) -notcontains 'chatgpt-image={ext_path}') {{ throw 'Existing exten
         )));
         assert!(is_desktop_gui_image(Path::new(
             r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\app\Codex.exe"
+        )));
+        assert!(is_desktop_gui_image(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2026.190.0_x64__2p2nqsd0c76g0\app\ChatGPT Classic.exe"
         )));
         assert!(!is_desktop_gui_image(Path::new(
             r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\app\resources\codex.exe"

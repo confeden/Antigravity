@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ClientConnection};
@@ -1086,13 +1086,10 @@ fn parse_dns_relays(query: &[u8], reply: &[u8]) -> Option<Vec<String>> {
     (!relays.is_empty()).then_some(relays)
 }
 
-fn query_dns_txt<T: Send + 'static>(
-    name: &str,
+fn query_dns_over_doh<T: Send + 'static>(
+    query: Vec<u8>,
     parser: impl Fn(&[u8], &[u8]) -> Option<T> + Send + Sync + 'static,
 ) -> Option<T> {
-    let mut query = crate::dns_client::build_query_for_type(name, 0, 16);
-    query[11] = 1; // EDNS OPT record for a directory larger than 512 bytes.
-    query.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
     let parser = Arc::new(parser);
     let (send, receive) = mpsc::channel();
     for endpoint in &ROUTE_RESOLVERS {
@@ -1106,6 +1103,217 @@ fn query_dns_txt<T: Send + 'static>(
     }
     drop(send);
     receive.into_iter().flatten().next()
+}
+
+fn query_dns_txt<T: Send + 'static>(
+    name: &str,
+    parser: impl Fn(&[u8], &[u8]) -> Option<T> + Send + Sync + 'static,
+) -> Option<T> {
+    let mut query = crate::dns_client::build_query_for_type(name, 0, 16);
+    query[11] = 1; // EDNS OPT record for a directory larger than 512 bytes.
+    query.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+    query_dns_over_doh(query, parser)
+}
+
+fn query_dns_a_addrs(host: &str) -> Option<(Vec<IpAddr>, Duration)> {
+    query_dns_over_doh(crate::dns_client::build_query(host, 0), |_query, reply| {
+        let ips = order_resolved_ips(
+            crate::dns_client::answer_addrs(reply)
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, 0)),
+        );
+        if ips.is_empty() {
+            return None;
+        }
+        let ttl = crate::dns_client::answer_ttl(reply)
+            .unwrap_or(300)
+            .clamp(60, 300);
+        Some((ips, Duration::from_secs(u64::from(ttl))))
+    })
+}
+
+enum HostCacheEntry {
+    InFlight,
+    Ready {
+        ips: Vec<IpAddr>,
+        expires_at: Instant,
+    },
+}
+
+struct GatewayHostCache {
+    map: Mutex<HashMap<String, HostCacheEntry>>,
+    cvar: Condvar,
+}
+
+impl GatewayHostCache {
+    fn new() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+fn gateway_host_cache() -> &'static GatewayHostCache {
+    static CACHE: OnceLock<GatewayHostCache> = OnceLock::new();
+    CACHE.get_or_init(GatewayHostCache::new)
+}
+
+const HOST_RESOLVE_WAIT: Duration = Duration::from_secs(12);
+const SYSTEM_HOST_CACHE_TTL: Duration = Duration::from_secs(120);
+
+fn race_host_lookup<F1, F2>(system_fn: F1, doh_fn: Option<F2>) -> io::Result<(Vec<IpAddr>, Duration)>
+where
+    F1: FnOnce() -> io::Result<(Vec<IpAddr>, Duration)> + Send + 'static,
+    F2: FnOnce() -> Option<(Vec<IpAddr>, Duration)> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let expected = if doh_fn.is_some() { 2 } else { 1 };
+    let tx_sys = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx_sys.send(system_fn());
+    });
+    if let Some(doh_fn) = doh_fn {
+        std::thread::spawn(move || {
+            let res = doh_fn().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "DoH host lookup failed")
+            });
+            let _ = tx.send(res);
+        });
+    } else {
+        drop(tx);
+    }
+    let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
+    for _ in 0..expected {
+        match rx.recv() {
+            Ok(Ok((ips, ttl))) if !ips.is_empty() => return Ok((ips, ttl)),
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => last_err = err,
+            Err(_) => break,
+        }
+    }
+    Err(last_err)
+}
+
+fn resolve_host_cached_with<F>(
+    cache: &GatewayHostCache,
+    host: &str,
+    resolve_fn: F,
+) -> io::Result<Vec<IpAddr>>
+where
+    F: FnOnce() -> io::Result<(Vec<IpAddr>, Duration)>,
+{
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let mut guard = cache
+        .map
+        .lock()
+        .map_err(|_| io::Error::other("gateway host cache poisoned"))?;
+    let deadline = Instant::now() + HOST_RESOLVE_WAIT;
+    loop {
+        let now = Instant::now();
+        match guard.get(host) {
+            Some(HostCacheEntry::Ready { ips, expires_at }) if now < *expires_at => {
+                return Ok(ips.clone());
+            }
+            Some(HostCacheEntry::InFlight) => {
+                let Some(rem) = deadline.checked_duration_since(now) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "gateway DNS resolve timeout",
+                    ));
+                };
+                let (next_guard, _) = cache
+                    .cvar
+                    .wait_timeout(guard, rem)
+                    .map_err(|_| io::Error::other("gateway host cache poisoned"))?;
+                guard = next_guard;
+            }
+            _ => break,
+        }
+    }
+    guard.insert(host.to_string(), HostCacheEntry::InFlight);
+    drop(guard);
+
+    struct InFlightGuard<'a> {
+        cache: &'a GatewayHostCache,
+        host: &'a str,
+        armed: bool,
+    }
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Ok(mut guard) = self.cache.map.lock() {
+                    if matches!(guard.get(self.host), Some(HostCacheEntry::InFlight)) {
+                        guard.remove(self.host);
+                    }
+                    self.cache.cvar.notify_all();
+                }
+            }
+        }
+    }
+
+    let mut inflight = InFlightGuard {
+        cache,
+        host,
+        armed: true,
+    };
+    let result = resolve_fn();
+    inflight.armed = false;
+
+    if let Ok(mut guard) = cache.map.lock() {
+        match &result {
+            Ok((ips, ttl)) if !ips.is_empty() => {
+                guard.insert(
+                    host.to_string(),
+                    HostCacheEntry::Ready {
+                        ips: ips.clone(),
+                        expires_at: Instant::now() + *ttl,
+                    },
+                );
+            }
+            _ => {
+                if matches!(guard.get(host), Some(HostCacheEntry::InFlight)) {
+                    guard.remove(host);
+                }
+            }
+        }
+        cache.cvar.notify_all();
+    }
+    result.map(|(ips, _)| ips)
+}
+
+fn resolve_gateway_host(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+    let host_sys = host.to_string();
+    let host_doh = host.to_string();
+    let use_doh = !cfg!(test);
+    resolve_host_cached_with(gateway_host_cache(), host, move || {
+        let doh = use_doh.then(move || move || query_dns_a_addrs(&host_doh));
+        race_host_lookup(
+            move || {
+                let ips = order_resolved_ips((host_sys.as_str(), port).to_socket_addrs()?);
+                if ips.is_empty() {
+                    Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS"))
+                } else {
+                    Ok((ips, SYSTEM_HOST_CACHE_TTL))
+                }
+            },
+            doh,
+        )
+    })
+}
+
+fn invalidate_gateway_host_in(cache: &GatewayHostCache, host: &str) {
+    if let Ok(mut guard) = cache.map.lock() {
+        if matches!(guard.get(host), Some(HostCacheEntry::Ready { .. })) {
+            guard.remove(host);
+        }
+    }
+}
+
+fn invalidate_gateway_host(host: &str) {
+    invalidate_gateway_host_in(gateway_host_cache(), host);
 }
 
 fn fetch_routes_from_dns() -> Option<RouteDirectory> {
@@ -1160,10 +1368,10 @@ fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
     for relay in relays {
         let req = format!("GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\nConnection: close\r\n\r\n");
         for port in PORTS {
-            let Ok(addrs) = (relay.as_str(), port).to_socket_addrs() else {
+            let Ok(addrs) = resolve_gateway_host(&relay, port) else {
                 continue;
             };
-            for ip in order_resolved_ips(addrs) {
+            for ip in addrs {
                 let Ok(mut reply) = request_at(
                     SocketAddr::new(ip, port),
                     &format!("{relay}:{port}"),
@@ -1520,20 +1728,11 @@ fn execute_gateway_hops<T>(
 
 fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
     let plan = current_route_plan();
-    let mut dns_cache: HashMap<String, Vec<IpAddr>> = HashMap::new();
     let (idx, reply) = execute_gateway_hops(
         &plan,
         reply_timeout,
         |hop, hop_timeout| {
-            let addresses = match dns_cache.get(&hop.connect_host) {
-                Some(addrs) => addrs.clone(),
-                None => {
-                    let resolved =
-                        order_resolved_ips((hop.connect_host.as_str(), hop.port).to_socket_addrs()?);
-                    dns_cache.insert(hop.connect_host.clone(), resolved.clone());
-                    resolved
-                }
-            };
+            let addresses = resolve_gateway_host(&hop.connect_host, hop.port)?;
             let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
             let mut last_v4_err: Option<io::Error> = None;
             for &ip in &addresses {
@@ -1553,6 +1752,7 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
                     }
                 }
             }
+            invalidate_gateway_host(&hop.connect_host);
             Err(last_v4_err.unwrap_or(last))
         },
         |reply| reply.status,
@@ -1849,11 +2049,16 @@ pub(crate) fn is_blocked_telemetry_host(host: &str) -> bool {
         || h.split('.').any(|label| label == "otel" || label == "otlp")
 }
 
-fn is_logged_paid_ai_host(host: &str) -> bool {    let host = host.trim().trim_end_matches('.');
+fn is_logged_paid_ai_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
     [
         "gemini.google.com",
         "api.anthropic.com",
         "claude.ai",
+        "downloads.claude.ai",
+        "bridge.claudeusercontent.com",
+        "mcp-proxy.anthropic.com",
+        "platform.claude.com",
         "api.openai.com",
         "chatgpt.com",
     ]
@@ -1909,10 +2114,19 @@ fn serve_with_reply_impl(
             .write_all(head)
             .and_then(|()| stream.flush())
             .map_err(|err| err.to_string())?;
-    } else {
-        client
-            .write_all(crate::proxy::RESP_ESTABLISHED)
-            .map_err(|err| err.to_string())?;
+    } else if let Err(err) = client.write_all(crate::proxy::RESP_ESTABLISHED) {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+        ) {
+            on_info(&format!(
+                "PAID клиент закрыл сокет до ответа [conn={conn_id}] host={host}:{port}"
+            ));
+            return Ok(());
+        }
+        return Err(err.to_string());
     }
     if is_gate {
         crate::routes::note_paid_used();
@@ -2940,6 +3154,77 @@ mod tests {
     }
 
     #[test]
+    fn serve_with_reply_handles_early_client_close_cleanly() {
+        use rustls::ServerConnection;
+        use std::net::TcpListener;
+
+        let (client_cfg, server_cfg) = loopback_tls_configs();
+        let gw = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw");
+        let gw_addr = gw.local_addr().expect("gw addr");
+        let gw_thread = std::thread::spawn(move || {
+            let (mut sock, _) = gw.accept().expect("accept gw");
+            let mut tls = ServerConnection::new(server_cfg).expect("srv conn");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            {
+                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut tmp).expect("read connect");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\nX-AIU-Conn-Id: cliearly\r\n\r\n")
+                    .expect("write 200");
+                stream.flush().expect("flush 200");
+            }
+            tls.send_close_notify();
+            tls.write_tls(&mut sock).ok();
+        });
+
+        let client_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
+        let cli_far = TcpStream::connect(client_listener.local_addr().unwrap()).unwrap();
+        let (cli_srv, _) = client_listener.accept().unwrap();
+
+        let connect_req = "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\nX-AIU-Conn-Id: cliearly\r\nProxy-Authorization: Device ABCD1234EFGH.0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
+        let reply = request_with_config(
+            gw_addr,
+            "eu1-aiu.nova-app.eu:443",
+            connect_req.as_bytes(),
+            client_cfg,
+        )
+        .expect("reply ok");
+
+        // Abort client socket with SO_LINGER=0 before proxy writes 200 Connection Established.
+        let sock = socket2::Socket::from(cli_far);
+        sock.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(sock);
+        std::thread::sleep(Duration::from_millis(20));
+        let mut infos = Vec::new();
+        let mut errors = Vec::new();
+        serve_with_reply_impl(
+            cli_srv,
+            "api.anthropic.com",
+            443,
+            None,
+            Some(PaidApp::ClaudeDesktop),
+            "cliearly",
+            reply,
+            |info| infos.push(info.to_string()),
+            |line, failure, is_gate| errors.push((line.to_string(), failure, is_gate)),
+        )
+        .expect("early client close must not fail");
+        gw_thread.join().expect("gw join");
+        assert!(errors.is_empty(), "early client close must not emit error: {errors:?}");
+        assert!(
+            infos.iter().any(|s| s.contains("PAID клиент закрыл сокет до ответа [conn=cliearly]")),
+            "{infos:?}"
+        );
+    }
+
+    #[test]
     fn tls_pump_handles_256kb_upload_under_backpressure() {
         use rustls::ServerConnection;
         use std::net::TcpListener;
@@ -3054,6 +3339,10 @@ mod tests {
         assert!(is_logged_paid_ai_host("GEMINI.GOOGLE.COM."));
         assert!(is_logged_paid_ai_host("claude.ai"));
         assert!(is_logged_paid_ai_host("api.anthropic.com"));
+        assert!(is_logged_paid_ai_host("downloads.claude.ai"));
+        assert!(is_logged_paid_ai_host("bridge.claudeusercontent.com"));
+        assert!(is_logged_paid_ai_host("mcp-proxy.anthropic.com"));
+        assert!(is_logged_paid_ai_host("platform.claude.com"));
         assert!(is_logged_paid_ai_host("api.openai.com"));
         assert!(is_logged_paid_ai_host("chatgpt.com"));
         assert!(!is_logged_paid_ai_host("play.googleapis.com"));
@@ -3132,5 +3421,62 @@ mod tests {
                 "2001:db8::1".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_host_cache_hits_and_invalidates() {
+        let cache = GatewayHostCache::new();
+        assert_eq!(
+            resolve_host_cached_with(&cache, "127.0.0.1", || panic!("must bypass DNS"))
+                .unwrap(),
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()]
+        );
+
+        let ip1: IpAddr = "48.103.187.55".parse().unwrap();
+        let ip2: IpAddr = "48.103.187.56".parse().unwrap();
+        let mut calls = 0usize;
+        let first = resolve_host_cached_with(&cache, "eu1-aiu.nova-app.eu", || {
+            calls += 1;
+            Ok((vec![ip1], Duration::from_secs(60)))
+        })
+        .unwrap();
+        let second = resolve_host_cached_with(&cache, "eu1-aiu.nova-app.eu", || {
+            calls += 1;
+            Ok((vec![ip2], Duration::from_secs(60)))
+        })
+        .unwrap();
+        assert_eq!(first, vec![ip1]);
+        assert_eq!(second, vec![ip1]);
+        assert_eq!(calls, 1);
+
+        invalidate_gateway_host_in(&cache, "eu1-aiu.nova-app.eu");
+        let third = resolve_host_cached_with(&cache, "eu1-aiu.nova-app.eu", || {
+            calls += 1;
+            Ok((vec![ip2], Duration::from_secs(60)))
+        })
+        .unwrap();
+        assert_eq!(third, vec![ip2]);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn race_host_lookup_returns_doh_before_slow_system_dns() {
+        let expected: IpAddr = "48.103.187.55".parse().unwrap();
+        let started = Instant::now();
+        let (ips, ttl) = race_host_lookup(
+            || {
+                std::thread::sleep(Duration::from_secs(2));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "slow system dns"))
+            },
+            Some(move || Some((vec![expected], Duration::from_secs(300)))),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected DoH result immediately, elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(ips, vec![expected]);
+        assert_eq!(ttl, Duration::from_secs(300));
     }
 }

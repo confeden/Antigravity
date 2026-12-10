@@ -260,7 +260,15 @@ pub fn discover_apps(installs: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> 
                     Some(path) => (true, Some(path.display().to_string())),
                     None => (false, None),
                 },
-                PaidApp::ClaudeDesktop => (msix.claude.is_some(), msix.claude.clone()),
+                PaidApp::ClaudeDesktop => {
+                    if let Some(pkg) = msix.claude.clone() {
+                        (true, Some(pkg))
+                    } else if let Some(exe) = find_claude_desktop_installer_exe() {
+                        (true, Some(exe.display().to_string()))
+                    } else {
+                        (false, None)
+                    }
+                }
                 PaidApp::CodexCli => match codex_cli_path().filter(|path| path.is_file()) {
                     Some(path) => (true, Some(path.display().to_string())),
                     None => (false, None),
@@ -487,7 +495,7 @@ fn claude_code_native_exe(found: &Path) -> Option<PathBuf> {
     npm.is_file().then_some(npm)
 }
 
-fn claude_msix_exes() -> Result<Vec<PathBuf>, String> {
+fn claude_msix_exes_optional() -> Result<Vec<PathBuf>, String> {
     let families = CLAUDE_FAMILIES.map(quote).join(",");
     let script = format!(
         r#"
@@ -512,14 +520,159 @@ foreach ($pkg in $packages) {{
         return Err(clean_ps_error(&String::from_utf8_lossy(&output.stderr), output.status));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let exes: Vec<_> = stdout.lines().map(PathBuf::from).collect();
-    if exes.is_empty() {
-        return Err("Не найден установленный MSIX-пакет Claude Desktop".into());
-    }
+    let exes: Vec<_> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect();
     if exes.iter().any(|exe| !exe.is_absolute() || !exe.is_file()) {
         return Err("Не удалось найти исполняемый файл установленного Claude Desktop".into());
     }
     Ok(exes)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn claude_msix_exes() -> Result<Vec<PathBuf>, String> {
+    let exes = claude_msix_exes_optional()?;
+    if exes.is_empty() {
+        return Err("Не найден установленный MSIX-пакет Claude Desktop".into());
+    }
+    Ok(exes)
+}
+
+fn has_claude_desktop_app_exe(root: &Path) -> bool {
+    if root.join("Claude.exe").is_file() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let dir = entry.path();
+        dir.is_dir()
+            && dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("app-"))
+            && dir.join("Claude.exe").is_file()
+    })
+}
+
+fn claude_desktop_installer_roots_in(
+    local_appdata: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(local) = local_appdata {
+        let squirrel = local.join("AnthropicClaude");
+        if has_claude_desktop_app_exe(&squirrel) {
+            roots.push(squirrel);
+        }
+        let programs_claude = local.join(r"Programs\Claude");
+        if programs_claude.join("Claude.exe").is_file()
+            && programs_claude.join(r"resources\app.asar").is_file()
+        {
+            roots.push(programs_claude);
+        }
+    }
+    if let Some(pf) = program_files {
+        let pf_claude = pf.join("Claude");
+        if pf_claude.join("Claude.exe").is_file() && pf_claude.join(r"resources\app.asar").is_file()
+        {
+            roots.push(pf_claude);
+        }
+    }
+    dedup_paths_canonical(roots)
+}
+
+fn claude_desktop_installer_roots() -> Vec<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    claude_desktop_installer_roots_in(local.as_deref(), pf.as_deref())
+}
+
+fn find_claude_desktop_installer_exe() -> Option<PathBuf> {
+    for root in claude_desktop_installer_roots() {
+        let direct = root.join("Claude.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Ok(entries) = fs::read_dir(&root) {
+            let mut app_exes: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("app-"))
+                })
+                .map(|p| p.join("Claude.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            app_exes.sort();
+            if let Some(latest) = app_exes.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    None
+}
+
+const CLAUDE_DESKTOP_CODE_SUBDIRS: [&str; 6] = [
+    "claude-code",
+    "claude-code-fixed",
+    "claude-code-spare",
+    "claude-code-vm",
+    "ssh-cli-cache",
+    "uv-runtime",
+];
+
+fn collect_claude_code_subdirs(user_data_root: &Path, programs: &mut Vec<PathBuf>) {
+    for sub in CLAUDE_DESKTOP_CODE_SUBDIRS {
+        let dir = user_data_root.join(sub);
+        if dir.is_dir() {
+            let _ = collect_programs(&dir, programs);
+        }
+    }
+}
+
+fn claude_desktop_code_bins_in(
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut programs = Vec::new();
+    if let Some(roaming) = appdata {
+        collect_claude_code_subdirs(&roaming.join("Claude"), &mut programs);
+        collect_claude_code_subdirs(&roaming.join("Claude-3p"), &mut programs);
+    }
+    if let Some(local) = local_appdata {
+        collect_claude_code_subdirs(&local.join("Claude-3p"), &mut programs);
+        let data_root = local.join("Claude-Data");
+        collect_claude_code_subdirs(&data_root, &mut programs);
+        if let Ok(entries) = fs::read_dir(&data_root) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if child.is_dir() {
+                    collect_claude_code_subdirs(&child, &mut programs);
+                }
+            }
+        }
+        for family in CLAUDE_FAMILIES {
+            collect_claude_code_subdirs(
+                &local.join("Packages").join(family).join(r"LocalCache\Roaming\Claude"),
+                &mut programs,
+            );
+        }
+    }
+    dedup_paths_canonical(programs)
+}
+
+fn claude_desktop_code_bins() -> Vec<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    claude_desktop_code_bins_in(appdata.as_deref(), local.as_deref())
 }
 
 const CLAUDE_MACHINE_POLICY: &str = r"
@@ -942,6 +1095,7 @@ fn configure_codex_cli(enabled: bool) -> Result<(), String> {
 #[derive(Default)]
 struct MsixPackages {
     claude: Option<String>,
+    claude_all: Vec<String>,
     chatgpt: Option<String>,
 }
 
@@ -980,8 +1134,11 @@ fn discover_msix_packages() -> MsixPackages {
         let Some(pkg) = line.trim().rsplit('\\').next() else {
             continue;
         };
-        if out.claude.is_none() && is_claude_msix_package(pkg) {
-            out.claude = Some(pkg.to_string());
+        if is_claude_msix_package(pkg) {
+            if out.claude.is_none() {
+                out.claude = Some(pkg.to_string());
+            }
+            out.claude_all.push(pkg.to_string());
         } else if out.chatgpt.is_none() && chatgpt_desktop::desktop_full_name(pkg) {
             out.chatgpt = Some(pkg.to_string());
         }
@@ -1012,6 +1169,7 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
             }
             PaidApp::ChatGptDesktop => {
                 push_name("ChatGPT.exe");
+                push_name("ChatGPT Classic.exe");
                 push_name("codex.exe");
             }
             PaidApp::GeminiDesktop => push_name("Gemini.exe"),
@@ -1053,12 +1211,12 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
             }
             PaidApp::ClaudeCode => {
                 format!(
-                    "if ($procs | Where-Object {{ $_.Name -ieq 'claude.exe' -and $_.ExecutablePath -and ($_.ExecutablePath -notlike '*\\WindowsApps\\*') -and ($_.ExecutablePath -notlike '*\\AnthropicClaude\\*') }}) {{ Write-Output {id} }}"
+                    "if ($procs | Where-Object {{ $_.Name -ieq 'claude.exe' -and $_.ExecutablePath -and ($_.ExecutablePath -notlike '*\\WindowsApps\\*') -and ($_.ExecutablePath -notlike '*\\AnthropicClaude\\*') -and ($_.ExecutablePath -notlike '*\\AppData\\Roaming\\Claude\\*') -and ($_.ExecutablePath -notlike '*\\AppData\\Local\\Claude-Data\\*') -and ($_.ExecutablePath -notlike '*\\AppData\\Roaming\\Claude-3p\\*') -and ($_.ExecutablePath -notlike '*\\AppData\\Local\\Claude-3p\\*') -and ($_.ExecutablePath -notlike '*\\Packages\\Claude_*') -and ($_.ExecutablePath -notlike '*\\Packages\\AnthropicPBC.Claude_*') -and ($_.ExecutablePath -notlike '*\\Programs\\Claude\\*') -and ($_.ExecutablePath -notlike '*\\Program Files\\Claude\\*') }}) {{ Write-Output {id} }}"
                 )
             }
             PaidApp::ClaudeDesktop => {
                 format!(
-                    "if ($procs | Where-Object {{ $_.Name -ieq 'Claude.exe' -and (-not $_.ExecutablePath -or $_.ExecutablePath -like '*\\WindowsApps\\*' -or $_.ExecutablePath -like '*\\AnthropicClaude\\*') }}) {{ Write-Output {id} }}"
+                    "if ($procs | Where-Object {{ $_.Name -ieq 'Claude.exe' -and (-not $_.ExecutablePath -or $_.ExecutablePath -like '*\\WindowsApps\\Claude_*' -or $_.ExecutablePath -like '*\\WindowsApps\\AnthropicPBC.Claude_*' -or $_.ExecutablePath -like '*\\AnthropicClaude\\*' -or $_.ExecutablePath -like '*\\Programs\\Claude\\*' -or $_.ExecutablePath -like '*\\Program Files\\Claude\\*') }}) {{ Write-Output {id} }}"
                 )
             }
             PaidApp::CodexCli => {
@@ -1162,7 +1320,97 @@ fn is_standalone_codex_cli_exe_in(path: &Path, local_appdata: Option<&Path>) -> 
     strip_extended_prefix(path) == strip_extended_prefix(&expected)
 }
 
-fn is_standalone_claude_code_exe(path: &Path) -> bool {
+fn is_claude_desktop_msix_norm(norm: &str) -> bool {
+    norm.contains("\\windowsapps\\claude_") || norm.contains("\\windowsapps\\anthropicpbc.claude_")
+}
+
+fn is_claude_desktop_installer_norm(norm: &str) -> bool {
+    norm.contains("\\anthropicclaude\\")
+        || norm.contains("\\programs\\claude\\")
+        || norm.contains("\\program files\\claude\\")
+}
+
+fn is_claude_desktop_userdata_norm(
+    norm: &str,
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> bool {
+    let starts_with_dir = |dir: PathBuf| {
+        let prefix = format!("{}\\", strip_extended_prefix(&dir).trim_end_matches('\\'))
+            .to_ascii_lowercase();
+        norm.starts_with(&prefix)
+    };
+    if let Some(roaming) = appdata {
+        if starts_with_dir(roaming.join("Claude")) || starts_with_dir(roaming.join("Claude-3p")) {
+            return true;
+        }
+    }
+    if let Some(local) = local_appdata {
+        if starts_with_dir(local.join("Claude-Data"))
+            || starts_with_dir(local.join("Claude-3p"))
+            || CLAUDE_FAMILIES
+                .iter()
+                .any(|family| starts_with_dir(local.join("Packages").join(family)))
+        {
+            return true;
+        }
+    }
+    norm.contains("\\appdata\\roaming\\claude\\")
+        || norm.contains("\\appdata\\local\\claude-data\\")
+        || norm.contains("\\appdata\\roaming\\claude-3p\\")
+        || norm.contains("\\appdata\\local\\claude-3p\\")
+        || CLAUDE_FAMILIES.iter().any(|family| {
+            norm.contains(&format!("\\packages\\{}\\", family.to_ascii_lowercase()))
+        })
+}
+
+fn is_claude_desktop_image_in(
+    path: &Path,
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> bool {
+    let norm = strip_extended_prefix(path).to_ascii_lowercase();
+    if is_claude_desktop_msix_norm(&norm) || is_claude_desktop_installer_norm(&norm) {
+        return true;
+    }
+    is_claude_desktop_userdata_norm(&norm, appdata, local_appdata)
+        && CLAUDE_DESKTOP_CODE_SUBDIRS
+            .iter()
+            .any(|sub| norm.contains(&format!("\\{sub}\\")))
+}
+
+pub(crate) fn is_claude_desktop_image(path: &Path) -> bool {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    is_claude_desktop_image_in(path, appdata.as_deref(), local.as_deref())
+}
+
+fn is_claude_desktop_code_exe(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("claude.exe") {
+        return false;
+    }
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let norm = strip_extended_prefix(path).to_ascii_lowercase();
+    is_claude_desktop_userdata_norm(&norm, appdata.as_deref(), local.as_deref())
+        && (norm.contains("\\claude-code\\")
+            || norm.contains("\\claude-code-fixed\\")
+            || norm.contains("\\claude-code-spare\\")
+            || norm.contains("\\claude-code-vm\\"))
+}
+
+pub(crate) fn is_claude_code_image(path: &Path) -> bool {
+    is_standalone_claude_code_exe(path)
+}
+
+fn is_standalone_claude_code_exe_in(
+    path: &Path,
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -1171,8 +1419,14 @@ fn is_standalone_claude_code_exe(path: &Path) -> bool {
     }
     let norm = strip_extended_prefix(path).to_ascii_lowercase();
     !norm.contains("\\windowsapps\\")
-        && !norm.contains("\\anthropicclaude\\")
-        && !norm.contains("\\appdata\\roaming\\claude\\")
+        && !is_claude_desktop_installer_norm(&norm)
+        && !is_claude_desktop_userdata_norm(&norm, appdata, local_appdata)
+}
+
+fn is_standalone_claude_code_exe(path: &Path) -> bool {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    is_standalone_claude_code_exe_in(path, appdata.as_deref(), local.as_deref())
 }
 
 fn is_desktop_language_server(image: &Path) -> bool {
@@ -1267,6 +1521,13 @@ fn apps_needing_restart_from(
             && !env_points_to_port(https_proxy.as_deref(), paid_port)
         {
             mark(PaidApp::ClaudeCode, image, &path_str);
+        }
+
+        if active.contains(&PaidApp::ClaudeDesktop)
+            && path.as_deref().is_some_and(is_claude_desktop_code_exe)
+            && !env_points_to_port(https_proxy.as_deref(), paid_port)
+        {
+            mark(PaidApp::ClaudeDesktop, image, &path_str);
         }
 
         if active.contains(&PaidApp::CodexCli)
@@ -1764,6 +2025,25 @@ struct PolicyState {
     chatgpt_packages: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     chatgpt_receipt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    claude_deployments: Vec<String>,
+}
+
+fn current_claude_deployments() -> Vec<String> {
+    let msix = discover_msix_packages();
+    let mut items: Vec<String> = msix
+        .claude_all
+        .into_iter()
+        .map(|pkg| format!("msix:{}", pkg.to_ascii_lowercase()))
+        .chain(
+            claude_desktop_installer_roots()
+                .into_iter()
+                .map(|root| format!("dir:{}", strip_extended_prefix(&root).to_ascii_lowercase())),
+        )
+        .collect();
+    items.sort();
+    items.dedup();
+    items
 }
 
 impl PolicyState {
@@ -1789,11 +2069,22 @@ impl PolicyState {
     }
 
     fn verify(&self, apps: &[PaidApp]) -> Result<(), String> {
+        self.verify_with_claude(apps, current_claude_deployments)
+    }
+
+    fn verify_with_claude(
+        &self,
+        apps: &[PaidApp],
+        claude_now: impl FnOnce() -> Vec<String>,
+    ) -> Result<(), String> {
         if !self.matches_route(apps) {
             return Err("Состояние защиты PAID не совпадает с выбранными приложениями и портом.".into());
         }
         if apps.contains(&PaidApp::ChatGptDesktop) {
             self.verified_chatgpt_packages()?;
+        }
+        if apps.contains(&PaidApp::ClaudeDesktop) && self.claude_deployments != claude_now() {
+            return Err("Установки Claude Desktop изменились. Обновите защиту PAID.".into());
         }
         Ok(())
     }
@@ -1953,10 +2244,26 @@ impl StrictTargets {
         }
 
         if apps.contains(&PaidApp::ClaudeDesktop) {
-            for exe in claude_msix_exes()? {
-                let root = exe.parent().ok_or("Не найден каталог Claude Desktop")?;
-                collect_programs(root, &mut targets.programs).map_err(|error| error.to_string())?;
+            let msix_exes = claude_msix_exes_optional()?;
+            let installer_roots = claude_desktop_installer_roots();
+            if msix_exes.is_empty() && installer_roots.is_empty() {
+                return Err(
+                    "Не найден установленный Claude Desktop (Microsoft Store или установщик)"
+                        .into(),
+                );
             }
+            let mut claude_programs = Vec::new();
+            for exe in msix_exes {
+                let root = exe.parent().ok_or("Не найден каталог Claude Desktop")?;
+                collect_programs(root, &mut claude_programs).map_err(|error| error.to_string())?;
+            }
+            for root in installer_roots {
+                collect_programs(&root, &mut claude_programs)
+                    .map_err(|error| error.to_string())?;
+            }
+            claude_programs.extend(claude_desktop_code_bins());
+            targets.loopback_programs.extend(claude_programs.iter().cloned());
+            targets.programs.extend(claude_programs);
             targets.packages.extend(CLAUDE_FAMILIES);
         }
         if apps.contains(&PaidApp::ChatGptDesktop) {
@@ -1977,7 +2284,10 @@ impl StrictTargets {
         }
         if apps.contains(&PaidApp::ClaudeCode) {
             match find_claude_code().as_deref().and_then(claude_code_native_exe) {
-                Some(exe) => targets.programs.push(exe),
+                Some(exe) => {
+                    targets.loopback_programs.push(exe.clone());
+                    targets.programs.push(exe);
+                }
                 None => {
                     // Without a native binary there is no program to pin the
                     // firewall to (node.exe would be far too broad). The proxy
@@ -2145,6 +2455,11 @@ impl StrictTargets {
             }
         };
         verify_paid_listener(port)?;
+        let claude_deployments = if apps.contains(&PaidApp::ClaudeDesktop) {
+            current_claude_deployments()
+        } else {
+            Vec::new()
+        };
         let state = PolicyState {
             schema: POLICY_SCHEMA,
             port,
@@ -2153,6 +2468,7 @@ impl StrictTargets {
             package_families: self.packages.iter().map(|family| (*family).into()).collect(),
             chatgpt_packages: self.chatgpt_packages.clone(),
             chatgpt_receipt,
+            claude_deployments,
         };
         state.verify(apps)?;
         let state = serde_json::to_string(&state).map_err(|error| error.to_string())?;
@@ -2399,9 +2715,13 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     }
     let policy = PolicyState::current();
     let refresh = policy.as_ref().is_none_or(|state| state.verify(&previous).is_err());
+    let chatgpt_refresh = previous.contains(&PaidApp::ChatGptDesktop)
+        && policy
+            .as_ref()
+            .is_none_or(|state| !state.matches_route(&previous) || state.verified_chatgpt_packages().is_err());
     let reapply = refresh || (!previous.is_empty() && desired == previous);
     let require_closed_chatgpt =
-        || check_chatgpt_transition(&previous, &desired, refresh, running_for);
+        || check_chatgpt_transition(&previous, &desired, chatgpt_refresh, running_for);
     require_closed_chatgpt()?;
     let had_claude_desktop = previous.contains(&PaidApp::ClaudeDesktop);
     let want_claude_desktop = desired.contains(&PaidApp::ClaudeDesktop);
@@ -3001,6 +3321,13 @@ try {{
         assert!(!state.covers(&apps));
         state.package_families.push(CLAUDE_FAMILIES[1].into());
         assert!(state.covers(&apps));
+        assert!(state.verify_with_claude(&apps, || vec!["msix:a".into()]).is_err());
+        state.claude_deployments = vec!["msix:a".into()];
+        assert!(state.verify_with_claude(&apps, || vec!["msix:a".into()]).is_ok());
+        assert!(state
+            .verify_with_claude(&apps, || vec!["msix:a".into(), "msix:b".into()])
+            .is_err());
+        assert!(state.covers(&apps));
     }
 
     #[test]
@@ -3037,6 +3364,107 @@ try {{
 
         assert_eq!(only_unsupported, None);
         assert_eq!(with_cli, Some(cli));
+    }
+
+    #[test]
+    fn claude_desktop_installer_and_code_bins_discovery_covers_store_installer_and_code_mode() {
+        let dir = std::env::temp_dir().join(format!("ag_claude_desktop_code_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let local = dir.join(r"AppData\Local");
+        let roaming = dir.join(r"AppData\Roaming");
+        let pf = dir.join("ProgramFiles");
+
+        let squirrel_stub = local.join(r"AnthropicClaude\Claude.exe");
+        let squirrel_app_exe = local.join(r"AnthropicClaude\app-1.2.3\Claude.exe");
+        let squirrel_cowork = local.join(r"AnthropicClaude\app-1.2.3\resources\cowork-svc.exe");
+        let code_roaming = roaming.join(r"Claude\claude-code\2.1.335\b4d854cb6e07\claude.exe");
+        let code_data = local.join(r"Claude-Data\claude_pzs8sxrjxfjjc\claude-code\2.1.325\806e0a45e6f5\claude.exe");
+        let code_msix_cache = local.join(r"Packages\AnthropicPBC.Claude_fnn82j28hfe8t\LocalCache\Roaming\Claude\claude-code\2.1.335\abc\claude.exe");
+        let unrelated_session = roaming.join(r"Claude\claude-code-sessions\evil.exe");
+        let standalone_cli = dir.join(r".local\bin\claude.exe");
+
+        for file in [
+            &squirrel_stub,
+            &squirrel_app_exe,
+            &squirrel_cowork,
+            &code_roaming,
+            &code_data,
+            &code_msix_cache,
+            &unrelated_session,
+            &standalone_cli,
+        ] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, []).unwrap();
+        }
+
+        let roots = claude_desktop_installer_roots_in(Some(&local), Some(&pf));
+        assert_eq!(roots, vec![local.join("AnthropicClaude")]);
+
+        let bins = claude_desktop_code_bins_in(Some(&roaming), Some(&local));
+        assert!(bins.contains(&code_roaming));
+        assert!(bins.contains(&code_data));
+        assert!(bins.contains(&code_msix_cache));
+        assert!(!bins.contains(&unrelated_session));
+
+        assert!(is_claude_desktop_image(&squirrel_app_exe));
+        assert!(is_claude_desktop_image(&squirrel_cowork));
+        assert!(is_claude_desktop_image_in(&code_roaming, Some(&roaming), Some(&local)));
+        assert!(is_claude_desktop_image(&code_roaming));
+        assert!(is_claude_desktop_image(&code_data));
+        assert!(is_claude_desktop_image(&code_msix_cache));
+        assert!(!is_claude_desktop_image(&standalone_cli));
+
+        assert!(!is_claude_code_image(&code_roaming));
+        assert!(!is_claude_code_image(&code_data));
+        assert!(!is_claude_code_image(&code_msix_cache));
+        assert!(is_claude_code_image(&standalone_cli));
+        assert!(!is_standalone_claude_code_exe_in(&code_roaming, Some(&roaming), Some(&local)));
+
+        let make_block = |entries: &[&str]| -> Vec<u16> {
+            let mut out = Vec::new();
+            for e in entries {
+                out.extend(e.encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        let local_tmp = dir.join("empty_local");
+        let procs_code_no_proxy = vec![(
+            "claude.exe".into(),
+            Some(code_roaming.clone()),
+            make_block(&["PATH=C:\\Windows"]),
+        )];
+        assert_eq!(
+            apps_needing_restart_from(
+                &[PaidApp::ClaudeDesktop, PaidApp::ClaudeCode],
+                &procs_code_no_proxy,
+                53130,
+                53129,
+                Some(&local_tmp),
+            ),
+            vec!["Claude Desktop"]
+        );
+
+        let procs_code_ok = vec![(
+            "claude.exe".into(),
+            Some(code_roaming),
+            make_block(&["HTTPS_PROXY=http://127.0.0.1:53130"]),
+        )];
+        assert!(apps_needing_restart_from(
+            &[PaidApp::ClaudeDesktop],
+            &procs_code_ok,
+            53130,
+            53129,
+            Some(&local_tmp),
+        )
+        .is_empty());
+
+        let running_script = build_running_script(&[PaidApp::ClaudeCode, PaidApp::ClaudeDesktop], &[]);
+        assert!(running_script.contains("*\\AppData\\Roaming\\Claude\\*"));
+        assert!(running_script.contains("*\\AppData\\Local\\Claude-Data\\*"));
+
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -3274,6 +3702,7 @@ public static class Program {{
             package_families: Vec::new(),
             chatgpt_packages: Vec::new(),
             chatgpt_receipt: String::new(),
+            claude_deployments: Vec::new(),
         };
         assert!(!legacy_policy.covers(&[PaidApp::CodexCli]));
         let current_policy = PolicyState {

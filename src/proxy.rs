@@ -1476,7 +1476,9 @@ fn detect_paid_app(
     client: &TcpStream,
     active: &[crate::paid::PaidApp],
 ) -> Option<crate::paid::PaidApp> {
-    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
+    use crate::paid::PaidApp::{
+        AntigravityCli, AntigravityDesktop, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli,
+    };
     crate::portcheck::client_image(client).and_then(|image| {
         if is_desktop_proxy_client(&image) {
             Some(AntigravityDesktop)
@@ -1490,6 +1492,10 @@ fn detect_paid_app(
             Some(ChatGptDesktop)
         } else if crate::paid_windows::is_codex_cli_image(&image) {
             Some(CodexCli)
+        } else if crate::paid_windows::is_claude_desktop_image(&image) {
+            Some(ClaudeDesktop)
+        } else if crate::paid_windows::is_claude_code_image(&image) {
+            Some(ClaudeCode)
         } else {
             None
         }
@@ -1991,16 +1997,19 @@ fn serve_paid(mut client: TcpStream) {
         }
         Request::Gone => return,
     };
-    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
+    use crate::paid::PaidApp::{
+        AntigravityCli, AntigravityDesktop, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli,
+    };
     // CLI and VS Code can keep the shared environment on this port after
     // Desktop opts out. The connecting process is what identifies Desktop/CLI.
     let active = crate::paid::active_apps();
     let app = detect_paid_app(&client, &active);
-    let disabled_openai_client = matches!(
+    let disabled_non_ag_client = matches!(
         app,
-        Some(client @ (CodexCli | ChatGptDesktop)) if !active.contains(&client)
+        Some(client @ (ClaudeCode | ClaudeDesktop | CodexCli | ChatGptDesktop))
+            if !active.contains(&client)
     );
-    if active.is_empty() || disabled_openai_client {
+    if active.is_empty() || disabled_non_ag_client {
         client.write_all(RESP_BAD_GATEWAY).ok();
         return;
     }
@@ -2069,7 +2078,9 @@ mod tests {
 
     #[test]
     fn free_port_routes_active_paid_app_to_paid() {
-        use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
+        use crate::paid::PaidApp::{
+            AntigravityCli, AntigravityDesktop, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli,
+        };
         assert_eq!(
             should_route_free_port_to_paid(Some(AntigravityDesktop), &[AntigravityDesktop]),
             Some(AntigravityDesktop)
@@ -2081,6 +2092,18 @@ mod tests {
         assert_eq!(
             should_route_free_port_to_paid(Some(ChatGptDesktop), &[ChatGptDesktop]),
             Some(ChatGptDesktop)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(ClaudeDesktop), &[ClaudeDesktop]),
+            Some(ClaudeDesktop)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(ClaudeCode), &[ClaudeCode]),
+            Some(ClaudeCode)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(ClaudeDesktop), &[ClaudeCode]),
+            None
         );
         assert_eq!(
             should_route_free_port_to_paid(Some(AntigravityDesktop), &[CodexCli]),
