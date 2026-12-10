@@ -54,6 +54,8 @@ mod ops;
 mod paid;
 #[cfg(target_os = "linux")]
 mod paid_linux;
+#[cfg(target_os = "linux")]
+mod paid_linux_sandbox;
 #[cfg(windows)]
 mod paid_firewall;
 #[cfg(windows)]
@@ -640,6 +642,10 @@ pub fn install_label(install: &Path) -> &'static str {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).is_some_and(|arg| arg == paid_linux_sandbox::INNER_FLAG) {
+        std::process::exit(paid_linux_sandbox::run_inner());
+    }
     #[cfg(target_os = "linux")]
     if env::args_os().nth(1).is_some_and(|arg| arg == paid_linux::LAUNCH_FLAG) {
         std::process::exit(paid_linux::run());

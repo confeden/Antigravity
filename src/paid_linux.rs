@@ -1,16 +1,13 @@
-//! Process-scoped PAID proxy settings for Antigravity on Linux.
+//! PAID application discovery and launch settings for Antigravity on Linux.
 
 use crate::paid::{Device, PaidApp};
 use crate::patch_binary::{self, RepatchOutcome};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::net::{SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::thread;
-use std::time::Duration;
 
 pub(crate) const LAUNCH_FLAG: &str = "--paid-launch";
 pub(crate) const APPS: [PaidApp; 4] = [
@@ -165,33 +162,6 @@ fn patch_backends(app: PaidApp, backends: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-// Linux does not provide SO_PEERCRED for TCP. Find the connecting TCP socket's
-// UID using both ends of its loopback tuple. Deny a connection we cannot verify.
-fn same_user(stream: &TcpStream, uid: u32) -> bool {
-    let (Ok(std::net::SocketAddr::V4(client)), Ok(std::net::SocketAddr::V4(server))) =
-        (stream.peer_addr(), stream.local_addr())
-    else {
-        return false;
-    };
-    fn kernel_addr(addr: SocketAddrV4) -> String {
-        format!(
-            "{:08X}:{:04X}",
-            u32::from_ne_bytes(addr.ip().octets()),
-            addr.port()
-        )
-    }
-    let from = kernel_addr(client);
-    let to = kernel_addr(server);
-    fs::read_to_string("/proc/net/tcp").is_ok_and(|table| {
-        table.lines().skip(1).any(|line| {
-            let mut fields = line.split_whitespace().skip(1);
-            fields.next() == Some(from.as_str())
-                && fields.next() == Some(to.as_str())
-                && fields.nth(4).and_then(|value| value.parse().ok()) == Some(uid)
-        })
-    })
-}
-
 fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
     let _launch_lock = lock_launch(app)?;
     let license = Device::load()?.check().map_err(String::from)?;
@@ -231,18 +201,25 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
         ));
     }
     patch_backends(app, &backends)?;
+    let mut args = args;
+    if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityIde)
+        && existing_shortcut_no_sandbox(app)
+        && !args.iter().any(|arg| arg == "--no-sandbox")
+    {
+        args.insert(0, "--no-sandbox".into());
+    }
+    crate::paid_linux_sandbox::launch(app, &executable, args)
+}
 
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| error.to_string())?;
-    let proxy = format!(
-        "http://{}",
-        listener.local_addr().map_err(|error| error.to_string())?
-    );
+pub(crate) fn command_in_sandbox(
+    app: PaidApp,
+    executable: OsString,
+    proxy: &str,
+    args: impl Iterator<Item = OsString>,
+) -> Command {
     let mut command = Command::new(executable);
-    command.env(crate::endpoint::PROXY_ENV_VAR, &proxy);
-    if editor {
+    command.env(crate::endpoint::PROXY_ENV_VAR, proxy);
+    if app == PaidApp::AntigravityVscode {
         // Only the patched agy backend reads our private proxy variable.
         command.arg("--new-window");
     } else {
@@ -254,7 +231,7 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
             "HTTPS_PROXY",
             "ALL_PROXY",
         ] {
-            command.env(name, &proxy);
+            command.env(name, proxy);
         }
         for name in ["no_proxy", "NO_PROXY"] {
             command.env(name, "localhost,127.0.0.1,::1");
@@ -265,45 +242,12 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
             .arg(format!("--proxy-server={proxy}"))
             .arg("--disable-quic")
             .env("NODE_USE_ENV_PROXY", "1");
-        if existing_shortcut_no_sandbox(app) && !args.iter().any(|arg| arg == "--no-sandbox") {
-            command.arg("--no-sandbox");
-        }
     }
-    let mut child = command
-        .args(args)
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let uid = unsafe { libc::geteuid() };
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            return Ok(status.code().unwrap_or(1));
-        }
-        match listener.accept() {
-            Ok((mut stream, _)) if same_user(&stream, uid) => {
-                thread::spawn(move || {
-                    if let Err(error) = crate::proxy::serve_paid_linux(
-                        &mut stream,
-                        TcpStream::try_clone,
-                        TcpStream::set_read_timeout,
-                        TcpStream::set_write_timeout,
-                    ) {
-                        if !matches!(
-                            error.kind(),
-                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-                        ) {
-                            crate::dns_forwarder::log_proxy(&format!("PAID proxy: {error}"));
-                        }
-                    }
-                });
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.to_string()),
-        }
+    if app != PaidApp::AntigravityCli {
+        command.arg("--ozone-platform=wayland");
     }
+    command.args(args);
+    command
 }
 
 fn existing_shortcut_no_sandbox(app: PaidApp) -> bool {
@@ -343,6 +287,16 @@ pub(crate) fn run() -> i32 {
         args.remove(0);
     }
     match launch(app, args) {
+        Ok(status) if gui && status != 0 => {
+            let error = format!(
+                "{}: запуск через PAID завершился с кодом {status}. Подробности можно увидеть при запуске из терминала с аргументами {LAUNCH_FLAG} {}.",
+                app.label(),
+                app.id()
+            );
+            crate::dns_forwarder::log_proxy(&error);
+            crate::utils::message_box(crate::APP_NAME, &error);
+            status
+        }
         Ok(status) => status,
         Err(error) => {
             crate::dns_forwarder::log_proxy(&format!("PAID {}: {error}", app.label()));
@@ -352,20 +306,5 @@ pub(crate) fn run() -> i32 {
             }
             1
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loopback_peer_belongs_to_the_connecting_user() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (accepted, _) = listener.accept().unwrap();
-        let uid = unsafe { libc::geteuid() };
-        assert!(same_user(&accepted, uid));
-        assert!(!same_user(&accepted, uid.wrapping_add(1)));
     }
 }

@@ -1532,7 +1532,7 @@ fn linux_paid_integration(app: &mut App, ui: &mut egui::Ui, rows: &[crate::ops::
         widgets::hint(ui, "Подключите лицензию PAID в настройках.");
         return;
     }
-    ui.label("Маршрут применяется к запущенному здесь экземпляру. Блокировка прямых соединений пока недоступна.");
+    ui.label("Запущенный здесь экземпляр изолирован от прямых сетевых соединений. Для графических приложений нужна сессия Wayland.");
     for paid_app in APPS {
         let install = rows.iter().find(|row| row.label == paid_app.label())
             .and_then(|row| row.path.as_deref());
