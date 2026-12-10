@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -36,7 +37,7 @@ pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
+pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
     let lock_path = runtime_dir()
         .map_err(|error| error.to_string())?
         .join(format!("agunlocker-{}.lock", app.id()));
@@ -71,7 +72,10 @@ pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf
         PaidApp::AntigravityCli => "agy",
         _ => return None,
     };
-    let path = install?.join(name);
+    let mut path = install?.join(name);
+    if app == PaidApp::AntigravityCli {
+        path = crate::paid_linux_entries::native_cli(path);
+    }
     path.is_file().then_some(path)
 }
 
@@ -166,7 +170,10 @@ pub(crate) fn command_in_sandbox(
     proxy: &str,
     args: impl Iterator<Item = OsString>,
 ) -> Command {
-    let mut command = Command::new(executable);
+    let mut command = Command::new(&executable);
+    if app == PaidApp::AntigravityCli {
+        command.arg0(Path::new(&executable).with_file_name("agy"));
+    }
     command.env(crate::endpoint::PROXY_ENV_VAR, proxy);
     for name in [
         "http_proxy",

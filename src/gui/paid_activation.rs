@@ -613,8 +613,8 @@ impl PaidActivation {
                 ui.set_max_width(300.0);
                 if !may_issue {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Получить код подключения можно на основном или единственном подключённом устройстве либо в");
-                        if ui.link("Витрины").clicked() {
+                        ui.label("Получить код подключения можно на основном или единственном подключённом устройстве, либо в");
+                        if ui.link("Витрине").clicked() {
                             crate::utils::open_url_as_user(STOREFRONT_BASE_URL);
                         }
                     });

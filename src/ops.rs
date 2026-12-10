@@ -324,6 +324,8 @@ pub enum Cmd {
     RefreshPaidRestart,
     /// Repair Antigravity PAID configuration and restart stale Antigravity windows.
     FixPaidRestart,
+    #[cfg(target_os = "linux")]
+    SetLinuxPaidRoute(crate::paid::PaidApp, bool, Option<PathBuf>),
     Set(Cap, bool),
     AddPath(PathBuf),
     #[allow(dead_code)]
@@ -687,6 +689,20 @@ fn run_worker(
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
+            #[cfg(target_os = "linux")]
+            Cmd::SetLinuxPaidRoute(app, paid, install) => {
+                ctx.busy(Some("Меняю маршрут Antigravity"));
+                match crate::paid_linux_entries::set(app, install.as_deref(), paid) {
+                    Ok(()) => ctx.log(Level::Ok, format!("{}: {} со следующего запуска.", app.label(), if paid { "PAID" } else { "FREE" })),
+                    Err(error) => {
+                        let message = format!("{}: {error}", app.label());
+                        ctx.log(Level::Err, &message);
+                        crate::utils::message_box(crate::APP_NAME, &message);
+                    }
+                }
+                push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
             Cmd::Deactivate => {
                 ctx.busy(Some("Полная деактивация"));
                 if cfg!(windows) && !is_admin() {
@@ -1007,10 +1023,13 @@ impl Status {
         self.own_proxy_configured = self.own_proxy.is_on() || upstream::parse(&s.own_proxy).is_ok();
         self.group_proxy_configured = s.group_proxy_configured();
         let active_paid = crate::paid::active_apps();
+        #[cfg(windows)]
         for row in &mut self.paid_apps {
             row.active = active_paid.contains(&row.app);
         }
-        let ag_paid = active_paid.iter().any(|app| app.is_antigravity());
+        // Linux selects the route at launch, so FREE remains available for the
+        // other clients while a per-user PAID entry is enabled.
+        let ag_paid = cfg!(windows) && active_paid.iter().any(|app| app.is_antigravity());
         if ag_paid {
             self.dns = State::Blocked("Активен Antigravity PAID".into());
             self.local_proxy = State::Blocked("Активен Antigravity PAID".into());
@@ -1104,7 +1123,9 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
 
     #[cfg(windows)]
     let paid_apps = crate::paid_windows::discover_apps(&installs);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let paid_apps = crate::paid_linux_entries::statuses(&installs);
+    #[cfg(not(any(windows, target_os = "linux")))]
     let paid_apps = Vec::new();
     #[cfg(windows)]
     let paid_restart_needed = crate::paid_windows::paid_apps_needing_restart()
@@ -2907,6 +2928,22 @@ mod tests {
             settings,
             system
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_refresh_keeps_linux_paid_route_and_free_proxy() {
+        let mut status = blank_status();
+        status.local_proxy = State::On;
+        status.paid_apps.push(crate::paid::PaidAppStatus {
+            app: crate::paid::PaidApp::AntigravityDesktop,
+            found: true,
+            path_hint: None,
+            active: true,
+        });
+        let status = status.with_settings_switches(&Settings::default());
+        assert!(status.paid_apps[0].active);
+        assert_eq!(status.local_proxy, State::On);
     }
 
     fn blank_status() -> Status {

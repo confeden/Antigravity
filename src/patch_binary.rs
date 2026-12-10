@@ -1324,10 +1324,13 @@ pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
         .join("antigravity")
         .join("bin");
 
+    let agy = inst.join("agy");
+    #[cfg(target_os = "linux")]
+    let agy = crate::paid_linux_entries::native_cli(agy);
     let mut targets: Vec<PathBuf> = vec![
         // CLI: `agy.exe` on Windows, bare `agy` on Linux/macOS.
         inst.join("agy.exe"),
-        inst.join("agy"),
+        agy,
         // Desktop's own language server.
         resources_bin.join("language_server.exe"),
         resources_bin.join("language_server"),

@@ -27,6 +27,13 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
     if !errors.is_empty() {
         return errors;
     }
+    #[cfg(target_os = "linux")]
+    {
+        let errors = crate::paid_linux_entries::restore(&targets);
+        if !errors.is_empty() {
+            return errors;
+        }
+    }
     #[cfg(windows)]
     {
         let _ = crate::paid_windows::configure_gemini_desktop_free(false, 0);

@@ -1410,8 +1410,6 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     };
     let rows = status.installs.clone();
     let paid_apps = status.paid_apps.clone();
-    #[cfg(target_os = "linux")]
-    linux_paid_integration(app, ui, &rows);
     let colors = theme::palette(ui);
     #[cfg(windows)]
     let (paid_active, paid_protected) = {
@@ -1423,9 +1421,9 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     };
     #[cfg(not(windows))]
     let (paid_active, paid_protected) = (false, false);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let paid_eligible = app.paid_activation.eligible();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let paid_eligible = false;
     #[cfg(windows)]
     let paid_busy = app.paid_activation.busy();
@@ -1445,6 +1443,8 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
                 );
             } else if paid_active {
                 ui.colored_label(colors.muted, "Защита PAID ещё не подтверждена. Подробности в журнале.");
+            } else if cfg!(target_os = "linux") && paid_eligible {
+                widgets::hint(ui, "Маршрут применяется при следующем запуске приложения.");
             } else if paid_eligible {
                 ui.colored_label(
                     colors.ok,
@@ -1519,57 +1519,16 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         );
         app.paid_activation.request_apps(next, ui.ctx());
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if let Some((kind, paid)) = toggle_app {
+        let install = rows
+            .iter()
+            .find(|row| row.label == kind.label())
+            .and_then(|row| row.path.clone());
+        app.worker.send(Cmd::SetLinuxPaidRoute(kind, paid, install));
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = toggle_app;
-}
-
-#[cfg(target_os = "linux")]
-fn linux_paid_integration(app: &mut App, ui: &mut egui::Ui, rows: &[crate::ops::InstallRow]) {
-    use crate::paid::PaidApp;
-    use crate::paid_linux::{APPS, LAUNCH_FLAG, executable};
-    section_title(ui, "Antigravity через PAID");
-    if !app.paid_activation.eligible() {
-        widgets::hint(ui, "Подключите лицензию PAID в настройках.");
-        return;
-    }
-    ui.label("Запущенный здесь экземпляр изолирован от прямых сетевых соединений. Для графических приложений нужна сессия Wayland.");
-    for paid_app in APPS {
-        let install = rows.iter().find(|row| row.label == paid_app.label())
-            .and_then(|row| row.path.as_deref());
-        let available = install.is_some() && executable(paid_app, install).is_some();
-        ui.horizontal(|ui| {
-            ui.label(paid_app.label());
-            if !available {
-                widgets::hint(ui, "Установка не найдена");
-            } else if paid_app == PaidApp::AntigravityCli {
-                if ui.button("Скопировать команду").clicked() {
-                    match std::env::current_exe() {
-                        Ok(exe) => ui.ctx().copy_text(format!(
-                            "{} {LAUNCH_FLAG} {} --",
-                            crate::elevate::shell_quote(&exe.to_string_lossy()),
-                            paid_app.id(),
-                        )),
-                        Err(error) => app.log.push((crate::ops::Level::Warn, error.to_string())),
-                    }
-                }
-            } else if ui.button("Запустить через PAID").clicked() {
-                let result = std::env::current_exe().and_then(|exe| {
-                    std::process::Command::new(exe)
-                        .args([LAUNCH_FLAG, "--gui", paid_app.id()])
-                        .spawn()
-                });
-                match result {
-                    Ok(mut process) => {
-                        std::thread::spawn(move || {
-                            let _ = process.wait();
-                        });
-                    }
-                    Err(error) => app.log.push((crate::ops::Level::Warn, error.to_string())),
-                }
-            }
-        });
-    }
-    ui.add_space(8.0);
 }
 
 #[cfg(any(windows, test))]
@@ -1672,7 +1631,7 @@ fn integration_row(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(status) = paid_status {
                 let mut paid_on = status.active;
-                let can_toggle = cfg!(windows)
+                let can_toggle = cfg!(any(windows, target_os = "linux"))
                     && !app.is_busy()
                     && !paid_busy
                     && (status.found || paid_on)
@@ -1694,6 +1653,8 @@ fn integration_row(
                 if route_switch(ui, status.app, &mut paid_on, can_toggle, tip).changed() {
                     *toggle_app = Some((status.app, paid_on));
                 }
+            } else if cfg!(target_os = "linux") && row.label == "Antigravity для VS Code" {
+                ui.label(egui::RichText::new("FREE").size(11.5).color(colors.muted));
             }
             let edit = ui.add_enabled(
                 enabled,

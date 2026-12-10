@@ -55,6 +55,8 @@ mod paid;
 #[cfg(target_os = "linux")]
 mod paid_linux;
 #[cfg(target_os = "linux")]
+mod paid_linux_entries;
+#[cfg(target_os = "linux")]
 mod paid_linux_sandbox;
 #[cfg(windows)]
 mod paid_firewall;
