@@ -26,6 +26,8 @@
 
 ## Antigravity через PAID
 
+В Linux доступны Antigravity 2.0, Antigravity IDE и Antigravity CLI.
+
 Подключите лицензию PAID в AI Unlocker и войдите в аккаунт Google в обычном
 Antigravity. Закройте приложение и его фоновые процессы. На вкладке
 **«Интеграция»** откройте нужный клиент кнопкой **«Запустить через PAID»**.

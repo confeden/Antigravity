@@ -10,11 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) const LAUNCH_FLAG: &str = "--paid-launch";
-pub(crate) const APPS: [PaidApp; 4] = [
+pub(crate) const APPS: [PaidApp; 3] = [
     PaidApp::AntigravityDesktop,
     PaidApp::AntigravityIde,
     PaidApp::AntigravityCli,
-    PaidApp::AntigravityVscode,
 ];
 
 pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
@@ -38,13 +37,9 @@ pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
 }
 
 fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
-    let lock_name = match app {
-        PaidApp::AntigravityIde | PaidApp::AntigravityVscode => "antigravity-ide",
-        _ => app.id(),
-    };
     let lock_path = runtime_dir()
         .map_err(|error| error.to_string())?
-        .join(format!("agunlocker-{lock_name}.lock"));
+        .join(format!("agunlocker-{}.lock", app.id()));
     let file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -69,42 +64,7 @@ fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
     }
 }
 
-fn find_editor() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let path = std::env::var_os("PATH")?;
-    for (command, profile) in [("code", ".vscode"), ("code-insiders", ".vscode-insiders")] {
-        let extensions = home.join(profile).join("extensions");
-        let installed = fs::read_dir(extensions).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("google.google-antigravity-")
-            })
-        });
-        if installed {
-            if let Some(executable) = std::env::split_paths(&path)
-                .map(|dir| dir.join(command))
-                .filter(|path| path.is_absolute())
-                .filter_map(|path| fs::canonicalize(path).ok())
-                .find_map(|path| {
-                    // The official tar and Debian installs put the CLI script
-                    // under bin/ and the Electron process one directory above.
-                    let native = path.parent()?.parent()?.join(command);
-                    (path.parent()?.file_name()? == "bin" && native.is_file()).then_some(native)
-                })
-            {
-                return Some(executable);
-            }
-        }
-    }
-    None
-}
-
 pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf> {
-    if app == PaidApp::AntigravityVscode {
-        return find_editor();
-    }
     let name = match app {
         PaidApp::AntigravityDesktop => "antigravity",
         PaidApp::AntigravityIde => "antigravity-ide",
@@ -115,7 +75,7 @@ pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf
     path.is_file().then_some(path)
 }
 
-fn already_running(executable: &Path, backends: &[PathBuf], editor: bool) -> io::Result<bool> {
+fn already_running(executable: &Path, backends: &[PathBuf]) -> io::Result<bool> {
     let executable = fs::canonicalize(executable)?;
     let uid = unsafe { libc::geteuid() };
     Ok(fs::read_dir("/proc")?.flatten().any(|entry| {
@@ -128,14 +88,8 @@ fn already_running(executable: &Path, backends: &[PathBuf], editor: bool) -> io:
         {
             return false;
         }
-        fs::read_link(entry.path().join("exe")).is_ok_and(|path| {
-            path == executable
-                || backends.contains(&path)
-                || (editor
-                    && path
-                        .file_name()
-                        .is_some_and(|name| name == "code" || name == "code-insiders"))
-        })
+        fs::read_link(entry.path().join("exe"))
+            .is_ok_and(|path| path == executable || backends.contains(&path))
     }))
 }
 
@@ -153,10 +107,6 @@ fn patch_backends(app: PaidApp, backends: &[PathBuf]) -> Result<(), String> {
             RepatchOutcome::Failed(error) | RepatchOutcome::Deferred(error) => {
                 return Err(format!("{}: {} — {error}", app.label(), backend.display()));
             }
-        }
-        if app == PaidApp::AntigravityVscode {
-            patch_binary::patch_proxy_var_with(backend, false)
-                .map_err(|error| format!("{}: {} — {error}", app.label(), backend.display()))?;
         }
     }
     Ok(())
@@ -193,8 +143,7 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
             app.label()
         ));
     }
-    let editor = app == PaidApp::AntigravityVscode;
-    if already_running(&executable, &backends, editor).map_err(|error| error.to_string())? {
+    if already_running(&executable, &backends).map_err(|error| error.to_string())? {
         return Err(format!(
             "{}: полностью закройте приложение и его фоновые процессы перед запуском через PAID.",
             app.label()
@@ -219,23 +168,18 @@ pub(crate) fn command_in_sandbox(
 ) -> Command {
     let mut command = Command::new(executable);
     command.env(crate::endpoint::PROXY_ENV_VAR, proxy);
-    if app == PaidApp::AntigravityVscode {
-        // Only the patched agy backend reads our private proxy variable.
-        command.arg("--new-window");
-    } else {
-        for name in [
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-        ] {
-            command.env(name, proxy);
-        }
-        for name in ["no_proxy", "NO_PROXY"] {
-            command.env(name, "localhost,127.0.0.1,::1");
-        }
+    for name in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        command.env(name, proxy);
+    }
+    for name in ["no_proxy", "NO_PROXY"] {
+        command.env(name, "localhost,127.0.0.1,::1");
     }
     if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityIde) {
         command
@@ -274,12 +218,17 @@ fn existing_shortcut_no_sandbox(app: PaidApp) -> bool {
 pub(crate) fn run() -> i32 {
     let mut args = std::env::args_os().skip(2).peekable();
     let gui = args.next_if(|arg| arg == "--gui").is_some();
-    let Some(app) = args
-        .next()
-        .and_then(|id| PaidApp::from_id(id.to_str()?))
-        .filter(|app| APPS.contains(app))
-    else {
-        eprintln!("Укажите приложение Antigravity для запуска через PAID.");
+    let requested = args.next().and_then(|id| PaidApp::from_id(id.to_str()?));
+    let Some(app) = requested.filter(|app| APPS.contains(app)) else {
+        let error = if requested == Some(PaidApp::AntigravityVscode) {
+            "Antigravity для VS Code пока не поддерживает запуск через PAID на Linux."
+        } else {
+            "Укажите приложение Antigravity для запуска через PAID."
+        };
+        eprintln!("{error}");
+        if gui {
+            crate::utils::message_box(crate::APP_NAME, error);
+        }
         return 2;
     };
     let mut args = args.collect::<Vec<_>>();
