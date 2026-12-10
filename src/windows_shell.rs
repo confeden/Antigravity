@@ -91,6 +91,33 @@ fn run(cmd: &mut Command, timeout: Duration) -> Result<String, String> {
     Err(format!("Windows: {detail} ({})", out.status))
 }
 
+const OPEN_URL: &str = r#"
+$url = $env:AI_UNLOCKER_OPEN_URL
+if ([string]::IsNullOrEmpty($url)) { throw 'URL is empty' }
+$shell = New-Object -ComObject Shell.Application
+$windows = $shell.Windows()
+if ($null -eq $windows) { throw 'Explorer shell windows are unavailable' }
+$hwnd = 0
+$desktop = $windows.FindWindowSW($null, $null, 8, [ref]$hwnd, 1)
+if ($null -eq $desktop) { throw 'Explorer desktop window is unavailable' }
+$doc = $desktop.Document
+if ($null -eq $doc -or $null -eq $doc.Application) { throw 'Explorer desktop shell is unavailable' }
+$doc.Application.ShellExecute($url, '', '', 'open', 1)
+"#;
+
+/// Opens `url` via the running Explorer desktop COM automation object
+/// (`IShellDispatch2::ShellExecute`) so an elevated process delegates launch to
+/// the unelevated user shell without passing the URL on `explorer.exe`'s CLI.
+pub fn open_url(url: &str) -> Result<(), String> {
+    if url.is_empty() || url.contains('\0') {
+        return Err("URL пустой или содержит недопустимый символ".into());
+    }
+    let mut cmd = powershell(OPEN_URL);
+    cmd.env("AI_UNLOCKER_OPEN_URL", url);
+    run(&mut cmd, Duration::from_secs(10))?;
+    Ok(())
+}
+
 const DOWNLOAD: &str = r#"
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -293,7 +320,7 @@ mod tests {
 
     #[test]
     fn update_scripts_parse_in_windows_powershell() {
-        for script in [DOWNLOAD, INSTALL, SHORTCUT] {
+        for script in [DOWNLOAD, INSTALL, SHORTCUT, OPEN_URL] {
             let mut command = powershell(
                 r#"
                 $tokens = $null; $errorsFound = $null
@@ -304,5 +331,112 @@ mod tests {
             command.env("AI_UNLOCKER_TEST_SOURCE", script);
             run(&mut command, Duration::from_secs(10)).unwrap();
         }
+    }
+
+    #[test]
+    fn open_url_rejects_empty_or_nul_before_spawning() {
+        assert!(open_url("").is_err());
+        assert!(open_url("https://example.invalid/\0x").is_err());
+    }
+
+    #[test]
+    fn open_url_script_preserves_long_url_with_special_characters_via_env() {
+        let padding = "x".repeat(220);
+        let url = format!(
+            "https://example.invalid/accounts/ServiceLogin?continue=https%3A%2F%2Fexample.invalid%2Fauth%3Fa%3D1,2&plt={padding}&quote=\"&slash=\\&tail=SYNTHETIC_TAIL_END"
+        );
+        assert!(url.len() > 320, "url length was {}", url.len());
+
+        let mock = r#"
+class MockShellApp {
+    [void] ShellExecute([string]$file, [string]$args, [string]$dir, [string]$op, [int]$show) {
+        [Console]::WriteLine((@{
+            file = $file
+            args = $args
+            dir = $dir
+            op = $op
+            show = $show
+        } | ConvertTo-Json -Compress))
+    }
+}
+class MockDoc { [object]$Application = [MockShellApp]::new() }
+class MockDesktop { [object]$Document = [MockDoc]::new() }
+class MockWindows {
+    [object] FindWindowSW([object]$loc, [object]$locRoot, [int]$swClass, [ref]$hwnd, [int]$options) {
+        if ($swClass -ne 8 -or $options -ne 1) {
+            throw "Unexpected FindWindowSW args: swClass=$swClass options=$options"
+        }
+        $hwnd.Value = 12345
+        return [MockDesktop]::new()
+    }
+}
+class MockShell { [object] Windows() { return [MockWindows]::new() } }
+$shell = [MockShell]::new()
+"#;
+        let script = OPEN_URL.replace("$shell = New-Object -ComObject Shell.Application", mock);
+        let mut cmd = powershell(&script);
+        cmd.env("AI_UNLOCKER_OPEN_URL", &url);
+        let out = run(&mut cmd, Duration::from_secs(10)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(parsed["file"].as_str(), Some(url.as_str()));
+        assert_eq!(parsed["args"].as_str(), Some(""));
+        assert_eq!(parsed["dir"].as_str(), Some(""));
+        assert_eq!(parsed["op"].as_str(), Some("open"));
+        assert_eq!(parsed["show"].as_i64(), Some(1));
+    }
+
+    #[test]
+    #[ignore = "opens a local synthetic URL in the default browser via Explorer COM; run alone with --ignored"]
+    fn open_url_preserves_long_synthetic_url_in_browser() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let token = "SYNTHETIC_TOKEN_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let target = format!(
+            "/accounts/ServiceLogin?continue=https%3A%2F%2Fexample.invalid%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini%3Fstep%3Dverify%26tags%3Da,b&plt={token}&sarp=1&scc=1&flowName=GlifWebSignIn&authuser=0&tail=VERIFY_TAIL_360"
+        );
+        let url = format!("http://127.0.0.1:{port}{target}");
+        assert!(url.len() > 350, "url length was {}", url.len());
+
+        open_url(&url).expect("Explorer desktop COM ShellExecute failed");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut received = None;
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nSynthetic verification URL test OK",
+                    );
+                    if let Some(req_target) = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.strip_prefix("GET "))
+                        .and_then(|rest| rest.split(' ').next())
+                    {
+                        if req_target.starts_with("/accounts/ServiceLogin") {
+                            received = Some(req_target.to_string());
+                            break;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => panic!("listener accept failed: {err}"),
+            }
+        }
+
+        assert_eq!(received.as_deref(), Some(target.as_str()));
     }
 }
