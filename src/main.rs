@@ -52,6 +52,8 @@ mod net;
 mod netif;
 mod ops;
 mod paid;
+#[cfg(target_os = "linux")]
+mod paid_linux;
 #[cfg(windows)]
 mod paid_firewall;
 #[cfg(windows)]
@@ -255,6 +257,8 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         let h = PathBuf::from(&home);
         v.push(h.join(".local/share/Antigravity"));
         v.push(h.join(".local/share/Antigravity IDE"));
+        v.push(h.join(".local/share/antigravity"));
+        v.push(h.join(".local/share/antigravity-ide"));
         v.push(h.join("Antigravity"));
         v.push(h.join("Antigravity IDE"));
         // The `agy` CLI: measured at `~/.local/bin/agy` on a real install, so its
@@ -636,6 +640,10 @@ pub fn install_label(install: &Path) -> &'static str {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).is_some_and(|arg| arg == paid_linux::LAUNCH_FLAG) {
+        std::process::exit(paid_linux::run());
+    }
     #[cfg(debug_assertions)]
     if env::args_os().nth(1).is_some_and(|arg| arg == "--check-paid-gateways") {
         utils::attach_parent_console();

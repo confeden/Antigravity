@@ -1152,7 +1152,7 @@ pub(crate) fn ensure_proxy_patch(bin_path: &Path, kill_locked: bool) -> Result<b
     Ok(true)
 }
 
-fn patch_proxy_var_with(bin_path: &Path, kill_locked: bool) -> Result<usize, String> {
+pub(crate) fn patch_proxy_var_with(bin_path: &Path, kill_locked: bool) -> Result<usize, String> {
     let old_bytes = proxy_var_original();
     #[cfg(windows)]
     let _transaction = PatchLock::acquire(bin_path)?;
@@ -1226,7 +1226,7 @@ pub fn repatch_if_needed(bin_path: &Path) -> RepatchOutcome {
     repatch_with(bin_path, true)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn repatch_before_launch(bin_path: &Path) -> RepatchOutcome {
     repatch_with(bin_path, false)
 }

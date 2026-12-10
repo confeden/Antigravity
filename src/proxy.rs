@@ -1905,25 +1905,10 @@ pub fn run_paid() -> Result<(), String> {
     use std::fs::{File, OpenOptions};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
 
     fn listen() -> io::Result<(UnixListener, File)> {
         let uid = unsafe { libc::geteuid() };
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
-        let metadata = std::fs::symlink_metadata(&dir)?;
-        if !dir.is_absolute()
-            || !metadata.is_dir()
-            || metadata.uid() != uid
-            || metadata.mode() & 0o777 != 0o700
-        {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "XDG_RUNTIME_DIR is not private",
-            ));
-        }
+        let dir = crate::paid_linux::runtime_dir()?;
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
@@ -1964,23 +1949,12 @@ pub fn run_paid() -> Result<(), String> {
     }
 
     fn serve(mut client: UnixStream) -> io::Result<()> {
-        client.set_read_timeout(Some(REQUEST_IDLE))?;
-        client.set_write_timeout(Some(REQUEST_IDLE))?;
-        let (host, port, http) = match read_request(&mut client, true) {
-            Request::Connect(host, port) => (host, port, None),
-            Request::Http(host, port, head) => (host, port, Some(head)),
-            Request::Malformed => return client.write_all(RESP_NOT_ALLOWED),
-            Request::Gone => return Ok(()),
-        };
-        client.set_read_timeout(None)?;
-        let peer = client.try_clone()?;
-        if let Err(error) = crate::paid::serve(peer, &host, port, http.as_deref(), || true) {
-            if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
-                crate::dns_forwarder::log_proxy(&error);
-            }
-            client.write_all(RESP_BAD_GATEWAY)?;
-        }
-        Ok(())
+        serve_paid_linux(
+            &mut client,
+            UnixStream::try_clone,
+            UnixStream::set_read_timeout,
+            UnixStream::set_write_timeout,
+        )
     }
 
     let (listener, _lock) = listen().map_err(|error| error.to_string())?;
@@ -1998,6 +1972,31 @@ pub fn run_paid() -> Result<(), String> {
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(error.to_string()),
         }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_paid_linux<T: crate::group::TunnelClient>(
+    client: &mut T,
+    clone: fn(&T) -> io::Result<T>,
+    read_timeout: fn(&T, Option<Duration>) -> io::Result<()>,
+    write_timeout: fn(&T, Option<Duration>) -> io::Result<()>,
+) -> io::Result<()> {
+    read_timeout(client, Some(REQUEST_IDLE))?;
+    write_timeout(client, Some(REQUEST_IDLE))?;
+    let (host, port, http) = match read_request(client, true) {
+        Request::Connect(host, port) => (host, port, None),
+        Request::Http(host, port, head) => (host, port, Some(head)),
+        Request::Malformed => return client.write_all(RESP_NOT_ALLOWED),
+        Request::Gone => return Ok(()),
+    };
+    read_timeout(client, None)?;
+    if let Err(error) = crate::paid::serve(clone(client)?, &host, port, http.as_deref(), || true) {
+        if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
+            crate::dns_forwarder::log_proxy(&error);
+        }
+        client.write_all(RESP_BAD_GATEWAY)?;
     }
     Ok(())
 }

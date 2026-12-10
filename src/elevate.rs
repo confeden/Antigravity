@@ -148,7 +148,7 @@ fn manual_command_for(flag: &str, inst: &Path) -> String {
     )
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

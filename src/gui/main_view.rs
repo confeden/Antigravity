@@ -1410,6 +1410,8 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     };
     let rows = status.installs.clone();
     let paid_apps = status.paid_apps.clone();
+    #[cfg(target_os = "linux")]
+    linux_paid_integration(app, ui, &rows);
     let colors = theme::palette(ui);
     #[cfg(windows)]
     let (paid_active, paid_protected) = {
@@ -1519,6 +1521,55 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     }
     #[cfg(not(windows))]
     let _ = toggle_app;
+}
+
+#[cfg(target_os = "linux")]
+fn linux_paid_integration(app: &mut App, ui: &mut egui::Ui, rows: &[crate::ops::InstallRow]) {
+    use crate::paid::PaidApp;
+    use crate::paid_linux::{APPS, LAUNCH_FLAG, executable};
+    section_title(ui, "Antigravity через PAID");
+    if !app.paid_activation.eligible() {
+        widgets::hint(ui, "Подключите лицензию PAID в настройках.");
+        return;
+    }
+    ui.label("Маршрут применяется к запущенному здесь экземпляру. Блокировка прямых соединений пока недоступна.");
+    for paid_app in APPS {
+        let install = rows.iter().find(|row| row.label == paid_app.label())
+            .and_then(|row| row.path.as_deref());
+        let available = install.is_some() && executable(paid_app, install).is_some();
+        ui.horizontal(|ui| {
+            ui.label(paid_app.label());
+            if !available {
+                widgets::hint(ui, "Установка не найдена");
+            } else if paid_app == PaidApp::AntigravityCli {
+                if ui.button("Скопировать команду").clicked() {
+                    match std::env::current_exe() {
+                        Ok(exe) => ui.ctx().copy_text(format!(
+                            "{} {LAUNCH_FLAG} {} --",
+                            crate::elevate::shell_quote(&exe.to_string_lossy()),
+                            paid_app.id(),
+                        )),
+                        Err(error) => app.log.push((crate::ops::Level::Warn, error.to_string())),
+                    }
+                }
+            } else if ui.button("Запустить через PAID").clicked() {
+                let result = std::env::current_exe().and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .args([LAUNCH_FLAG, "--gui", paid_app.id()])
+                        .spawn()
+                });
+                match result {
+                    Ok(mut process) => {
+                        std::thread::spawn(move || {
+                            let _ = process.wait();
+                        });
+                    }
+                    Err(error) => app.log.push((crate::ops::Level::Warn, error.to_string())),
+                }
+            }
+        });
+    }
+    ui.add_space(8.0);
 }
 
 #[cfg(any(windows, test))]
