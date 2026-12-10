@@ -68,31 +68,37 @@ pub fn palette(ui: &egui::Ui) -> &'static Palette {
 pub const RADIUS: u8 = 8;
 pub const RADIUS_SMALL: u8 = 6;
 
-/// Installs Segoe UI Semibold as the UI face, when the machine has it.
-///
-/// Loaded from the system font directory rather than embedded: Segoe UI is
-/// licensed to Windows, not redistributable, so shipping the file inside the exe
-/// would be a licensing problem. Reading the copy the user already has is not.
-///
-/// egui's own fonts stay behind it as fallbacks, so a glyph Segoe lacks still
-/// renders and a machine without the file (any Linux box, a stripped Windows
-/// image) simply keeps the default face instead of showing nothing.
-fn install_font(ctx: &egui::Context) {
+#[cfg(windows)]
+fn ui_font() -> Option<(&'static str, egui::FontData)> {
     let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    // Semibold first, as asked; plain Segoe UI is the near-miss worth taking
-    // before falling all the way back to Ubuntu-Light.
-    let candidates = ["seguisb.ttf", "segoeui.ttf"];
-    let segoe = candidates.iter().find_map(|f| {
-        let path = std::path::Path::new(&dir).join("Fonts").join(f);
-        std::fs::read(&path).ok().map(|b| (*f, b))
-    });
+    // Segoe UI is loaded from Windows because it cannot be redistributed.
+    ["seguisb.ttf", "segoeui.ttf"].into_iter().find_map(|name| {
+        let path = std::path::Path::new(&dir).join("Fonts").join(name);
+        let bytes = std::fs::read(path).ok()?;
+        Some((name, egui::FontData::from_owned(bytes)))
+    })
+}
 
+#[cfg(target_os = "linux")]
+fn ui_font() -> Option<(&'static str, egui::FontData)> {
+    // Noto Sans v2.015 hinted static TTF covers Cyrillic at weight 600.
+    Some((
+        "Noto Sans SemiBold",
+        egui::FontData::from_static(include_bytes!("../../assets/NotoSans-SemiBold.ttf")),
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn ui_font() -> Option<(&'static str, egui::FontData)> {
+    None
+}
+
+fn install_font(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Some((name, bytes)) = segoe {
-        fonts.font_data.insert(
-            name.to_string(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
+    if let Some((name, data)) = ui_font() {
+        fonts
+            .font_data
+            .insert(name.to_string(), std::sync::Arc::new(data));
         fonts
             .families
             .entry(egui::FontFamily::Proportional)
@@ -128,9 +134,7 @@ pub fn set_preference(ctx: &egui::Context, mode: crate::settings::ThemeMode) {
 
 /// Applies the theme to a context. Called once at startup.
 ///
-/// egui ships Ubuntu-Light and Hack as its default fonts and both carry the
-/// Cyrillic block, so a Russian UI renders even when `install_font` finds
-/// nothing — verified by running the licence screen, not assumed.
+/// egui's default fonts stay available for glyphs the platform font lacks.
 pub fn apply(ctx: &egui::Context) {
     install_font(ctx);
 

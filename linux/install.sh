@@ -27,6 +27,9 @@ ICON_LINE=""
 if [ -f "$SRC/icon.png" ]; then
     install -m 0644 "$SRC/icon.png" "$STAGE/icon.png"
 fi
+if [ -f "$SRC/NotoSans-OFL.txt" ]; then
+    install -m 0644 "$SRC/NotoSans-OFL.txt" "$STAGE/NotoSans-OFL.txt"
+fi
 if [ -f "$STAGE/icon.png" ] || [ -f "$APP_DIR/icon.png" ]; then
     ICON_LINE="Icon=$APP_DIR/icon.png"
 fi
@@ -50,6 +53,9 @@ chmod 0644 "$DESKTOP_TMP"
 mv -fT "$STAGE/launch.sh" "$APP_DIR/launch.sh"
 if [ -f "$STAGE/icon.png" ]; then
     mv -fT "$STAGE/icon.png" "$APP_DIR/icon.png"
+fi
+if [ -f "$STAGE/NotoSans-OFL.txt" ]; then
+    mv -fT "$STAGE/NotoSans-OFL.txt" "$APP_DIR/NotoSans-OFL.txt"
 fi
 mv -fT "$DESKTOP_TMP" "$DESKTOP_FILE"
 mv -fT "$STAGE/ag_unlocker" "$APP_DIR/ag_unlocker"

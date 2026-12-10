@@ -1096,6 +1096,7 @@ def build_linux_bundle(version, output_dir, distro=None, jobs=None, defer_prune=
 
         for name in ("launch.sh", "install.sh", "README.md"):
             shutil.copy2(os.path.join("linux", name), os.path.join(bundle, name))
+        shutil.copy2(os.path.join("assets", "NotoSans-OFL.txt"), bundle)
 
         # Best-effort icon: convert icon.ico -> icon.png if Pillow is present.
         try:
