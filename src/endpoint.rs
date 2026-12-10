@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 
 use regex::Regex;
 
-use crate::utils::powershell;
-
 // Which CloudCode host the client talks to, and why that is the whole fix.
 //
 // The region gate lives on the CloudCode API. `cloudcode-pa.googleapis.com` was
@@ -172,12 +170,7 @@ pub fn remove_cli() -> Result<(), String> {
     if current_cli_endpoint().as_deref() != Some(DAILY_ENDPOINT) {
         return Ok(());
     }
-    let script = format!(
-        "[Environment]::SetEnvironmentVariable('{}',$null,'User')",
-        CLI_ENV_VAR
-    );
-    powershell(&script).ok_or_else(|| "не удалось удалить переменную среды".to_string())?;
-    Ok(())
+    set_env(CLI_ENV_VAR, None)
 }
 
 /// The variable that points the language server at the local gate proxy.
@@ -891,12 +884,11 @@ pub(crate) fn set_user_env(name: &str, value: Option<&str>) -> Result<(), String
 
 #[cfg(target_os = "windows")]
 fn current_env_in(name: &str, scope: &str) -> Option<String> {
-    let out = powershell(&format!(
-        "[Environment]::GetEnvironmentVariable('{}','{}')",
-        name, scope
-    ))?;
-    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!value.is_empty()).then_some(value)
+    match scope {
+        "User" => win_env::read_user(name),
+        "Machine" => win_env::read_machine(name),
+        _ => None,
+    }
 }
 
 /// Whether an `HTTPS_PROXY` value is one this tool wrote.
@@ -956,17 +948,260 @@ pub fn clear_node_ca(ca_path: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+mod win_env {
+    use std::ffi::c_void;
+
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001u32 as usize as *mut c_void;
+    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002u32 as usize as *mut c_void;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const HWND_BROADCAST: *mut c_void = 0xffffusize as *mut c_void;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+    const USER_SUBKEY: &str = "Environment";
+    const MACHINE_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            subkey: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut *mut c_void,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            hkey: *mut c_void,
+            subkey: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam_desired: u32,
+            security_attributes: *const c_void,
+            result: *mut *mut c_void,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: *const u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: *mut c_void, value_name: *const u16) -> i32;
+        #[cfg(test)]
+        fn RegDeleteKeyW(hkey: *mut c_void, subkey: *const u16) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageTimeoutW(
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
+    }
+
+    struct RegKeyHandle(*mut c_void);
+
+    impl Drop for RegKeyHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide_nul(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn read_at(root: *mut c_void, subkey: &str, name: &str) -> Option<String> {
+        let subkey_w = wide_nul(subkey);
+        let name_w = wide_nul(name);
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+        };
+        if rc != 0 || hkey.is_null() {
+            return None;
+        }
+        let _guard = RegKeyHandle(hkey);
+        let mut reg_type = 0u32;
+        let mut byte_len = 0u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if rc != 0 || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) || byte_len < 2 {
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        let mut actual_len = byte_len;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                buf.as_mut_ptr(),
+                &mut actual_len,
+            )
+        };
+        if rc != 0 || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) {
+            return None;
+        }
+        let u16_len = (actual_len as usize).min(buf.len()) / 2;
+        let words: Vec<u16> = buf[..u16_len * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .take_while(|&w| w != 0)
+            .collect();
+        let value = String::from_utf16(&words).ok()?;
+        let trimmed = value.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    pub(super) fn read_user(name: &str) -> Option<String> {
+        read_at(HKEY_CURRENT_USER, USER_SUBKEY, name)
+    }
+
+    pub(super) fn read_machine(name: &str) -> Option<String> {
+        read_at(HKEY_LOCAL_MACHINE, MACHINE_SUBKEY, name)
+    }
+
+    pub(super) fn write_at(
+        root: *mut c_void,
+        subkey: &str,
+        name: &str,
+        value: Option<&str>,
+        broadcast: bool,
+    ) -> Result<(), String> {
+        let subkey_w = wide_nul(subkey);
+        let name_w = wide_nul(name);
+        match value {
+            Some(v) => {
+                let data_w = wide_nul(v);
+                let byte_len = u32::try_from(data_w.len() * std::mem::size_of::<u16>())
+                    .map_err(|_| format!("слишком длинное значение {}", name))?;
+                let mut hkey: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe {
+                    RegCreateKeyExW(
+                        root,
+                        subkey_w.as_ptr(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        KEY_SET_VALUE,
+                        std::ptr::null(),
+                        &mut hkey,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc != 0 || hkey.is_null() {
+                    return Err(format!("не удалось записать {} (код {})", name, rc));
+                }
+                let _guard = RegKeyHandle(hkey);
+                let rc = unsafe {
+                    RegSetValueExW(
+                        hkey,
+                        name_w.as_ptr(),
+                        0,
+                        REG_SZ,
+                        data_w.as_ptr().cast::<u8>(),
+                        byte_len,
+                    )
+                };
+                if rc != 0 {
+                    return Err(format!("не удалось записать {} (код {})", name, rc));
+                }
+            }
+            None => {
+                let mut hkey: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe {
+                    RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey)
+                };
+                if rc == ERROR_FILE_NOT_FOUND {
+                    return Ok(());
+                }
+                if rc != 0 || hkey.is_null() {
+                    return Err(format!("не удалось удалить {} (код {})", name, rc));
+                }
+                let _guard = RegKeyHandle(hkey);
+                let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                if rc == ERROR_FILE_NOT_FOUND {
+                    return Ok(());
+                }
+                if rc != 0 {
+                    return Err(format!("не удалось удалить {} (код {})", name, rc));
+                }
+            }
+        }
+        if broadcast {
+            let env_w = wide_nul("Environment");
+            let mut result: usize = 0;
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    env_w.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    &mut result,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_user(name: &str, value: Option<&str>) -> Result<(), String> {
+        write_at(HKEY_CURRENT_USER, USER_SUBKEY, name, value, true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn delete_test_key(subkey: &str) {
+        let subkey_w = wide_nul(subkey);
+        unsafe {
+            RegDeleteKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hkcu() -> *mut c_void {
+        HKEY_CURRENT_USER
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn set_env(name: &str, value: Option<&str>) -> Result<(), String> {
-    let literal = match value {
-        Some(v) => format!("'{}'", v),
-        None => "$null".to_string(),
-    };
-    let script = format!(
-        "[Environment]::SetEnvironmentVariable('{}',{},'User')",
-        name, literal
-    );
-    powershell(&script).ok_or_else(|| format!("не удалось записать {}", name))?;
-    Ok(())
+    win_env::write_user(name, value)
 }
 
 /// Persisting a per-user environment variable for GUI-launched processes on
@@ -988,12 +1223,7 @@ fn set_env(name: &str, value: Option<&str>) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn current_env(name: &str) -> Option<String> {
-    let out = powershell(&format!(
-        "[Environment]::GetEnvironmentVariable('{}','User')",
-        name
-    ))?;
-    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!value.is_empty()).then_some(value)
+    win_env::read_user(name)
 }
 
 /// On Linux reads the process environment, the systemd user manager session,
@@ -1041,12 +1271,7 @@ fn current_env(name: &str) -> Option<String> {
 
 #[cfg(target_os = "windows")]
 fn current_cli_endpoint() -> Option<String> {
-    let out = powershell(&format!(
-        "[Environment]::GetEnvironmentVariable('{}','User')",
-        CLI_ENV_VAR
-    ))?;
-    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!value.is_empty()).then_some(value)
+    win_env::read_user(CLI_ENV_VAR)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1356,5 +1581,34 @@ mod tests {
     fn proxy_env_queries_run_without_panic() {
         let _ = proxy_env_value();
         let _ = proxy_env_is_ours();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win_env_roundtrip_under_isolated_test_key() {
+        let subkey = format!(r"Software\AGUnlockerEndpointTest_{}", std::process::id());
+        let name = "AG_LS_PROXY";
+        win_env::delete_test_key(&subkey);
+
+        assert_eq!(win_env::read_at(win_env::hkcu(), &subkey, name), None);
+        win_env::write_at(
+            win_env::hkcu(),
+            &subkey,
+            name,
+            Some("http://127.0.0.1:53130"),
+            false,
+        )
+        .expect("write");
+        assert_eq!(
+            win_env::read_at(win_env::hkcu(), &subkey, name).as_deref(),
+            Some("http://127.0.0.1:53130")
+        );
+
+        win_env::write_at(win_env::hkcu(), &subkey, name, None, false).expect("delete");
+        assert_eq!(win_env::read_at(win_env::hkcu(), &subkey, name), None);
+        // Deleting a missing value is a no-op.
+        win_env::write_at(win_env::hkcu(), &subkey, name, None, false).expect("delete missing");
+
+        win_env::delete_test_key(&subkey);
     }
 }
