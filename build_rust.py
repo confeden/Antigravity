@@ -1795,7 +1795,7 @@ def main(argv=None):
     print("[INFO] Starting build process...")
     sync_tariffs_to_vitrina()
 
-    VERSION = "2.39.0.1"
+    VERSION = "2.39.0.2"
     version = VERSION
     cargo_version = ".".join(version.split("_")[0].split(".")[:3])
     print(f"[INFO] Build version: {version}")
