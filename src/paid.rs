@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -292,7 +294,8 @@ impl Device {
     }
 
     fn load_from(path: &Path) -> Result<Self, String> {
-        let data = fs::read(path).map_err(|err| format!("Не найден код устройства: {err}"))?;
+        let data = Self::read_identity(path)
+            .map_err(|err| format!("Не удалось прочитать код устройства: {err}"))?;
         let device: Self = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         if device.code.len() != 12
             || !device
@@ -310,6 +313,32 @@ impl Device {
         Ok(device)
     }
 
+    #[cfg(target_os = "linux")]
+    fn read_identity(path: &Path) -> io::Result<Vec<u8>> {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid device file owner or type",
+            ));
+        }
+        if metadata.mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        Ok(data)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_identity(path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
     pub fn load_or_create() -> Result<Self, String> {
         Self::load_or_create_at(&Self::path())
     }
@@ -322,9 +351,19 @@ impl Device {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
-        let scratch = path.with_extension(format!("{}.tmp", std::process::id()));
+        let scratch = path.with_extension(format!("{}.{}.tmp", std::process::id(), device.code));
         let data = serde_json::to_vec(&device).map_err(|err| err.to_string())?;
-        fs::write(&scratch, data).map_err(|err| err.to_string())?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(target_os = "linux")]
+        options.mode(0o600);
+        let mut file = options.open(&scratch).map_err(|err| err.to_string())?;
+        let written = file.write_all(&data);
+        drop(file);
+        if let Err(error) = written {
+            fs::remove_file(scratch).map_err(|cleanup| format!("{error}; {cleanup}"))?;
+            return Err(error.to_string());
+        }
         if let Err(error) = fs::hard_link(&scratch, path) {
             fs::remove_file(scratch).map_err(|cleanup| format!("{error}; {cleanup}"))?;
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -1955,11 +1994,11 @@ fn log_and_record_paid_error(log_line: &str, failure: crate::gate::PaidFailure, 
 }
 
 pub fn serve(
-    client: TcpStream,
+    client: impl crate::group::TunnelClient,
     host: &str,
     port: u16,
     http: Option<&[u8]>,
-    app: Option<PaidApp>,
+    keep_open: impl FnMut() -> bool,
 ) -> Result<(), String> {
     if is_blocked_telemetry_host(host) {
         let line = format!("Телеметрия заблокирована: {host}:{port}");
@@ -1996,15 +2035,15 @@ pub fn serve(
             return Err(log_line);
         }
     };
-    serve_with_reply(client, host, port, http, app, &conn_id, reply)
+    serve_with_reply(client, host, port, http, keep_open, &conn_id, reply)
 }
 
 fn serve_with_reply(
-    client: TcpStream,
+    client: impl crate::group::TunnelClient,
     host: &str,
     port: u16,
     http: Option<&[u8]>,
-    app: Option<PaidApp>,
+    keep_open: impl FnMut() -> bool,
     requested_conn_id: &str,
     reply: Reply,
 ) -> Result<(), String> {
@@ -2013,7 +2052,7 @@ fn serve_with_reply(
         host,
         port,
         http,
-        app,
+        keep_open,
         requested_conn_id,
         reply,
         |line| crate::dns_forwarder::log_proxy(line),
@@ -2067,11 +2106,11 @@ fn is_logged_paid_ai_host(host: &str) -> bool {
 }
 
 fn serve_with_reply_impl(
-    mut client: TcpStream,
+    mut client: impl crate::group::TunnelClient,
     host: &str,
     port: u16,
     http: Option<&[u8]>,
-    app: Option<PaidApp>,
+    mut keep_open: impl FnMut() -> bool,
     requested_conn_id: &str,
     mut reply: Reply,
     mut on_info: impl FnMut(&str),
@@ -2140,11 +2179,7 @@ fn serve_with_reply_impl(
             return true;
         }
         verify_at = now + Duration::from_millis(250);
-        if cfg!(test) {
-            true
-        } else {
-            app.map_or_else(enabled, is_app_active)
-        }
+        keep_open()
     });
     let why_code = match outcome.why {
         crate::group::PumpEnd::Client => "client_eof",
@@ -2640,7 +2675,23 @@ mod tests {
         let device = Device::load_or_create_at(&path).unwrap();
         assert_eq!(serde_json::to_value(device).unwrap(), old);
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
 
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_device_is_private_and_retains_its_identity() {
+        let dir = std::env::temp_dir().join(format!("ag-paid-device-{}", next_conn_id()));
+        let path = dir.join("paid-device.json");
+        let device = Device::load_or_create_at(&path).unwrap();
+        let saved = Device::load_from(&path).unwrap();
+        assert_eq!(saved.code, device.code);
+        assert!(saved.proof == device.proof);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -2895,7 +2946,7 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "clireq01",
             reply_503,
             |_| {},
@@ -2979,7 +3030,7 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "clireq02",
             reply_200,
             |info| infos2.push(info.to_string()),
@@ -3065,7 +3116,7 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "clireq03",
             reply_ok,
             |_| {},
@@ -3109,10 +3160,15 @@ mod tests {
             let _ = stream.read(&mut tmp);
         });
 
-        let client_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
-        let mut cli_far = TcpStream::connect(client_listener.local_addr().unwrap()).unwrap();
+        #[cfg(target_os = "linux")]
+        let (mut cli_far, cli_srv) = std::os::unix::net::UnixStream::pair().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let (mut cli_far, cli_srv) = {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (client, listener.accept().unwrap().0)
+        };
         cli_far.set_read_timeout(Some(Duration::from_secs(3))).ok();
-        let (cli_srv, _) = client_listener.accept().unwrap();
 
         let connect_req = "CONNECT aicode.googleapis.com:443 HTTP/1.1\r\nHost: aicode.googleapis.com:443\r\nX-AIU-Conn-Id: clireq04\r\nProxy-Authorization: Device ABCD1234EFGH.0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
         let reply = request_with_config(
@@ -3129,7 +3185,8 @@ mod tests {
             cli_far.write_all(b"POST /voice").expect("write req");
             cli_far.flush().ok();
             let mut body = vec![0u8; 1024];
-            let _ = cli_far.read_exact(&mut body);
+            cli_far.read_exact(&mut body).expect("read tunneled bytes");
+            assert!(body.iter().all(|&byte| byte == b'Y'));
             // Simulate client-side abrupt close/reset (SO_LINGER=0 or shutdown+drop).
             let _ = cli_far.shutdown(Shutdown::Both);
             drop(cli_far);
@@ -3141,7 +3198,7 @@ mod tests {
             "aicode.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "clireq04",
             reply,
             |_| {},
@@ -3209,7 +3266,7 @@ mod tests {
             "api.anthropic.com",
             443,
             None,
-            Some(PaidApp::ClaudeDesktop),
+            || true,
             "cliearly",
             reply,
             |info| infos.push(info.to_string()),
@@ -3301,7 +3358,7 @@ mod tests {
             "play.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "cli256k1",
             reply,
             |_| {},

@@ -5,7 +5,7 @@
 
 mod icon;
 mod main_view;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod paid_activation;
 pub(crate) mod renderer;
 pub(crate) mod report;
@@ -44,7 +44,7 @@ enum Screen {
 
 pub struct App {
     screen: Screen,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     paid_activation: paid_activation::PaidActivation,
     #[cfg(debug_assertions)]
     store_test: Option<store_test::Activation>,
@@ -143,7 +143,7 @@ impl App {
             screen: Screen::Main,
             #[cfg(debug_assertions)]
             store_test: store_test::Activation::from_env(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             paid_activation: paid_activation::PaidActivation::new(),
             update: None,
             update_rx,
@@ -181,7 +181,11 @@ impl App {
 
     fn is_busy(&self) -> bool {
         #[cfg(windows)]
-        if self.paid_activation.busy() || self.startup.applying() {
+        if self.startup.applying() {
+            return true;
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.paid_activation.busy() {
             return true;
         }
         self.busy.is_some()
@@ -303,8 +307,9 @@ impl eframe::App for App {
         match self.screen {
             Screen::Main => {
                 #[cfg(windows)]
+                self.startup.tick();
+                #[cfg(any(windows, target_os = "linux"))]
                 {
-                    self.startup.tick();
                     self.paid_activation.tick(ui.ctx());
                     for line in self.paid_activation.take_logs() {
                         if self.log.len() >= LOG_LIMIT {
@@ -312,6 +317,9 @@ impl eframe::App for App {
                         }
                         self.log.push((Level::Warn, line));
                     }
+                }
+                #[cfg(windows)]
+                {
                     if self.paid_activation.take_applied() {
                         self.last_paid_restart_check = None;
                         self.worker.send(Cmd::RefreshSystem);

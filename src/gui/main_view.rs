@@ -136,7 +136,7 @@ impl ViewState {
 }
 
 pub fn view(app: &mut App, ui: &mut egui::Ui) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if app.main_view.page != Page::Overview {
         app.paid_activation.dismiss_device_popup();
     }
@@ -604,7 +604,7 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
         .stroke(egui::Stroke::new(1.0, colors.line))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let total_w = ui.available_width();
                 let gap = 16.0;
@@ -635,7 +635,13 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                                 |ui| {
                                     ui.set_min_width(right_w);
                                     ui.set_max_width(right_w);
-                                    paid_license_block(app, ui, paid, &found_paid);
+                                    paid_license_block(
+                                        app,
+                                        ui,
+                                        paid,
+                                        #[cfg(windows)]
+                                        &found_paid,
+                                    );
                                 },
                             )
                             .response
@@ -652,9 +658,9 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                     egui::Stroke::new(1.0, colors.line),
                 );
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let _ = paid;
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             free_license_block(app, ui, saved, group.as_ref());
 
             if !saved || free_rejected {
@@ -872,12 +878,12 @@ fn get_free_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     widgets::green_compact_accent(ui, "Получить FREE", enabled)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn paid_license_block(
     app: &mut App,
     ui: &mut egui::Ui,
     paid: bool,
-    found_paid: &[crate::paid::PaidApp],
+    #[cfg(windows)] found_paid: &[crate::paid::PaidApp],
 ) {
     let colors = theme::palette(ui);
     let paid_active =
@@ -888,7 +894,10 @@ fn paid_license_block(
         app.paid_activation.view_device_usage(ui);
     });
     ui.add_space(3.0);
+    #[cfg(windows)]
     app.paid_activation.view_compact(ui, found_paid);
+    #[cfg(target_os = "linux")]
+    app.paid_activation.view_storefront(ui);
     if let Some((color, text)) = paid_status_line(app, colors, paid) {
         ui.add_space(3.0);
         let font_size = if color == colors.bad { 12.0 } else { 14.0 };
@@ -899,7 +908,7 @@ fn paid_license_block(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn paid_status_line(
     app: &App,
     colors: &theme::Palette,
@@ -932,13 +941,17 @@ fn paid_status_line(
             ))
         }
     } else if app.paid_activation.eligible() {
+        #[cfg(windows)]
+        let status = "Лицензия PAID выдана, не включена";
+        #[cfg(target_os = "linux")]
+        let status = "Лицензия PAID подключена";
         let msg = if let Some(until) = app.paid_activation.expires_at() {
             format!(
-                "Лицензия PAID выдана, не включена · до {}",
+                "{status} · до {}",
                 crate::paid::format_moscow_expiry(until)
             )
         } else {
-            "Лицензия PAID выдана, не включена".into()
+            status.into()
         };
         Some((colors.ok, msg))
     } else if let Some(msg) = app
@@ -2139,7 +2152,7 @@ fn providers_list(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn settings(app: &mut App, ui: &mut egui::Ui) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let color = theme::palette(ui);
         section_title(ui, "Подключить устройство к действующей лицензии");
@@ -2513,14 +2526,13 @@ fn log_keys(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn progress_message(app: &App) -> Option<&str> {
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(message) = app.paid_activation.progress_message() {
+        return Some(message);
+    }
     #[cfg(windows)]
-    {
-        if let Some(message) = app.paid_activation.progress_message() {
-            return Some(message);
-        }
-        if app.startup.applying() {
-            return Some("Применяем настройку автозапуска…");
-        }
+    if app.startup.applying() {
+        return Some("Применяем настройку автозапуска…");
     }
     if let Some(message) = app.app_update.progress() {
         return Some(message);
@@ -3137,7 +3149,7 @@ mod panel_tests {
         };
         let mut app = App {
             screen: super::super::Screen::Main,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             paid_activation: super::super::paid_activation::PaidActivation::default(),
             #[cfg(debug_assertions)]
             store_test: None,

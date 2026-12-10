@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::paid::{connection_note, DeviceError, PaidApp};
+use crate::paid::{connection_note, DeviceError};
+#[cfg(windows)]
+use crate::paid::PaidApp;
 
 const STOREFRONT_BASE_URL: &str = "https://nova.gratis/store/";
 const STOREFRONT_EXTEND_URL: &str = "https://nova.gratis/store/#extend=1";
@@ -40,10 +42,13 @@ enum Action {
     ConnectPin,
     IssuePin,
     Check,
+    #[cfg(windows)]
     Inspect,
+    #[cfg(windows)]
     Apply,
 }
 
+#[cfg(windows)]
 #[derive(Clone)]
 struct Transition {
     desired: Vec<PaidApp>,
@@ -56,7 +61,9 @@ enum ResultValue {
     Connected(crate::paid::Device, crate::paid::License),
     ConnectCode(crate::paid::ConnectCode),
     License(crate::paid::License),
+    #[cfg(windows)]
     Inspected(Vec<&'static str>),
+    #[cfg(windows)]
     Applied,
 }
 
@@ -65,7 +72,9 @@ pub(super) struct PaidActivation {
     device: Option<crate::paid::Device>,
     license: crate::paid::License,
     pending: Option<(Action, Receiver<Result<ResultValue, DeviceError>>)>,
+    #[cfg(windows)]
     pending_transition: Option<Transition>,
+    #[cfg(windows)]
     confirm: Option<(Vec<PaidApp>, bool, Vec<&'static str>)>,
     next_check: Option<Instant>,
     last_check: Option<Instant>,
@@ -81,6 +90,7 @@ pub(super) struct PaidActivation {
     note: Option<String>,
     gateway_note: Option<String>,
     pending_logs: Vec<String>,
+    #[cfg(windows)]
     applied: bool,
 }
 
@@ -164,7 +174,7 @@ impl PaidActivation {
         self.license.reason
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn set_test_license(&mut self, license: crate::paid::License) {
         self.license = license;
     }
@@ -198,7 +208,9 @@ impl PaidActivation {
                 Action::Register => return Some("Открываем Витрину…"),
                 Action::ConnectPin => return Some("Подключаем устройство к лицензии…"),
                 Action::IssuePin => return Some("Получаем код подключения…"),
+                #[cfg(windows)]
                 Action::Inspect => return Some("Проверяем открытые IDE…"),
+                #[cfg(windows)]
                 Action::Apply => {
                     let enabling = self
                         .pending_transition
@@ -220,10 +232,12 @@ impl PaidActivation {
         self.gateway_note.as_deref().or(self.note.as_deref())
     }
 
+    #[cfg(windows)]
     pub(super) fn take_applied(&mut self) -> bool {
         std::mem::take(&mut self.applied)
     }
 
+    #[cfg(windows)]
     pub(super) fn request_apps(&mut self, desired: Vec<PaidApp>, ctx: &egui::Context) {
         if self.busy() {
             return;
@@ -281,11 +295,13 @@ impl PaidActivation {
     fn launch(&mut self, action: Action, ctx: &egui::Context) {
         let device = self.device.clone();
         let pin = self.pending_pin.take();
+        #[cfg(windows)]
         let inspect_apps = self
             .pending_transition
             .as_ref()
             .map(|t| t.inspect_apps.clone())
             .unwrap_or_default();
+        #[cfg(windows)]
         let apply_apps = self
             .pending_transition
             .as_ref()
@@ -297,9 +313,11 @@ impl PaidActivation {
             .name("paid-activation".into())
             .spawn(move || {
                 let result = match action {
+                    #[cfg(windows)]
                     Action::Inspect => crate::paid_windows::running_for(&inspect_apps)
                         .map(ResultValue::Inspected)
                         .map_err(DeviceError::from),
+                    #[cfg(windows)]
                     Action::Apply => crate::paid_windows::transition_apps(&apply_apps)
                         .map(|()| ResultValue::Applied)
                         .map_err(DeviceError::from),
@@ -325,7 +343,10 @@ impl PaidActivation {
         match thread {
             Ok(_) => self.pending = Some((action, rx)),
             Err(error) => {
-                self.pending_transition = None;
+                #[cfg(windows)]
+                {
+                    self.pending_transition = None;
+                }
                 if matches!(action, Action::IssuePin) {
                     self.issued_pin = Some(Err("Не удалось запросить код подключения".into()));
                     self.pending_logs.push(error.to_string());
@@ -412,6 +433,7 @@ impl PaidActivation {
                     self.pin_note = Some((false, "Устройство подключено к лицензии PAID.".into()));
                     self.note = None;
                 }
+                #[cfg(windows)]
                 Ok(ResultValue::Inspected(running)) => {
                     if running.is_empty() {
                         self.launch(Action::Apply, ctx);
@@ -422,6 +444,7 @@ impl PaidActivation {
                             Some((transition.desired, transition.enable_mode, running));
                     }
                 }
+                #[cfg(windows)]
                 Ok(ResultValue::Applied) => {
                     self.pending_transition = None;
                     self.note = None;
@@ -445,6 +468,7 @@ impl PaidActivation {
                         self.issued_pin = Some(Err(connection_note()));
                         self.next_check = Some(now);
                     }
+                    #[cfg(windows)]
                     Action::Inspect | Action::Apply => unreachable!(),
                 },
                 Err(DeviceError::Other(error)) if matches!(action, Action::Check) => {
@@ -469,11 +493,14 @@ impl PaidActivation {
                     if matches!(action, Action::Register) {
                         self.open_store_after_register = false;
                     }
-                    if matches!(action, Action::Inspect | Action::Apply) {
-                        self.pending_transition = None;
-                    }
-                    if matches!(action, Action::Apply) {
-                        self.next_check = Some(now);
+                    #[cfg(windows)]
+                    {
+                        if matches!(action, Action::Inspect | Action::Apply) {
+                            self.pending_transition = None;
+                        }
+                        if matches!(action, Action::Apply) {
+                            self.next_check = Some(now);
+                        }
                     }
                     crate::portable_log::write("paid-ui", &error);
                     self.pending_logs.push(error.clone());
@@ -491,9 +518,12 @@ impl PaidActivation {
         self.was_focused = focused;
         let now = Instant::now();
         let awaiting = self.awaiting_issue_until.is_some_and(|until| until > now);
+        #[cfg(windows)]
+        if self.confirm.is_some() {
+            return;
+        }
         if self.device.is_some()
             && self.pending.is_none()
-            && self.confirm.is_none()
             && (focused || awaiting || self.waiting_for_expiry()
                 || (self.license.eligible && self.license.device_usage.is_some()))
         {
@@ -517,7 +547,6 @@ impl PaidActivation {
         self.device_popup_open = false;
     }
 
-    #[cfg(windows)]
     pub(super) fn view_device_usage(&mut self, ui: &mut egui::Ui) {
         let Some(usage) = self.license.device_usage.filter(|_| self.license.eligible) else {
             return;
@@ -614,6 +643,7 @@ impl PaidActivation {
             });
     }
 
+    #[cfg(windows)]
     pub(super) fn view_compact(
         &mut self,
         ui: &mut egui::Ui,
@@ -646,13 +676,17 @@ impl PaidActivation {
                     self.request_apps(found_paid_apps.to_vec(), ui.ctx());
                 }
             }
-            if ui
-                .add_enabled(idle, egui::Button::new("Открыть Витрину"))
-                .clicked()
-            {
-                self.open_storefront(ui.ctx());
-            }
+            self.view_storefront(ui);
         });
+    }
+
+    pub(super) fn view_storefront(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add_enabled(!self.busy(), egui::Button::new("Открыть Витрину"))
+            .clicked()
+        {
+            self.open_storefront(ui.ctx());
+        }
     }
 
     pub(super) fn view_connect_pin(&mut self, ui: &mut egui::Ui) {
@@ -696,6 +730,7 @@ impl PaidActivation {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn dialog(&mut self, ctx: &egui::Context) {
         let Some((desired, enable_mode, names)) = &self.confirm else {
             return;

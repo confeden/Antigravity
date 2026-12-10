@@ -129,6 +129,7 @@ fn adopt(port: u16) {
     adopt_port_slot(&PORT, &port_file(), DEFAULT_PORT, port);
 }
 
+#[cfg(not(target_os = "linux"))]
 fn adopt_paid(port: u16) {
     adopt_port_slot(&PAID_PORT, &paid_port_file(), DEFAULT_PAID_PORT, port);
 }
@@ -1171,7 +1172,7 @@ fn read_connect(sock: &mut TcpStream) -> Request {
     read_request(sock, false)
 }
 
-fn read_request(sock: &mut TcpStream, paid: bool) -> Request {
+fn read_request(sock: &mut impl Read, paid: bool) -> Request {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -1534,7 +1535,9 @@ fn forward_paid(
     let _ = active;
     client.set_read_timeout(None).ok();
     if let Ok(peer) = client.try_clone() {
-        if let Err(error) = crate::paid::serve(peer, host, port, http, app) {
+        if let Err(error) = crate::paid::serve(peer, host, port, http, || {
+            cfg!(test) || app.map_or_else(crate::paid::enabled, crate::paid::is_app_active)
+        }) {
             if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
                 crate::dns_forwarder::log_proxy(&error);
             }
@@ -1897,7 +1900,110 @@ pub fn run(if_index: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub fn run_paid() -> Result<(), String> {
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+
+    fn listen() -> io::Result<(UnixListener, File)> {
+        let uid = unsafe { libc::geteuid() };
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+        let metadata = std::fs::symlink_metadata(&dir)?;
+        if !dir.is_absolute()
+            || !metadata.is_dir()
+            || metadata.uid() != uid
+            || metadata.mode() & 0o777 != 0o700
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "XDG_RUNTIME_DIR is not private",
+            ));
+        }
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("agunlocker-paid.lock"))?;
+        if !lock.metadata()?.is_file() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "invalid PAID socket lock"));
+        }
+        lock.try_lock().map_err(io::Error::from)?;
+        let path = dir.join("agunlocker-paid.sock");
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == uid => {
+                match UnixStream::connect(&path) {
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            ErrorKind::AddrInUse,
+                            "PAID socket is already listening",
+                        ))
+                    }
+                    Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(&path)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "PAID socket path is occupied",
+                ))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok((UnixListener::bind(path)?, lock))
+    }
+
+    fn serve(mut client: UnixStream) -> io::Result<()> {
+        client.set_read_timeout(Some(REQUEST_IDLE))?;
+        client.set_write_timeout(Some(REQUEST_IDLE))?;
+        let (host, port, http) = match read_request(&mut client, true) {
+            Request::Connect(host, port) => (host, port, None),
+            Request::Http(host, port, head) => (host, port, Some(head)),
+            Request::Malformed => return client.write_all(RESP_NOT_ALLOWED),
+            Request::Gone => return Ok(()),
+        };
+        client.set_read_timeout(None)?;
+        let peer = client.try_clone()?;
+        if let Err(error) = crate::paid::serve(peer, &host, port, http.as_deref(), || true) {
+            if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
+                crate::dns_forwarder::log_proxy(&error);
+            }
+            client.write_all(RESP_BAD_GATEWAY)?;
+        }
+        Ok(())
+    }
+
+    let (listener, _lock) = listen().map_err(|error| error.to_string())?;
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                thread::spawn(move || {
+                    if let Err(error) = serve(stream) {
+                        if !matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+                            crate::dns_forwarder::log_proxy(&format!("PAID Unix socket: {error}"));
+                        }
+                    }
+                });
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
 /// Runs the dedicated PAID loopback proxy on `paid_port()` (default 53130).
+#[cfg(not(target_os = "linux"))]
 pub fn run_paid() -> Result<(), String> {
     let mut said: Option<crate::gate::Blocker> = None;
     let listener = loop {
@@ -1986,6 +2092,7 @@ pub(crate) fn is_desktop_proxy_client(image: &std::path::Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn serve_paid(mut client: TcpStream) {
     client.set_read_timeout(Some(REQUEST_IDLE)).ok();
     let (host, port, http) = match read_request(&mut client, true) {
