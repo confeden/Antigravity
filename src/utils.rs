@@ -294,24 +294,39 @@ pub fn open_url(url: &str) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn open_url_as_user_with(
+    url: &str,
+    elevated: bool,
+    open_unelevated: impl FnOnce(&str) -> Result<(), String>,
+    open_direct: impl FnOnce(&str),
+) {
+    if elevated && open_unelevated(url).is_ok() {
+        return;
+    }
+    open_direct(url);
+}
+
 /// `open_url` for a page that has to open in the user's own browser session.
 ///
 /// The window usually runs elevated, and a browser started from it would be an
 /// elevated one - not necessarily the session signed in to the account the page
-/// is about. `explorer.exe` hands the link to the running, unelevated shell
-/// instead. Explorer splits an unquoted argument at `,` *and* `=`, then opens
-/// whichever piece looks like a URL - for Google's verification link that is
-/// the bare `continue=` target with `&plt` glued on, a 404 (measured). So the
-/// link always goes in double quotes, which `Command::arg` adds only for
-/// spaces; a link holding a quote of its own, or ending in a backslash (which
-/// would escape the closing quote), takes the ordinary path.
+/// is about. Passing the URL on `explorer.exe`'s command line truncates long
+/// verification URLs at 259 characters (`MAX_PATH`), so an elevated process
+/// delegates to the running Explorer desktop COM object instead and passes the
+/// URL via environment variable on a background thread, falling back to
+/// `open_url` if delegation or spawning fails.
 pub fn open_url_as_user(url: &str) {
     #[cfg(target_os = "windows")]
-    if is_admin() && !url.contains('"') && !url.ends_with('\\') {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("explorer.exe");
-        cmd.raw_arg(format!("\"{url}\""));
-        if no_window(&mut cmd).spawn().is_ok() {
+    if is_admin() {
+        let owned = url.to_owned();
+        if thread::Builder::new()
+            .name("open-url".into())
+            .spawn(move || {
+                open_url_as_user_with(&owned, true, crate::windows_shell::open_url, open_url);
+            })
+            .is_ok()
+        {
             return;
         }
     }
@@ -889,5 +904,67 @@ mod tests {
         );
         assert_eq!(before_tick, "16:15:30");
         assert_eq!(after_tick, "16:15:30");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn open_url_as_user_uses_explorer_shell_when_elevated_and_preserves_long_url() {
+        let padding = "x".repeat(220);
+        let url = format!(
+            "https://example.invalid/accounts/ServiceLogin?continue=https%3A%2F%2Fexample.invalid%2Fauth%3Fa%3D1,2&plt={padding}&quote=\"&slash=\\&tail=SYNTHETIC_TAIL_END"
+        );
+        assert!(url.len() > 320);
+        let mut delegated = None;
+        let mut direct_called = false;
+        open_url_as_user_with(
+            &url,
+            true,
+            |passed| {
+                delegated = Some(passed.to_owned());
+                Ok(())
+            },
+            |_| direct_called = true,
+        );
+        assert_eq!(delegated.as_deref(), Some(url.as_str()));
+        assert!(!direct_called);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn open_url_as_user_falls_back_to_direct_open_when_explorer_shell_fails() {
+        let url = format!(
+            "https://example.invalid/accounts/ServiceLogin?plt={}&tail=END",
+            "y".repeat(280)
+        );
+        let mut direct = None;
+        open_url_as_user_with(
+            &url,
+            true,
+            |_| Err("shell unavailable".into()),
+            |passed| direct = Some(passed.to_owned()),
+        );
+        assert_eq!(direct.as_deref(), Some(url.as_str()));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn open_url_as_user_uses_direct_open_when_not_elevated() {
+        let url = format!(
+            "https://example.invalid/accounts/ServiceLogin?plt={}&tail=END",
+            "z".repeat(280)
+        );
+        let mut delegated_called = false;
+        let mut direct = None;
+        open_url_as_user_with(
+            &url,
+            false,
+            |_| {
+                delegated_called = true;
+                Ok(())
+            },
+            |passed| direct = Some(passed.to_owned()),
+        );
+        assert!(!delegated_called);
+        assert_eq!(direct.as_deref(), Some(url.as_str()));
     }
 }
