@@ -248,7 +248,7 @@ pub fn message_box(title: &str, text: &str) {
     }
 }
 
-// Open a URL in the system default browser (Windows: cmd /c start "" <url>).
+// Open a URL in the system default browser.
 pub fn open_url(url: &str) {
     #[cfg(target_os = "windows")]
     {
@@ -298,20 +298,23 @@ pub fn open_url(url: &str) {
 ///
 /// The window usually runs elevated, and a browser started from it would be an
 /// elevated one - not necessarily the session signed in to the account the page
-/// is about. `explorer.exe` hands the link to the running, unelevated shell
-/// instead. Explorer splits an unquoted argument at `,` *and* `=`, then opens
-/// whichever piece looks like a URL - for Google's verification link that is
-/// the bare `continue=` target with `&plt` glued on, a 404 (measured). So the
-/// link always goes in double quotes, which `Command::arg` adds only for
-/// spaces; a link holding a quote of its own, or ending in a backslash (which
-/// would escape the closing quote), takes the ordinary path.
+/// is about. Ask the desktop shell over COM instead. Passing even a quoted URL
+/// to `explorer.exe` silently truncates it to 259 UTF-16 code units, cutting off
+/// the verification parameters and causing Google's HTTP 400.
 pub fn open_url_as_user(url: &str) {
     #[cfg(target_os = "windows")]
-    if is_admin() && !url.contains('"') && !url.ends_with('\\') {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("explorer.exe");
-        cmd.raw_arg(format!("\"{url}\""));
-        if no_window(&mut cmd).spawn().is_ok() {
+    if is_admin() {
+        // A fresh thread owns the COM apartment and keeps shell calls off the UI.
+        let owned = url.to_owned();
+        if thread::Builder::new()
+            .name("open-url".into())
+            .spawn(move || {
+                if crate::windows_shell::open_url_from_desktop(&owned).is_err() {
+                    open_url(&owned);
+                }
+            })
+            .is_ok()
+        {
             return;
         }
     }
