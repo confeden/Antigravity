@@ -314,14 +314,14 @@ fn ensure_pool(key: &GroupKey) {
 
 /// The server new tunnels go to: its number (for logs) and its `host:port`
 /// (its identity — indices shift when the key and so the pool changes).
-fn pick_server(key: &GroupKey, skip: Option<&str>) -> Option<(usize, String)> {
+fn pick_server(key: &GroupKey, skip: &[String]) -> Option<(usize, String)> {
     ensure_pool(key);
     let mut state = group_state().lock().unwrap();
     if state.servers.is_empty() {
         let bootstrap = format!("{}:{}", key.host, key.port);
-        return (skip != Some(bootstrap.as_str())).then_some((0, bootstrap));
+        return (!skip.iter().any(|s| s == &bootstrap)).then_some((0, bootstrap));
     }
-    let eligible = |server: &Server| skip.is_none_or(|skip| server.name() != skip);
+    let eligible = |server: &Server| !skip.iter().any(|s| s == &server.name());
     let cands: Vec<Cand> = state
         .servers
         .iter()
@@ -336,6 +336,7 @@ fn pick_server(key: &GroupKey, skip: Option<&str>) -> Option<(usize, String)> {
         ACTIVE.load(Ordering::SeqCst),
         unit_random(),
     )
+    .filter(|&i| eligible(&state.servers[i]))
     .or_else(|| state.servers.iter().position(eligible))?;
     let name = state.servers[pick].name();
     if state.current != Some(pick) {
@@ -1071,8 +1072,14 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
 
     if let Some(key) = get_active_key() {
         let route = group_route();
-        let attempts = if same_gemini_exit { 1 } else { 2 };
-        let mut previous = None;
+        let attempts = if same_gemini_exit {
+            1
+        } else if crate::proxy::is_antigravity_support_host(host) {
+            4
+        } else {
+            2
+        };
+        let mut tried: Vec<String> = Vec::new();
         for _ in 0..attempts {
             if !enabled_for_host(host) {
                 return Err(client);
@@ -1090,7 +1097,7 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
                 };
                 (idx, server.name())
             } else {
-                let Some(selected) = pick_server(&key, previous.as_deref()) else {
+                let Some(selected) = pick_server(&key, &tried) else {
                     break;
                 };
                 selected
@@ -1135,7 +1142,7 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
                     if core {
                         set_tunnel_ok(&server, false);
                     }
-                    previous = Some(server);
+                    tried.push(server);
                 }
             }
         }
@@ -1373,13 +1380,13 @@ fn poll_pool(key: &GroupKey) {
         let ok = probe_via(key, &name, false).is_ok();
         set_tunnel_ok(&name, ok);
     }
-    let _ = pick_server(key, None);
+    let _ = pick_server(key, &[]);
 }
 
 /// One request to Google through the group server: proof the tunnel carries
 /// TLS end to end, not just that the CONNECT was accepted.
 fn probe_once(key: &GroupKey, force_refresh: bool) -> Result<(), String> {
-    let (_, server) = pick_server(key, None).ok_or("нет сервера группы")?;
+    let (_, server) = pick_server(key, &[]).ok_or("нет сервера группы")?;
     let r = probe_via(key, &server, force_refresh);
     set_tunnel_ok(&server, r.is_ok());
     r.map_err(|e| scrub(&e))
@@ -1664,5 +1671,31 @@ mod tests {
         ] {
             assert_eq!(valid_server_name(bad), None, "{}", bad);
         }
+    }
+
+    #[test]
+    fn pick_server_skips_all_tried_names() {
+        let key = GroupKey {
+            host: "ag1.example.com".into(),
+            port: 443,
+            tg: 1,
+            code: "test".into(),
+            issued: 0,
+            user_key: [0u8; 32],
+        };
+        {
+            let mut state = group_state().lock().unwrap();
+            state.parsed = Some(key.clone());
+            state.current = None;
+            let mut s1 = Server::new("ag1.example.com".into(), 443);
+            s1.cpu = Some(10);
+            let mut s2 = Server::new("ag2.example.com".into(), 443);
+            s2.cpu = Some(20);
+            state.servers = vec![s1, s2];
+        }
+        let first = pick_server(&key, &[]).unwrap();
+        let second = pick_server(&key, &[first.1.clone()]).unwrap();
+        assert_ne!(first.1, second.1);
+        assert!(pick_server(&key, &[first.1, second.1]).is_none());
     }
 }

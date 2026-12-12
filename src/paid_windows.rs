@@ -1,9 +1,10 @@
 ﻿//! Windows containment and launch settings for paid IDE/application routing.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::paid::{PaidApp, PaidAppStatus};
 
@@ -255,6 +256,7 @@ pub fn discover_apps(installs: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> 
                     None => (false, None),
                 },
                 PaidApp::AntigravityCli => find_ag("Antigravity CLI"),
+                PaidApp::AntigravityCliWsl => crate::paid_wsl::discover_status(),
                 PaidApp::AntigravityVscode => find_ag("Antigravity для VS Code"),
                 PaidApp::ClaudeCode => match find_claude_code() {
                     Some(path) => (true, Some(path.display().to_string())),
@@ -411,6 +413,129 @@ fn configure_gemini_desktop(enable: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn gemini_asar_has_current_bootstrap(asar: &Path) -> bool {
+    crate::asar::read_asar_entry(asar, "src/main.js")
+        .is_some_and(|raw| raw.starts_with(GEMINI_BOOTSTRAP.as_bytes()))
+}
+
+fn gemini_dir_is_settling(dir: &Path) -> bool {
+    let now = SystemTime::now();
+    for path in [dir.join("Gemini.exe"), dir.join(r"resources\app.asar")] {
+        let Ok(meta) = fs::metadata(&path) else {
+            return true;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age < Duration::from_secs(3)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn patch_gemini_dir(dir: &Path) -> Result<(), String> {
+    let exe = dir.join("Gemini.exe");
+    let asar = dir.join(r"resources\app.asar");
+    set_electron_asar_integrity_fuse(&exe, false)?;
+    crate::asar::rewrite_asar_entry(&asar, "src/main.js", |raw| {
+        patch_gemini_main_bytes(raw, true)
+    })?;
+    Ok(())
+}
+
+fn refresh_gemini_paid_wfp(log: &dyn Fn(&str)) {
+    if !crate::paid::is_app_active(PaidApp::GeminiDesktop) || !crate::utils::is_admin() {
+        return;
+    }
+    let active = crate::paid::active_apps();
+    if let Ok(targets) = StrictTargets::find(&active) {
+        if let Err(err) = targets.install(&active, crate::proxy::paid_port()) {
+            log(&format!("Gemini Desktop: не удалось обновить WFP: {err}"));
+        }
+    }
+}
+
+pub(crate) fn repair_gemini_desktop(
+    waiting_unlock: &mut HashMap<PathBuf, (u64, SystemTime)>,
+    verified_asars: &mut HashMap<PathBuf, (u64, SystemTime)>,
+    log: &dyn Fn(&str),
+) {
+    let paid_active = crate::paid::is_app_active(PaidApp::GeminiDesktop);
+    let free_active = crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file();
+    if !paid_active && !free_active {
+        verified_asars.clear();
+        waiting_unlock.clear();
+        return;
+    }
+
+    for dir in gemini_install_dirs() {
+        let exe = dir.join("Gemini.exe");
+        let asar = dir.join(r"resources\app.asar");
+        let Ok(meta) = fs::metadata(&asar) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let stamp = (meta.len(), modified);
+        if verified_asars.get(&dir) == Some(&stamp) {
+            waiting_unlock.remove(&dir);
+            continue;
+        }
+        if gemini_asar_has_current_bootstrap(&asar) {
+            verified_asars.insert(dir.clone(), stamp);
+            waiting_unlock.remove(&dir);
+            continue;
+        }
+        if gemini_dir_is_settling(&dir) {
+            continue;
+        }
+
+        if crate::patch_binary::is_image_locked(&exe)
+            || crate::patch_binary::is_image_locked(&asar)
+        {
+            if waiting_unlock.get(&dir) != Some(&stamp) {
+                waiting_unlock.insert(dir.clone(), stamp);
+                log(&format!(
+                    "Gemini Desktop ожидает закрытия для патча: {}",
+                    crate::utils::mask_path(&dir.to_string_lossy())
+                ));
+            }
+            continue;
+        }
+
+        match patch_gemini_dir(&dir) {
+            Ok(()) => {
+                if let Ok(new_meta) = fs::metadata(&asar) {
+                    if let Ok(new_mod) = new_meta.modified() {
+                        verified_asars.insert(dir.clone(), (new_meta.len(), new_mod));
+                    }
+                }
+                waiting_unlock.remove(&dir);
+                log(&format!(
+                    "Gemini Desktop пропатчен: {}",
+                    crate::utils::mask_path(&dir.to_string_lossy())
+                ));
+                if paid_active {
+                    refresh_gemini_paid_wfp(log);
+                }
+            }
+            Err(err) => {
+                if waiting_unlock.get(&dir) != Some(&stamp) {
+                    waiting_unlock.insert(dir.clone(), stamp);
+                    log(&format!(
+                        "Gemini Desktop автопатч ({}): {err}",
+                        crate::utils::mask_path(&dir.to_string_lossy())
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// Configures Gemini Desktop (Electron app) to route its traffic through the
@@ -1161,6 +1286,7 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
                 push_name("Antigravity.exe");
             }
             PaidApp::AntigravityCli | PaidApp::AntigravityVscode => push_name("agy.exe"),
+            PaidApp::AntigravityCliWsl => {}
             PaidApp::ClaudeCode | PaidApp::ClaudeDesktop => push_name("claude.exe"),
             PaidApp::CodexCli => {
                 for name in CODEX_NETWORK_EXES {
@@ -1230,6 +1356,7 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
                     "if ($procs | Where-Object {{ $_.Name -ieq 'Gemini.exe' }}) {{ Write-Output {id} }}"
                 )
             }
+            PaidApp::AntigravityCliWsl => continue,
         };
         checks.push(check);
     }
@@ -1274,7 +1401,7 @@ fn close_gemini_desktop() {
 }
 
 pub fn running_for(apps: &[PaidApp]) -> Result<Vec<&'static str>, String> {
-    if apps.is_empty() {
+    if apps.iter().all(|app| *app == PaidApp::AntigravityCliWsl) {
         return Ok(Vec::new());
     }
     let ide_exes: Vec<PathBuf> = if apps.contains(&PaidApp::AntigravityIde) {
@@ -2010,7 +2137,7 @@ fn lock_transition() -> Result<fs::File, String> {
     Ok(file)
 }
 
-const POLICY_SCHEMA: u32 = 3;
+const POLICY_SCHEMA: u32 = 4;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PolicyState {
@@ -2027,6 +2154,8 @@ struct PolicyState {
     chatgpt_receipt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     claude_deployments: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_plugin_direct: bool,
 }
 
 fn current_claude_deployments() -> Vec<String> {
@@ -2052,7 +2181,8 @@ impl PolicyState {
     }
 
     fn covers(&self, apps: &[PaidApp]) -> bool {
-        self.schema == POLICY_SCHEMA
+        (3..=POLICY_SCHEMA).contains(&self.schema)
+            && !self.allow_plugin_direct
             && crate::proxy::is_paid_port(self.port)
             && (!apps.contains(&PaidApp::ChatGptDesktop)
                 || (!self.chatgpt_packages.is_empty() && !self.chatgpt_receipt.is_empty()))
@@ -2243,6 +2373,10 @@ impl StrictTargets {
             }
         }
 
+        if apps.contains(&PaidApp::AntigravityCliWsl) && !crate::paid_wsl::has_any_install() {
+            return Err("Не найдена установка Antigravity CLI (WSL)".into());
+        }
+
         if apps.contains(&PaidApp::ClaudeDesktop) {
             let msix_exes = claude_msix_exes_optional()?;
             let installer_roots = claude_desktop_installer_roots();
@@ -2422,6 +2556,7 @@ impl StrictTargets {
             crate::paid_firewall::ChatGptGuard {
                 programs: &self.chatgpt_programs,
                 packages: &families,
+                ipc_port: chatgpt_desktop::cockpit_tools_api_port(),
             },
         );
         let marker = policy_file();
@@ -2469,6 +2604,7 @@ impl StrictTargets {
             chatgpt_packages: self.chatgpt_packages.clone(),
             chatgpt_receipt,
             claude_deployments,
+            allow_plugin_direct: false,
         };
         state.verify(apps)?;
         let state = serde_json::to_string(&state).map_err(|error| error.to_string())?;
@@ -2496,9 +2632,19 @@ fn write_apps(apps: &[PaidApp]) -> Result<(), String> {
     crate::patch_ide::write_atomic(&marker, &encoded).map_err(|error| error.to_string())
 }
 
+fn is_windows_antigravity(app: PaidApp) -> bool {
+    matches!(
+        app,
+        PaidApp::AntigravityDesktop
+            | PaidApp::AntigravityIde
+            | PaidApp::AntigravityCli
+            | PaidApp::AntigravityVscode
+    )
+}
+
 fn antigravity_proxy_scope(apps: &[PaidApp]) -> (bool, bool) {
     (
-        apps.iter().any(|app| app.is_antigravity()),
+        apps.iter().any(|&app| is_windows_antigravity(app)),
         apps.iter().any(|app| matches!(
             app, PaidApp::AntigravityDesktop | PaidApp::AntigravityCli | PaidApp::AntigravityVscode
         )),
@@ -2520,6 +2666,14 @@ fn configure_app_proxies(
         } else {
             crate::endpoint::remove_paid_proxy_env()?;
             restore_antigravity_foreign_proxy()?;
+        }
+    }
+    let wsl_cli = apps.contains(&PaidApp::AntigravityCliWsl);
+    if previous.contains(&PaidApp::AntigravityCliWsl) != wsl_cli || (refresh && wsl_cli) {
+        if wsl_cli {
+            crate::paid_wsl::enable_all()?;
+        } else {
+            crate::paid_wsl::disable_all()?;
         }
     }
     let claude_code = apps.contains(&PaidApp::ClaudeCode);
@@ -2657,6 +2811,9 @@ fn ensure_antigravity_patched_with(
             }
         }
     }
+    if apps.contains(&PaidApp::AntigravityCliWsl) {
+        crate::paid_wsl::ensure_patched()?;
+    }
     Ok(())
 }
 
@@ -2760,8 +2917,8 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
         }
     }
 
-    let was_ag = previous.iter().any(|app| app.is_antigravity());
-    let want_ag = desired.iter().any(|app| app.is_antigravity());
+    let was_ag = previous.iter().any(|&app| is_windows_antigravity(app));
+    let want_ag = desired.iter().any(|&app| is_windows_antigravity(app));
     if !desired.is_empty()
         && (crate::background::relay_is_outdated()
             || (!was_ag && want_ag)
@@ -3114,9 +3271,141 @@ pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>),
     Ok((restarted, remaining))
 }
 
+const ANTIGRAVITY_WSL_DISTRO_ENV: &str = "ANTIGRAVITY_WSL_DISTRO";
+
+fn parse_wsl_state_distro(json: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(json).ok()?;
+    let distro = parsed.get("distro")?.as_str()?.trim();
+    (!distro.is_empty()).then(|| distro.to_string())
+}
+
+fn remove_wsl_state_at(path: &Path) -> Result<bool, String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
+fn antigravity_desktop_wsl_state_path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("Antigravity")
+            .join("wsl_state.json"),
+    )
+}
+
+/// Returns the WSL distro name if Antigravity 2.0 Desktop is configured to run
+/// its language server inside WSL rather than natively on Windows.
+pub fn antigravity_desktop_wsl_distro() -> Option<String> {
+    for candidate in [
+        std::env::var(ANTIGRAVITY_WSL_DISTRO_ENV).ok(),
+        crate::endpoint::current_env_in(ANTIGRAVITY_WSL_DISTRO_ENV, "User"),
+        crate::endpoint::current_env_in(ANTIGRAVITY_WSL_DISTRO_ENV, "Machine"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let path = antigravity_desktop_wsl_state_path()?;
+    let text = fs::read_to_string(path).ok()?;
+    parse_wsl_state_distro(&text)
+}
+
+fn find_antigravity_desktop_exe() -> Option<PathBuf> {
+    for (_, image, path_opt, _) in crate::stale_env::running_processes_with_env() {
+        let Some(path) = path_opt else {
+            continue;
+        };
+        if image.eq_ignore_ascii_case("Antigravity.exe")
+            && path.parent().is_some_and(|root| crate::install_label(root) == "Antigravity 2.0")
+            && path.is_file()
+        {
+            return Some(path);
+        }
+    }
+    crate::find_all_installs()
+        .into_iter()
+        .filter(|root| crate::install_label(root) == "Antigravity 2.0")
+        .map(|root| root.join("Antigravity.exe"))
+        .find(|exe| exe.is_file())
+}
+
+/// Clears Antigravity 2.0 Desktop's persisted WSL backend choice and relaunches
+/// Antigravity in normal Windows mode so Windows FREE/PAID routing applies.
+pub fn switch_antigravity_desktop_to_windows() -> Result<Option<String>, String> {
+    let prev = antigravity_desktop_wsl_distro();
+    if let Some(state_path) = antigravity_desktop_wsl_state_path() {
+        remove_wsl_state_at(&state_path)?;
+    }
+    if crate::endpoint::current_env_in(ANTIGRAVITY_WSL_DISTRO_ENV, "User").is_some() {
+        let _ = crate::endpoint::set_user_env(ANTIGRAVITY_WSL_DISTRO_ENV, None);
+    }
+
+    if let Some(exe) = find_antigravity_desktop_exe() {
+        crate::patch_binary::quit_app(&exe);
+        let root = exe.parent().unwrap_or(Path::new("."));
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            let still_open = crate::stale_env::running_processes_with_env()
+                .into_iter()
+                .any(|(_, _, p, _)| p.as_deref().is_some_and(|p| p.starts_with(root)));
+            if !still_open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if crate::paid::is_app_active(PaidApp::AntigravityDesktop) {
+            let port = crate::proxy::paid_port();
+            let _ = preflight_sync(port);
+            let _ = crate::endpoint::ensure_paid_proxy_env(&crate::proxy::url_at(port));
+            let _ = ensure_antigravity_patched(&[PaidApp::AntigravityDesktop]);
+        }
+        crate::patch_binary::launch_app(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    }
+
+    Ok(prev)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_cli_does_not_claim_windows_antigravity_proxy_scope() {
+        assert_eq!(antigravity_proxy_scope(&[PaidApp::AntigravityCliWsl]), (false, false));
+        assert!(!is_windows_antigravity(PaidApp::AntigravityCliWsl));
+        assert!(PaidApp::AntigravityCliWsl.is_antigravity());
+    }
+
+    #[test]
+    fn parse_and_remove_desktop_wsl_state() {
+        assert_eq!(
+            parse_wsl_state_distro(r#"{"distro":"Ubuntu"}"#).as_deref(),
+            Some("Ubuntu")
+        );
+        assert_eq!(
+            parse_wsl_state_distro(r#"{"distro":"  Ubuntu-24.04  "}"#).as_deref(),
+            Some("Ubuntu-24.04")
+        );
+        assert_eq!(parse_wsl_state_distro(r#"{"distro":""}"#), None);
+        assert_eq!(parse_wsl_state_distro(r#"{"distro":"   "}"#), None);
+        assert_eq!(parse_wsl_state_distro(r#"{}"#), None);
+        assert_eq!(parse_wsl_state_distro("not json"), None);
+
+        let dir = std::env::temp_dir().join(format!("aiu-wsl-state-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("wsl_state.json");
+        fs::write(&file, r#"{"distro":"Ubuntu"}"#).unwrap();
+        assert_eq!(remove_wsl_state_at(&file), Ok(true));
+        assert!(!file.exists());
+        assert_eq!(remove_wsl_state_at(&file), Ok(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn elevated_worker_rejects_a_different_windows_account() {
@@ -3703,11 +3992,24 @@ public static class Program {{
             chatgpt_packages: Vec::new(),
             chatgpt_receipt: String::new(),
             claude_deployments: Vec::new(),
+            allow_plugin_direct: false,
         };
         assert!(!legacy_policy.covers(&[PaidApp::CodexCli]));
+        let schema3_policy = PolicyState {
+            schema: 3,
+            ..legacy_policy
+        };
+        assert!(schema3_policy.covers(&[PaidApp::CodexCli]));
+        let relaxed_policy = PolicyState {
+            schema: POLICY_SCHEMA,
+            allow_plugin_direct: true,
+            ..schema3_policy
+        };
+        assert!(!relaxed_policy.covers(&[PaidApp::CodexCli]));
         let current_policy = PolicyState {
             schema: POLICY_SCHEMA,
-            ..legacy_policy
+            allow_plugin_direct: false,
+            ..relaxed_policy
         };
         assert!(current_policy.covers(&[PaidApp::CodexCli]));
     }
@@ -4182,5 +4484,73 @@ public static class Program {{
         );
         assert_eq!(kept, vec![PaidApp::CodexCli]);
         assert_eq!(targets.programs, vec![PathBuf::from(r"C:\Apps\codex.exe")]);
+    }
+
+    #[test]
+    fn patch_gemini_main_bytes_sets_process_proxy_env_and_restores_original() {
+        let original = b"console.log('gemini');\n";
+        let patched = patch_gemini_main_bytes(original, true).unwrap();
+        let patched_str = std::str::from_utf8(&patched).unwrap();
+        assert!(patched_str.starts_with(GEMINI_BOOTSTRAP_START));
+        assert!(patched_str.contains("process.env.HTTPS_PROXY = proxy;"));
+        assert!(patched_str.contains("process.env.NO_PROXY = 'localhost,127.0.0.1,::1';"));
+        assert!(patched_str.contains("isGoogleAuthHost"));
+        assert!(patched_str.contains("accounts.google."));
+        assert!(patched_str.contains("lastInternalUrl"));
+        assert!(patched_str.contains("isCountryGoogleAuthUrl"));
+        assert!(patched_str.contains("will-redirect"));
+
+        let restored = patch_gemini_main_bytes(&patched, false).unwrap();
+        assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn gemini_asar_has_current_bootstrap_detects_patched_and_plain_asar() {
+        let dir = std::env::temp_dir().join(format!("ag_gemini_asar_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asar = dir.join("app.asar");
+
+        let main_js = br#"console.log("hello");"#;
+        let tree = serde_json::json!({
+            "files": {
+                "src": {
+                    "files": {
+                        "main.js": {
+                            "size": main_js.len(),
+                            "offset": "0"
+                        }
+                    }
+                }
+            }
+        });
+        let json_bytes = serde_json::to_vec(&tree).unwrap();
+        let pad = (4 - (json_bytes.len() % 4)) % 4;
+        let padded_len = json_bytes.len() + pad;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&((8 + padded_len) as u32).to_le_bytes());
+        raw.extend_from_slice(&((padded_len + 4) as u32).to_le_bytes());
+        raw.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&json_bytes);
+        raw.resize(raw.len() + pad, 0);
+        raw.extend_from_slice(main_js);
+        fs::write(&asar, &raw).unwrap();
+
+        assert!(!gemini_asar_has_current_bootstrap(&asar));
+
+        crate::asar::rewrite_asar_entry(&asar, "src/main.js", |bytes| {
+            patch_gemini_main_bytes(bytes, true)
+        })
+        .unwrap();
+        assert!(gemini_asar_has_current_bootstrap(&asar));
+
+        crate::asar::rewrite_asar_entry(&asar, "src/main.js", |bytes| {
+            patch_gemini_main_bytes(bytes, false)
+        })
+        .unwrap();
+        assert!(!gemini_asar_has_current_bootstrap(&asar));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

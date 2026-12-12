@@ -27,6 +27,12 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 const SUBLAYER: GUID = GUID::from_u128(0xb6a70f2c_6585_47d5_96cd_eae6d3941303);
 const LOOPBACK: u32 = u32::from_be_bytes([127, 0, 0, 1]);
+// RFC 1918 private IPv4 ranges allowed for corporate MCP / LAN / OpenVPN endpoints.
+const PRIVATE_IPV4_SUBNETS: [(u32, u32); 3] = [
+    (u32::from_be_bytes([10, 0, 0, 0]), 0xFF00_0000),
+    (u32::from_be_bytes([172, 16, 0, 0]), 0xFFF0_0000),
+    (u32::from_be_bytes([192, 168, 0, 0]), 0xFFFF_0000),
+];
 // FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME from fwpmu.h; not exported in windows-sys 0.61.
 const FAMILY_NAME: GUID = GUID::from_u128(0x81bc78fb_f28d_4886_a604_6acc261f261b);
 const MAX_GUARD_FILTERS: u32 = 65_536;
@@ -440,9 +446,34 @@ impl Engine {
         port: u16,
         ipc_port: Option<u16>,
         allow_loopback_ports: bool,
+        allow_private_lan: bool,
     ) -> Result<(), String> {
         // Independent blocks express the inverse of one allowed tuple. No
         // permit filter overrides a different policy (for example, a VPN kill switch).
+        if allow_private_lan {
+            let tcp = condition(
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_MATCH_EQUAL,
+                FWP_UINT8,
+                FWP_CONDITION_VALUE0_0 { uint8: 6 },
+            );
+            for (addr, mask) in PRIVATE_IPV4_SUBNETS {
+                let mut addr_mask = FWP_V4_ADDR_AND_MASK { addr, mask };
+                let lan = condition(
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_V4_ADDR_MASK,
+                    FWP_CONDITION_VALUE0_0 {
+                        v4AddrMask: &mut addr_mask,
+                    },
+                );
+                self.filter(
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    &mut [identity, tcp, lan],
+                    FWP_ACTION_PERMIT,
+                )?;
+            }
+        }
         let remote = condition(
             FWPM_CONDITION_IP_REMOTE_ADDRESS,
             FWP_MATCH_NOT_EQUAL,
@@ -577,13 +608,19 @@ impl Engine {
         name: &str,
         field: FamilyField,
         port: u16,
+        ipc_port: Option<u16>,
     ) -> Result<(), String> {
         Self::with_family_conditions(name, field, |identity| {
-            self.allow_only_proxy(identity, port, None, false)
+            self.allow_only_proxy(identity, port, ipc_port, false, false)
         })
     }
 
-    fn allow_service_sid(&self, sid: &str, port: u16) -> Result<(), String> {
+    fn allow_service_sid(
+        &self,
+        sid: &str,
+        port: u16,
+        ipc_port: Option<u16>,
+    ) -> Result<(), String> {
         let parts: Vec<_> = sid
             .strip_prefix("S-1-5-80-")
             .unwrap_or("")
@@ -607,7 +644,8 @@ impl Engine {
                 FWP_CONDITION_VALUE0_0 { sd: &mut blob },
             ),
             port,
-            None,
+            ipc_port,
+            false,
             false,
         )
     }
@@ -792,6 +830,7 @@ pub(super) struct DesktopExtraProxy<'a> {
 pub(super) struct ChatGptGuard<'a> {
     pub programs: &'a [PathBuf],
     pub packages: &'a [&'a str],
+    pub ipc_port: Option<u16>,
 }
 
 fn valid_family(name: &str) -> bool {
@@ -1147,23 +1186,25 @@ pub(super) fn install(
             guard.add_sublayer()?;
             for name in targets.packages {
                 if let Some(field) = family_field {
-                    guard.allow_package_family(name, field, port)?;
+                    guard.allow_package_family(name, field, port, targets.ipc_port)?;
                 }
                 guard.allow_only_proxy(
                     PackageSid::from_name(name)?.condition(),
                     port,
-                    None,
+                    targets.ipc_port,
+                    false,
                     false,
                 )?;
             }
             for sid in &services {
-                guard.allow_service_sid(sid, port)?;
+                guard.allow_service_sid(sid, port, targets.ipc_port)?;
             }
             for path in targets.programs {
                 guard.allow_only_proxy(
                     AppId::from_path(path)?.condition(FWP_MATCH_EQUAL),
                     port,
-                    None,
+                    targets.ipc_port,
+                    false,
                     false,
                 )?;
             }
@@ -1178,12 +1219,13 @@ pub(super) fn install(
                 port,
                 *second_port,
                 *allow_loopback,
+                true,
             )?;
         }
 
         for package in packages {
             let sid = PackageSid::from_name(package)?;
-            engine.allow_only_proxy(sid.condition(), port, None, false)?;
+            engine.allow_only_proxy(sid.condition(), port, None, false, true)?;
         }
 
         engine.reserve_listener(&relay_owners, port)?;
@@ -1256,6 +1298,18 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::time::Duration;
+
+    #[test]
+    fn private_ipv4_subnets_cover_rfc1918() {
+        assert_eq!(
+            PRIVATE_IPV4_SUBNETS,
+            [
+                (0x0A00_0000, 0xFF00_0000),
+                (0xAC10_0000, 0xFFF0_0000),
+                (0xC0A8_0000, 0xFFFF_0000),
+            ]
+        );
+    }
 
     struct Fixture(GUID);
 
@@ -1387,7 +1441,7 @@ mod tests {
         engine
             .transaction(|| {
                 engine.add_sublayer()?;
-                engine.allow_package_family(&family, engine.family_field()?, allowed_port)
+                engine.allow_package_family(&family, engine.family_field()?, allowed_port, None)
             })
             .unwrap();
         assert_eq!(probe(allowed_port), Some(0));
@@ -1442,9 +1496,10 @@ mod tests {
                     allowed_addr.port(),
                     Some(ipc_addr.port()),
                     false,
+                    false,
                 )?;
                 let sid = PackageSid::from_name("AIUnlocker.Test_0000000000000")?;
-                engine.allow_only_proxy(sid.condition(), allowed_addr.port(), None, false)?;
+                engine.allow_only_proxy(sid.condition(), allowed_addr.port(), None, false, false)?;
                 engine.reserve_listener(&[own], allowed_addr.port())
             })
             .unwrap();

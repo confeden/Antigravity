@@ -56,6 +56,8 @@ pub enum Action {
     GoogleOne,
     /// Repair PAID Antigravity configuration and restart stale Antigravity windows.
     FixPaidRestart,
+    /// Switch Antigravity 2.0 Desktop from WSL backend back to Windows and relaunch it.
+    SwitchDesktopFromWsl,
 }
 
 impl Action {
@@ -67,6 +69,7 @@ impl Action {
             Action::Verify => "Пройти верификацию в браузере",
             Action::GoogleOne => GOOGLE_ONE_LABEL,
             Action::FixPaidRestart => "Исправить и перезапустить",
+            Action::SwitchDesktopFromWsl => "Переключить на Windows",
         }
     }
 }
@@ -163,6 +166,10 @@ pub struct Facts {
     pub paid_restart_needed: Vec<String>,
     /// Newest direct-dial socket block (WFP error 10013) while PAID is active.
     pub direct_blocked_10013: Option<Duration>,
+    /// Newest third-party local endpoint/unlocker error on port 8047.
+    pub third_party_8047: Option<Duration>,
+    /// WSL distro name if Antigravity 2.0 Desktop is configured to run its server in WSL.
+    pub desktop_wsl_distro: Option<String>,
 }
 
 /// One 401 can be a token refreshed a moment late; a credential Google stopped
@@ -287,6 +294,8 @@ impl Facts {
             paid_antigravity,
             paid_restart_needed: s.paid_restart_needed.clone(),
             direct_blocked_10013: gate.direct_blocked_10013.map(|d| aged(d.ago)),
+            third_party_8047: gate.third_party_8047.map(|d| aged(d.ago)),
+            desktop_wsl_distro: s.desktop_wsl_distro.clone(),
         }
     }
 }
@@ -599,6 +608,24 @@ pub fn headline(f: &Facts) -> Headline {
         };
     }
 
+    if let Some(ago) = f
+        .third_party_8047
+        .filter(|ago| *ago <= crate::gate::RECENT && unanswered(*ago))
+    {
+        return Headline {
+            tone: Tone::Action,
+            title: "Обнаружен сторонний анлокер (порт 8047)".into(),
+            detail: format!(
+                "Antigravity пытается подключаться через сторонний локальный шлюз 127.0.0.1:8047 \
+                 (например, Antigravity Client) ({}) — некоторые сторонние программы ломают доступ к \
+                 Antigravity. Чтобы AI Unlocker заработал, полностью удалите сторонние анлокеры и клиенты, \
+                 скачайте и установите последнюю версию Antigravity и повторите попытку.",
+                ago_text(ago)
+            ),
+            action: None,
+        };
+    }
+
     // The bypass needs an administrator to install and to repair. Asked for
     // only when there is something it would install or repair.
     let service_broken = f.bypass_on && (!f.relay_running || f.relay_outdated || !f.rules);
@@ -689,6 +716,19 @@ pub fn headline(f: &Facts) -> Headline {
                 }
             }
             None => {}
+        }
+    }
+
+    if f.bypass_on {
+        if let Some(distro) = &f.desktop_wsl_distro {
+            return Headline {
+                tone: Tone::Action,
+                title: format!("Antigravity работает в WSL ({distro})"),
+                detail: format!(
+                    "Antigravity 2.0 запускает сервер внутри WSL ({distro}), поэтому Windows-обход и режим PAID его не видят — трафик идёт мимо. Нажмите кнопку ниже, чтобы переключить Antigravity на обычный режим Windows и перезапустить его."
+                ),
+                action: Some(Action::SwitchDesktopFromWsl),
+            };
         }
     }
 
@@ -784,6 +824,20 @@ pub fn headline(f: &Facts) -> Headline {
             return blocked(b, &f.relay_exe);
         }
         let (ago, lines) = f.refusal.unwrap_or_default();
+        if f.paid_antigravity
+            && ago <= FIXING_FOR
+            && f.answered.as_ref().is_none_or(|a| a.bypassed)
+        {
+            return Headline {
+                tone: Tone::Action,
+                title: "Antigravity обратился мимо PAID".into(),
+                detail: format!(
+                    "Отказ по региону — {}, но трафик не попал в прокси PAID. Отключите сторонний VPN (если включён) и нажмите кнопку ниже, чтобы синхронизировать настройки и перезапустить Antigravity.",
+                    ago_text(ago)
+                ),
+                action: Some(Action::FixPaidRestart),
+            };
+        }
         let via_free = f.answered.as_ref().is_some_and(Answered::via_free);
         let suggest_free = !via_free && !f.free_active && !f.paid_antigravity;
         let free_hint = if suggest_free {
@@ -1548,6 +1602,7 @@ mod tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         s.installs.push(crate::ops::InstallRow {
@@ -1759,6 +1814,7 @@ mod tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let now = crate::gate::now_unix();
@@ -1834,5 +1890,54 @@ mod tests {
             "Соединение Antigravity заблокировано без PAID (10013)"
         );
         assert_eq!(h_10013.action, Some(Action::FixPaidRestart));
+
+        let mut f_8047 = Facts {
+            third_party_8047: Some(secs(25)),
+            ..working()
+        };
+        let h_8047 = headline(&f_8047);
+        assert_eq!(h_8047.tone, Tone::Action);
+        assert_eq!(h_8047.title, "Обнаружен сторонний анлокер (порт 8047)");
+        assert!(h_8047.detail.contains("127.0.0.1:8047"));
+        assert!(h_8047.detail.contains("удалите сторонние анлокеры"));
+
+        f_8047.answer = Some(secs(10));
+        assert_ne!(
+            headline(&f_8047).title,
+            "Обнаружен сторонний анлокер (порт 8047)"
+        );
+
+        let wsl_on = Facts {
+            bypass_on: true,
+            desktop_wsl_distro: Some("Ubuntu".into()),
+            ..working()
+        };
+        let h_wsl = headline(&wsl_on);
+        assert_eq!(h_wsl.tone, Tone::Action);
+        assert_eq!(h_wsl.title, "Antigravity работает в WSL (Ubuntu)");
+        assert_eq!(h_wsl.action, Some(Action::SwitchDesktopFromWsl));
+
+        let wsl_off = Facts {
+            bypass_on: false,
+            desktop_wsl_distro: Some("Ubuntu".into()),
+            ..working()
+        };
+        assert_ne!(
+            headline(&wsl_off).title,
+            "Antigravity работает в WSL (Ubuntu)"
+        );
+
+        let paid_bypass = Facts {
+            paid_antigravity: true,
+            refusal: Some((secs(20), 2)),
+            answer: None,
+            answered: None,
+            ..working()
+        };
+        let h_paid_bypass = headline(&paid_bypass);
+        assert_eq!(h_paid_bypass.tone, Tone::Action);
+        assert_eq!(h_paid_bypass.title, "Antigravity обратился мимо PAID");
+        assert_eq!(h_paid_bypass.action, Some(Action::FixPaidRestart));
+        assert!(!h_paid_bypass.detail.contains("FREE"));
     }
 }

@@ -22,6 +22,15 @@ fn storefront_url_with_code(code: &str) -> String {
     format!("{STOREFRONT_BASE_URL}#code={code}")
 }
 
+fn should_rotate_device(
+    reason: Option<crate::paid::LicenseReason>,
+    has_device: bool,
+    file_exists: bool,
+) -> bool {
+    reason == Some(crate::paid::LicenseReason::AuthorizationRequired)
+        || (!has_device && file_exists)
+}
+
 fn registration_note(open_store: bool) -> &'static str {
     if open_store {
         "Витрина открыта в браузере."
@@ -187,8 +196,21 @@ impl PaidActivation {
         if self.busy() {
             return;
         }
-        match crate::paid::Device::load_or_create() {
+        let rotate = should_rotate_device(
+            self.license.reason,
+            self.device.is_some(),
+            crate::paid::Device::exists(),
+        );
+        let res = if rotate {
+            crate::paid::Device::rotate()
+        } else {
+            crate::paid::Device::load_or_create()
+        };
+        match res {
             Ok(device) => {
+                if rotate {
+                    self.license = crate::paid::License::default();
+                }
                 self.device = Some(device);
                 self.note = None;
                 self.awaiting_issue_until = Some(Instant::now() + AWAITING_ISSUE_WINDOW);
@@ -256,8 +278,10 @@ impl PaidActivation {
             .collect();
         let (inspect_apps, enable_mode) = if !added.is_empty() {
             (added, true)
-        } else {
+        } else if !removed.is_empty() {
             (removed, false)
+        } else {
+            (Vec::new(), !desired.is_empty())
         };
         self.pending_transition = Some(Transition {
             desired,
@@ -279,8 +303,21 @@ impl PaidActivation {
                 return;
             }
         };
-        match crate::paid::Device::load_or_create() {
+        let rotate = should_rotate_device(
+            self.license.reason,
+            self.device.is_some(),
+            crate::paid::Device::exists(),
+        );
+        let res = if rotate {
+            crate::paid::Device::rotate()
+        } else {
+            crate::paid::Device::load_or_create()
+        };
+        match res {
             Ok(device) => {
+                if rotate {
+                    self.license = crate::paid::License::default();
+                }
                 self.device = Some(device);
                 self.pending_pin = Some(pin);
                 self.launch(Action::ConnectPin, ctx);
@@ -844,5 +881,16 @@ mod tests {
         assert_eq!(note, "Устройство зарегистрировано.");
         assert_eq!(registration_note(true), "Витрина открыта в браузере.");
         assert!(!registration_note(true).contains(code));
+    }
+
+    #[test]
+    fn should_rotate_device_only_on_auth_required_or_unreadable_file() {
+        use crate::paid::LicenseReason;
+        assert!(should_rotate_device(Some(LicenseReason::AuthorizationRequired), true, true));
+        assert!(should_rotate_device(None, false, true));
+        assert!(!should_rotate_device(None, false, false));
+        assert!(!should_rotate_device(None, true, true));
+        assert!(!should_rotate_device(Some(LicenseReason::DeviceLimit), true, true));
+        assert!(!should_rotate_device(Some(LicenseReason::Expired), true, true));
     }
 }

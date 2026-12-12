@@ -52,6 +52,11 @@ const REGION_400: &str = "user location is not supported";
 /// refusal: the same word is repeated in the `API Error:` line after it.
 const REGION_403: &str = "\"reason\": \"unsupported_location\"";
 
+/// `aicode_fallback.go` (`fetch_config`) returns 403 PERMISSION_DENIED with
+/// "Your location is not eligible for this service at this time" when
+/// Antigravity contacts Google outside the bypass (e.g. via WSL backend).
+const REGION_403_AICODE: &str = "your location is not eligible for this service";
+
 const INDIVIDUAL_ACCOUNT: &[u8] =
     b"your current account is not eligible for gemini code assist for individuals";
 const ACCOUNT_LOCATION: &[u8] = b"not currently available in your location";
@@ -188,6 +193,9 @@ pub struct Tally {
     /// Direct socket attempts blocked by Windows WFP (error 10013 / WSAEACCES).
     pub direct_blocked_10013: usize,
     pub direct_blocked_ago: Option<Duration>,
+    /// Antigravity tried to reach a third-party local endpoint on port 8047.
+    pub third_party_8047: usize,
+    pub third_party_8047_ago: Option<Duration>,
 }
 
 impl Tally {
@@ -197,6 +205,7 @@ impl Tally {
             && self.answers == 0
             && self.drops == 0
             && self.direct_blocked_10013 == 0
+            && self.third_party_8047 == 0
     }
 
     fn add(&mut self, other: Tally) {
@@ -204,6 +213,7 @@ impl Tally {
         self.answers += other.answers;
         self.drops += other.drops;
         self.direct_blocked_10013 += other.direct_blocked_10013;
+        self.third_party_8047 += other.third_party_8047;
         if other.dropped_ago.is_some()
             && newer(self.dropped_ago, other.dropped_ago) == other.dropped_ago
         {
@@ -213,6 +223,7 @@ impl Tally {
         }
         self.dropped_ago = newer(self.dropped_ago, other.dropped_ago);
         self.direct_blocked_ago = newer(self.direct_blocked_ago, other.direct_blocked_ago);
+        self.third_party_8047_ago = newer(self.third_party_8047_ago, other.third_party_8047_ago);
         // The host goes with whichever event is newer - an unplaceable one
         // (no age) never displaces a placed one.
         if other.refused_ago.is_some()
@@ -359,7 +370,8 @@ fn tally(
         let answered = is_answer(line);
         let dropped = is_stream_drop(line);
         let direct_blocked = is_direct_blocked_10013(line);
-        if refusals == 0 && !answered && !dropped && !direct_blocked {
+        let third_party_8047 = is_third_party_8047(line);
+        if refusals == 0 && !answered && !dropped && !direct_blocked && !third_party_8047 {
             continue;
         }
         let ago = now.and_then(|now| {
@@ -399,6 +411,13 @@ fn tally(
                 ..Tally::default()
             });
         }
+        if third_party_8047 {
+            out.add(Tally {
+                third_party_8047: 1,
+                third_party_8047_ago: ago,
+                ..Tally::default()
+            });
+        }
     }
     out
 }
@@ -433,6 +452,24 @@ fn is_direct_blocked_10013(line: &[u8]) -> bool {
         && MARKERS_10013
             .iter()
             .any(|needle| contains_ci(line, needle.as_bytes()))
+}
+
+/// Whether a line shows Antigravity calling a third-party local endpoint on
+/// port 8047 (leftover proxy/unlocker breaking CloudCode/Antigravity).
+fn is_third_party_8047(line: &[u8]) -> bool {
+    if contains_ci(line, b"proxyconnect") {
+        return false;
+    }
+    let port_8047 = contains_ci(line, b"127.0.0.1:8047") || contains_ci(line, b"localhost:8047");
+    port_8047
+        && (contains_ci(line, b"v1internal")
+            || contains_ci(line, b"dial tcp ")
+            || contains_ci(line, b"connectex:")
+            || contains_ci(line, b"loadcodeassist")
+            || contains_ci(line, b"streamgeneratecontent")
+            || contains_ci(line, b"fetchavailablemodels")
+            || contains_ci(line, b"onboarduser")
+            || contains_ci(line, b"actively refused"))
 }
 
 /// Whether a line is one failed generation attempt the connection died under.
@@ -472,7 +509,7 @@ fn is_account_location_error(line: &[u8]) -> bool {
 /// because the log is a stream of glog lines that a partial last line may cut
 /// anywhere, and a UTF-8 boundary is not something worth failing on.
 fn count_refusals(buf: &[u8]) -> usize {
-    [REGION_400, REGION_403]
+    [REGION_400, REGION_403, REGION_403_AICODE]
         .iter()
         .map(|n| count_needle(buf, n.as_bytes()))
         .sum()
@@ -681,6 +718,8 @@ pub struct History {
     pub server_errors: Option<Sighting>,
     /// Direct socket blocked locally by Windows WFP (error 10013) inside `recent`.
     pub direct_blocked_10013: Option<Sighting>,
+    /// Third-party local endpoint/proxy on port 8047 inside `recent`.
+    pub third_party_8047: Option<Sighting>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -768,6 +807,7 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
             let account_location = is_account_location_error(line.as_bytes());
             let direct_blocked = is_direct_blocked_10013(line.as_bytes());
+            let third_party_8047 = is_third_party_8047(line.as_bytes());
             if refusals == 0
                 && !answered
                 && !dropped
@@ -776,6 +816,7 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
                 && !unauthorized
                 && !account_location
                 && !direct_blocked
+                && !third_party_8047
             {
                 continue;
             }
@@ -836,6 +877,9 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             }
             if direct_blocked && ago <= recent {
                 bump(&mut out.direct_blocked_10013, ago, 1);
+            }
+            if third_party_8047 && ago <= recent {
+                bump(&mut out.third_party_8047, ago, 1);
             }
         }
         if let Some(v) = newest_verification(&text, now, horizon) {
@@ -1305,6 +1349,12 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             "the status alone is not the region gate"
         );
         assert_eq!(count_refusals(b""), 0);
+    }
+
+    #[test]
+    fn counts_aicode_fallback_403_region_refusal() {
+        let line = b"ERROR: logging before google.Init: W1212 00:30:49.893998    1528 aicode_fallback.go:117] AICode request for fetch_config failed (failed to make AI Code FetchConfig request: PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time)";
+        assert_eq!(count_refusals(line), 1);
     }
 
     #[test]
@@ -1917,5 +1967,19 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert!(is_direct_blocked_10013(en));
         assert!(is_direct_blocked_10013(ru));
         assert!(!is_direct_blocked_10013(via_proxy));
+    }
+
+    #[test]
+    fn third_party_8047_is_detected_without_proxyconnect() {
+        let refused = br#"failed to get load code assist response: Post "http://127.0.0.1:8047/v1internal/v1internal:loadCodeAssist": dial tcp 127.0.0.1:8047: connectex: No connection could be made because the target machine actively refused it."#;
+        let localhost_v1 = br#"Post "http://localhost:8047/v1internal:streamGenerateContent": EOF"#;
+        let fetch_models = br#"Post "http://127.0.0.1:8047/fetchAvailableModels": EOF"#;
+        let via_proxy = br#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": proxyconnect tcp: dial tcp 127.0.0.1:8047: connectex: No connection could be made because the target machine actively refused it."#;
+        let ours = br#"Post "https://oauth2.googleapis.com/token": proxyconnect tcp: dial tcp 127.0.0.1:53129: connectex: No connection could be made because the target machine actively refused it."#;
+        assert!(is_third_party_8047(refused));
+        assert!(is_third_party_8047(localhost_v1));
+        assert!(is_third_party_8047(fetch_models));
+        assert!(!is_third_party_8047(via_proxy));
+        assert!(!is_third_party_8047(ours));
     }
 }

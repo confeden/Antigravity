@@ -18,8 +18,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod asar;
-#[cfg(test)]
-mod auth;
 mod background;
 mod canary;
 mod dns;
@@ -64,6 +62,7 @@ mod paid_firewall;
 mod paid_ide_hub;
 #[cfg(windows)]
 mod paid_windows;
+mod paid_wsl;
 mod patch_binary;
 mod patch_ide;
 mod portable_log;
@@ -130,7 +129,10 @@ fn is_install_root(path: &Path) -> bool {
     // `is_file`, not `exists`: `%LOCALAPPDATA%\agy` is the CLI's *directory*, and
     // an `exists()` check there made the parent-walk treat `%LOCALAPPDATA%` itself
     // as an install root. A launcher/CLI is always a file.
-    if path.join("agy.exe").is_file() || path.join("agy").is_file() {
+    if path.join("agy.exe").is_file()
+        || path.join("agy").is_file()
+        || path.join(".agy-agunlocker-original").is_file()
+    {
         return true;
     }
     if path.join("Antigravity.exe").is_file()
@@ -629,6 +631,12 @@ fn is_gemini_bin(install: &Path) -> bool {
 }
 
 pub fn install_label(install: &Path) -> &'static str {
+    #[cfg(windows)]
+    if paid_wsl::is_wsl_path(install)
+        && (install.join("agy").is_file() || install.join(".agy-agunlocker-original").is_file())
+    {
+        return "Antigravity CLI (WSL)";
+    }
     if is_gemini_bin(install) && vscode_extension_installed() {
         "Antigravity для VS Code"
     } else if install.join("agy.exe").is_file() || install.join("agy").is_file() {
@@ -669,6 +677,9 @@ fn main() {
     unix_update::finish_if_requested();
     #[cfg(windows)]
     if let Some(mode) = env::args_os().nth(1) {
+        if mode == paid_wsl::WSL_BRIDGE_FLAG {
+            std::process::exit(paid_wsl::run_bridge());
+        }
         if mode == paid_windows::CHATGPT_LAUNCH_FLAG {
             if let Err(error) = paid_windows::launch_chatgpt_desktop(env::args().nth(2).as_deref()) {
                 dns_forwarder::log_proxy(&error);

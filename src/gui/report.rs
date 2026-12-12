@@ -117,6 +117,14 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
             u.count
         );
     }
+    if let Some(t) = &view.third_party_8047 {
+        let _ = writeln!(
+            out,
+            "Сторонний прокси/анлокер (порт 8047): {}, строк за 10 мин: {}",
+            super::status::ago_text(t.ago),
+            t.count
+        );
+    }
     // When, and on which host - never the link: it carries a one-time token,
     // and the report is made to be sent to someone else.
     if let Some(v) = &view.verify {
@@ -226,6 +234,30 @@ fn status_part(out: &mut String, s: &Status) {
     }
     if let Some(eg) = s.relay_egress {
         let _ = writeln!(out, "Сокеты службы: {:?}", eg);
+    }
+    if let Some(distro) = &s.desktop_wsl_distro {
+        let _ = writeln!(
+            out,
+            "Antigravity 2.0 WSL-режим: {distro} (трафик идёт мимо Windows-обхода)"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let active = crate::paid::active_apps();
+        let apps_text = if active.is_empty() {
+            "нет".to_string()
+        } else {
+            active
+                .iter()
+                .map(|app| app.id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "PAID активные приложения: {apps_text} (порт {})",
+            crate::proxy::paid_port()
+        );
     }
 }
 

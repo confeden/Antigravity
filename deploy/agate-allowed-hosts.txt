@@ -4,3 +4,12 @@ www.google.com
 ogads-pa.clients6.google.com
 signaler-pa.clients6.google.com
 geminiweb-pa.clients6.google.com
+accounts.google.ru
+accounts.google.de
+accounts.google.nl
+accounts.google.fi
+accounts.google.fr
+accounts.google.pl
+accounts.google.co.uk
+accounts.google.com.ua
+accounts.google.com.tr

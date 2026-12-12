@@ -140,6 +140,15 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
             bind(&mut command, path, path, true);
         }
     }
+    if app != PaidApp::AntigravityCli && Path::new("/dev/dri").exists() {
+        command.args(["--dev-bind", "/dev/dri", "/dev/dri"]);
+        for sys in ["/sys/dev/char", "/sys/devices", "/sys/class/drm", "/sys/bus/pci"] {
+            let path = Path::new(sys);
+            if path.exists() {
+                bind(&mut command, path, path, true);
+            }
+        }
+    }
     bind(&mut command, &home, &home, false);
     command.arg("--setenv").arg("HOME").arg(&home);
     let cwd = if cwd.starts_with(&home) {
@@ -177,6 +186,13 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
             command.arg("--tmpfs").arg(path);
         }
     }
+    if let Ok(env_conf) = crate::endpoint::environment_d_path() {
+        if let Ok(env_conf) = fs::canonicalize(env_conf) {
+            if env_conf.is_file() && (env_conf.starts_with(&home) || env_conf.starts_with(&cwd)) {
+                bind(&mut command, Path::new("/dev/null"), &env_conf, true);
+            }
+        }
+    }
     bind(&mut command, socket, Path::new(SOCKET), true);
     for key in [
         "DBUS_SESSION_BUS_ADDRESS",
@@ -192,6 +208,7 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
         "GIT_ASKPASS",
         "GTK_USE_PORTAL",
         "TMPDIR",
+        crate::endpoint::PROXY_ENV_VAR,
         "http_proxy",
         "https_proxy",
         "all_proxy",
@@ -499,5 +516,22 @@ with socket.socket(socket.AF_UNIX) as client:
             .success();
         assert!(success);
         echo.join().unwrap();
+    }
+
+    #[test]
+    fn sandbox_command_unsets_free_proxy_var() {
+        let mut session = Session::new().unwrap();
+        let endpoint = session.dir.join("proxy.sock");
+        let cmd = sandbox_command(PaidApp::AntigravityCli, &mut session, &endpoint).unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--unsetenv" && w[1] == crate::endpoint::PROXY_ENV_VAR),
+            "expected --unsetenv {} in bwrap args",
+            crate::endpoint::PROXY_ENV_VAR
+        );
     }
 }

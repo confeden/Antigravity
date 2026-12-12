@@ -668,7 +668,11 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                     Some((Cap::GroupProxy, Err(error))) => Some((colors.bad, error.as_str())),
                     _ if app.main_view.free_cmd_copied => Some((
                         colors.ok,
-                        "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу.",
+                        "Команда скопирована: вставьте и отправьте её в группе Telegram, затем нажмите кнопку в ответе бота — FREE активируется сам.",
+                    )),
+                    _ if !app.main_view.free_manual_activate => Some((
+                        colors.muted,
+                        "Откроется группа Telegram — вставьте команду и нажмите кнопку бота.",
                     )),
                     _ => None,
                 };
@@ -685,8 +689,9 @@ const BOT_CMD_ERROR: &str = "Команду для бота нужно отпр�
 const FREE_CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(800);
 
 fn is_bot_command(text: &str) -> bool {
-    let trimmed = text.trim();
-    trimmed.len() >= 5 && trimmed[..4].eq_ignore_ascii_case("/ag+")
+    let bytes = text.trim().as_bytes();
+    (bytes.len() >= 5 && bytes[..4].eq_ignore_ascii_case(b"/ag+"))
+        || (bytes.len() >= 7 && bytes[..6].eq_ignore_ascii_case(b"/free+"))
 }
 
 fn reject_bot_command_if_present(app: &mut App) -> bool {
@@ -805,10 +810,10 @@ fn free_license_block(
         ui.spacing_mut().item_spacing.x = 6.0;
         if !app.main_view.free_cmd_copied {
             if get_free_button(ui, enabled && app.main_view.saving_proxy.is_none())
-                .on_hover_text("Скопировать команду для бота в буфер обмена")
+                .on_hover_text("Скопировать команду и открыть группу Telegram")
                 .clicked()
             {
-                let command = format!("/ag+{}", crate::hwid::pc_code());
+                let command = format!("/free+{}", crate::hwid::pc_code());
                 if crate::utils::set_clipboard_text(&command) {
                     app.main_view.free_cmd_copied = true;
                     app.main_view.free_clipboard_checked_at = Some(Instant::now());
@@ -820,6 +825,7 @@ fn free_license_block(
                     {
                         app.main_view.proxy_saved = None;
                     }
+                    crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
                 } else {
                     ui.ctx().copy_text(command);
                     app.main_view.free_manual_activate = true;
@@ -830,33 +836,37 @@ fn free_license_block(
                 }
             }
         } else if ui
-            .add_enabled(enabled, egui::Button::new("Отправить команду в ТГ"))
+            .add_enabled(enabled, egui::Button::new("Открыть Telegram"))
             .on_hover_text("Открыть Telegram-группу и отправить скопированную команду боту")
             .clicked()
         {
+            let command = format!("/free+{}", crate::hwid::pc_code());
+            let should_recopy = crate::utils::clipboard_text().as_deref().is_none_or(|clip| {
+                clip.trim() != command && crate::group_key::looks_like_key(clip).is_none()
+            });
+            if should_recopy {
+                let _ = crate::utils::set_clipboard_text(&command);
+            }
             crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
         }
-        let field = egui::TextEdit::singleline(&mut app.group_key_input)
-            .hint_text("вставьте код из ТГ")
-            .desired_width(ui.available_width().max(100.0))
-            .margin(egui::Margin::symmetric(7, 3))
-            .background_color(colors.sunken);
-        let response = ui
-            .add_enabled(enabled, field)
-            .on_hover_text("Вставьте код из Telegram. Правый клик — вставить из буфера");
-        if response.secondary_clicked() && enabled {
-            if let Some(text) = crate::utils::clipboard_text() {
-                app.group_key_input = text.trim().to_string();
+        if app.main_view.free_manual_activate {
+            let field = egui::TextEdit::singleline(&mut app.group_key_input)
+                .hint_text("вставьте код из ТГ")
+                .desired_width(ui.available_width().max(100.0))
+                .margin(egui::Margin::symmetric(7, 3))
+                .background_color(colors.sunken);
+            let response = ui
+                .add_enabled(enabled, field)
+                .on_hover_text("Вставьте код из Telegram. Правый клик — вставить из буфера");
+            if response.secondary_clicked() && enabled {
+                if let Some(text) = crate::utils::clipboard_text() {
+                    app.group_key_input = text.trim().to_string();
+                }
             }
+            reject_bot_command_if_present(app);
+            enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         }
-        if !reject_bot_command_if_present(app)
-            && !app.main_view.free_manual_activate
-            && enabled
-        {
-            let current = app.group_key_input.clone();
-            maybe_auto_activate_free_from_text(app, &current);
-        }
-        enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     });
     if app.main_view.free_manual_activate {
         ui.add_space(3.0);
@@ -868,9 +878,6 @@ fn free_license_block(
             let text = app.group_key_input.trim().to_string();
             submit_group_key(app, text);
         }
-    } else if enter && enabled && !app.group_key_input.trim().is_empty() {
-        let text = app.group_key_input.trim().to_string();
-        submit_group_key(app, text);
     }
 }
 
@@ -1239,6 +1246,7 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
             crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
         }
         Some(Action::FixPaidRestart) => app.worker.send(Cmd::FixPaidRestart),
+        Some(Action::SwitchDesktopFromWsl) => app.worker.send(Cmd::SwitchDesktopFromWsl),
         None => {}
     }
     if copy {
@@ -1560,6 +1568,7 @@ fn paid_app_for_label(label: &str) -> Option<crate::paid::PaidApp> {
         "Antigravity 2.0" => Some(crate::paid::PaidApp::AntigravityDesktop),
         "Antigravity IDE" => Some(crate::paid::PaidApp::AntigravityIde),
         "Antigravity CLI" => Some(crate::paid::PaidApp::AntigravityCli),
+        "Antigravity CLI (WSL)" => Some(crate::paid::PaidApp::AntigravityCliWsl),
         "Antigravity для VS Code" => Some(crate::paid::PaidApp::AntigravityVscode),
         _ => None,
     }
@@ -1675,6 +1684,11 @@ fn integration_row(
                     && widgets::command(ui, widgets::REPAIR, "Пропатчить", false, enabled).clicked()
                 {
                     app.worker.send(Cmd::PatchInstall(path.clone()));
+                }
+            } else if cfg!(windows) && row.label == "Antigravity CLI (WSL)" {
+                #[cfg(windows)]
+                if widgets::command(ui, widgets::REFRESH, "Найти в WSL", false, enabled).clicked() {
+                    app.worker.send(Cmd::ScanWsl);
                 }
             }
             match (&row.path, row.patched) {
@@ -3157,6 +3171,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let mut app = App {
@@ -3258,6 +3273,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let mut app = App {
@@ -3368,6 +3384,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let mut paid_activation = super::super::paid_activation::PaidActivation::default();
@@ -3617,6 +3634,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let main_view = ViewState::default();
@@ -3699,26 +3717,32 @@ mod panel_tests {
             })
         };
 
-        // Initial state: "Получить FREE", no manual "Активировать лицензию" button.
+        // Initial state: "Получить FREE", no code input field or manual button.
         let (out_init, init_texts, _, _) = run_overview(&mut app);
         let init_joined = init_texts.join("\n");
         assert!(bounds_in(&out_init, "Получить FREE").is_some(), "{init_joined}");
-        assert!(bounds_in(&out_init, "Отправить команду в ТГ").is_none(), "{init_joined}");
+        assert!(bounds_in(&out_init, "Открыть Telegram").is_none(), "{init_joined}");
         assert!(bounds_in(&out_init, "Открыть Витрину").is_some(), "{init_joined}");
+        assert!(
+            init_joined.contains("Откроется группа Telegram — вставьте команду и нажмите кнопку бота."),
+            "{init_joined}"
+        );
+        assert!(!init_joined.contains("вставьте код из ТГ"), "{init_joined}");
         assert!(!init_joined.contains("Подключить по коду"), "{init_joined}");
         assert!(!init_joined.contains("Активировать лицензию"), "{init_joined}");
         out_init.drop_without_applying_deltas();
 
-        // After command copy: "Отправить команду в ТГ" and feedback, still no manual button.
+        // After command copy: "Открыть Telegram" and instruction, still no input field or manual button.
         app.main_view.free_cmd_copied = true;
         let (out_copied, copied_texts, copied_bottom, copied_panel_bottom) = run_overview(&mut app);
         let copied_joined = copied_texts.join("\n");
-        let tg_btn = bounds_in(&out_copied, "Отправить команду в ТГ").expect("TG button");
+        let tg_btn = bounds_in(&out_copied, "Открыть Telegram").expect("TG button");
         assert!(bounds_in(&out_copied, "Получить FREE").is_none(), "{copied_joined}");
+        assert!(!copied_joined.contains("вставьте код из ТГ"), "{copied_joined}");
         assert!(!copied_joined.contains("Активировать лицензию"), "{copied_joined}");
         assert!(
             copied_joined.contains(
-                "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу."
+                "Команда скопирована: вставьте и отправьте её в группе Telegram, затем нажмите кнопку в ответе бота — FREE активируется сам."
             ),
             "{copied_joined}"
         );
@@ -3850,6 +3874,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let mut main_view = ViewState::default();
@@ -4005,6 +4030,10 @@ mod panel_tests {
         );
 
         app.group_key_input = "/AG+abcd1234".into();
+        assert!(reject_bot_command_if_present(&mut app));
+        assert!(app.group_key_input.is_empty());
+
+        app.group_key_input = "/free+abcd1234".into();
         assert!(reject_bot_command_if_present(&mut app));
         assert!(app.group_key_input.is_empty());
 

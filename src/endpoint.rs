@@ -497,7 +497,7 @@ fn remove_shell_hooks() {
 
 /// `~/.config/environment.d/ag-unlocker.conf`, honouring `XDG_CONFIG_HOME`.
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn environment_d_path() -> Result<PathBuf, String> {
+pub(crate) fn environment_d_path() -> Result<PathBuf, String> {
     let base = match std::env::var("XDG_CONFIG_HOME") {
         Ok(x) if !x.is_empty() => PathBuf::from(x),
         _ => PathBuf::from(std::env::var("HOME").map_err(|_| "HOME не задан".to_string())?)
@@ -883,7 +883,7 @@ pub(crate) fn set_user_env(name: &str, value: Option<&str>) -> Result<(), String
 }
 
 #[cfg(target_os = "windows")]
-fn current_env_in(name: &str, scope: &str) -> Option<String> {
+pub(crate) fn current_env_in(name: &str, scope: &str) -> Option<String> {
     match scope {
         "User" => win_env::read_user(name),
         "Machine" => win_env::read_machine(name),

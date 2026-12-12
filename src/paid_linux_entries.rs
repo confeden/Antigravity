@@ -213,6 +213,10 @@ fn render_desktop(
                 quoted
                     .split_once('"')
                     .ok_or_else(|| io::Error::other("Некорректный Exec в ярлыке."))?
+            } else if let Some(quoted) = exec.strip_prefix('\'') {
+                quoted
+                    .split_once('\'')
+                    .ok_or_else(|| io::Error::other("Некорректный Exec в ярлыке."))?
             } else {
                 let split = exec.find(char::is_whitespace).unwrap_or(exec.len());
                 exec.split_at(split)
@@ -337,5 +341,22 @@ mod tests {
             serde_json::from_str::<Option<(String, u32)>>(metadata).unwrap(),
             saved
         );
+    }
+
+    #[test]
+    fn desktop_entry_accepts_single_quoted_kde_exec() {
+        let original = "[Desktop Entry]\nName=Antigravity IDE\n\
+            Exec='/home/oppa/Apps/Antigravity IDE/antigravity-ide'\nType=Application\n";
+        let entry = render_desktop(
+            PaidApp::AntigravityIde,
+            Path::new("/home/oppa/.local/share/ag-unlocker/ag_unlocker"),
+            Path::new("/home/oppa/Apps/Antigravity IDE/antigravity-ide"),
+            Some(original),
+            &Some((original.to_string(), 0o755)),
+        )
+        .unwrap();
+        assert!(entry.contains(
+            "Exec=\"/home/oppa/.local/share/ag-unlocker/ag_unlocker\" --paid-launch --gui antigravity-ide --\n"
+        ));
     }
 }

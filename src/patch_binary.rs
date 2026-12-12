@@ -114,6 +114,17 @@ fn write_binary(bin_path: &Path, data: &[u8]) -> Result<(), String> {
         }
         Err(e) => Err(e.to_string()),
     };
+    #[cfg(windows)]
+    let res = match res {
+        Ok(()) => {
+            if crate::paid_wsl::is_wsl_path(bin_path) {
+                crate::paid_wsl::ensure_executable(bin_path)
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
+    };
     // macOS: a bundle changed under a quarantine flag is "damaged" to
     // Gatekeeper on its first launch, so the flag goes with the patch; a
     // refused write into a bundle says which switch macOS wants.
@@ -1327,6 +1338,8 @@ pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
     let agy = inst.join("agy");
     #[cfg(target_os = "linux")]
     let agy = crate::paid_linux_entries::native_cli(agy);
+    #[cfg(windows)]
+    let agy = crate::paid_wsl::native_cli(agy);
     let mut targets: Vec<PathBuf> = vec![
         // CLI: `agy.exe` on Windows, bare `agy` on Linux/macOS.
         inst.join("agy.exe"),
@@ -2427,8 +2440,10 @@ mod plugin_proxy_tests {
             }
         }
         for src in targets {
-            let original = fs::read(&src).expect("read installed binary");
-            let mut data = original.clone();
+            let mut baseline = fs::read(&src).expect("read installed binary");
+            // Normalize already-patched local installs to an unpatched baseline first.
+            let _ = unpatch_plugin_proxy_bytes(&mut baseline);
+            let mut data = baseline.clone();
             assert!(
                 patch_plugin_proxy_bytes(&mut data),
                 "expected patch_plugin_proxy_bytes to patch {}",
@@ -2451,7 +2466,7 @@ mod plugin_proxy_tests {
                 "expected unpatch_plugin_proxy_bytes to revert {}",
                 src.display()
             );
-            assert_eq!(data, original, "unpatch must be byte-exact for {}", src.display());
+            assert_eq!(data, baseline, "unpatch must be byte-exact for {}", src.display());
         }
     }
 }

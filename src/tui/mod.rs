@@ -612,6 +612,7 @@ impl App {
                 crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
             }
             Action::FixPaidRestart => self.worker.send(Cmd::FixPaidRestart),
+            Action::SwitchDesktopFromWsl => self.worker.send(Cmd::SwitchDesktopFromWsl),
         }
     }
 

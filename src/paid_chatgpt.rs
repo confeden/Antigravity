@@ -204,6 +204,10 @@ pub(super) struct Package {
     pub(super) full: String,
     pub(super) root: PathBuf,
     entry: Option<PathBuf>,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
 }
 
 impl Package {
@@ -271,6 +275,126 @@ impl Package {
         }
         Ok(exe)
     }
+
+    fn launch_alias(&self) -> Option<PathBuf> {
+        app_execution_alias(&self.family, self.alias.as_deref())
+    }
+}
+
+fn valid_alias_name(alias: &str) -> bool {
+    if alias.is_empty() || alias.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(alias).components();
+    matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+        && Path::new(alias)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn app_execution_alias(family: &str, alias: Option<&str>) -> Option<PathBuf> {
+    let alias = alias.filter(|name| valid_alias_name(name))?;
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(local)
+        .join("Microsoft")
+        .join("WindowsApps")
+        .join(family)
+        .join(alias);
+    // AppExecLink is a 0-byte reparse point; symlink_metadata detects it without following.
+    fs::symlink_metadata(&path).is_ok().then_some(path)
+}
+
+fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    for quote_char in ['"', '\''] {
+        let needle = format!("{name}={quote_char}");
+        if let Some(idx) = tag.find(&needle) {
+            let rest = &tag[idx + needle.len()..];
+            if let Some(end) = rest.find(quote_char) {
+                return Some(&rest[..end]);
+            }
+        }
+    }
+    None
+}
+
+fn manifest_app_info_from_xml(xml: &str, exe_name: &str) -> Option<(String, Option<String>)> {
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Application") {
+        rest = &rest[start..];
+        let tag_end = rest.find('>')?;
+        let tag = &rest[..tag_end];
+        let is_empty = tag.ends_with('/');
+        let after_tag = &rest[tag_end + 1..];
+        let (block, next_rest) = if is_empty {
+            ("", after_tag)
+        } else {
+            let block_end = after_tag
+                .find("</Application>")
+                .unwrap_or(after_tag.len());
+            (&after_tag[..block_end], &after_tag[block_end..])
+        };
+        let matches_exe = xml_attr(tag, "Executable").is_some_and(|path| {
+            Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(exe_name))
+        });
+        if matches_exe {
+            let app_id = xml_attr(tag, "Id")?.to_owned();
+            let mut search = block;
+            let mut alias = None;
+            while let Some(pos) = search.find("ExecutionAlias") {
+                let slice = &search[pos..];
+                let Some(end) = slice.find('>') else { break };
+                if let Some(found) = xml_attr(&slice[..end], "Alias") {
+                    alias = Some(found.to_owned());
+                    break;
+                }
+                search = &slice[end + 1..];
+            }
+            return Some((app_id, alias));
+        }
+        rest = next_rest;
+    }
+    None
+}
+
+fn manifest_launch_target(image: &Path) -> (Option<PathBuf>, Option<(String, String)>) {
+    let Some(exe_name) = image.file_name().and_then(|n| n.to_str()) else {
+        return (None, None);
+    };
+    let mut parts = image.components();
+    let mut pkg_root = PathBuf::new();
+    let mut full_name = None;
+    while let Some(part) = parts.next() {
+        pkg_root.push(part);
+        if part.as_os_str().eq_ignore_ascii_case("WindowsApps") {
+            if let Some(full) = parts.next() {
+                pkg_root.push(full);
+                full_name = full.as_os_str().to_str().map(str::to_owned);
+            }
+            break;
+        }
+    }
+    let Some(full) = full_name else {
+        return (None, None);
+    };
+    let Some((name, _)) = full.split_once('_') else {
+        return (None, None);
+    };
+    let Some((_, publisher)) = full.rsplit_once("__") else {
+        return (None, None);
+    };
+    let family = format!("{name}_{publisher}");
+    let Ok(xml) = fs::read_to_string(pkg_root.join("AppxManifest.xml")) else {
+        return (None, None);
+    };
+    let Some((app_id, alias)) = manifest_app_info_from_xml(&xml, exe_name) else {
+        return (None, None);
+    };
+    let alias_path = app_execution_alias(&family, alias.as_deref());
+    (alias_path, Some((family, app_id)))
 }
 
 // Get-AppxPackage supplies the registered deployment identity and its installation
@@ -284,6 +408,8 @@ $packages = @(Get-AppxPackage -Name 'OpenAI.*' | Where-Object {
 })
 $records = @(foreach ($pkg in $packages) {
     $entry = $null
+    $appId = $null
+    $alias = $null
     if ($pkg.PublisherId -eq '2p2nqsd0c76g0') {
         $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName
         $entries = @($manifest.Package.Applications.Application | Where-Object {
@@ -292,10 +418,18 @@ $records = @(foreach ($pkg in $packages) {
         })
         if ($entries.Count -ne 1) { throw ('Unsupported ChatGPT MSIX manifest: ' + $pkg.PackageFullName) }
         $entry = [string]$entries[0].Executable
+        $appId = [string]$entries[0].Id
+        $alias = @($entries[0].Extensions.Extension | Where-Object {
+            $_.Category -eq 'windows.appExecutionAlias'
+        } | ForEach-Object {
+            $_.AppExecutionAlias.ExecutionAlias.Alias
+        } | Where-Object { $_ }) | Select-Object -First 1
+        if ($alias) { $alias = [string]$alias }
     }
     [pscustomobject]@{
         name=$pkg.Name; publisher=$pkg.PublisherId; family=$pkg.PackageFamilyName
         full=$pkg.PackageFullName; root=$pkg.InstallLocation; entry=$entry
+        app_id=$appId; alias=$alias
     }
 })
 ConvertTo-Json -InputObject $records -Compress
@@ -448,8 +582,43 @@ fn cockpit_tools_cdp_port() -> Option<u16> {
     cockpit_tools_cdp_port_at(local.as_deref(), profile.as_deref())
 }
 
-fn command(exe: &Path, port: u16) -> Command {
-    command_with_options(exe, port, &[], &[], cockpit_tools_cdp_port())
+fn cockpit_tools_api_port_at(user_profile: Option<&Path>) -> Option<u16> {
+    let data_dir = user_profile?.join(".cockpit_tools");
+    let raw = fs::read_to_string(data_dir.join("codex_local_access.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let port = json.get("port").and_then(|v| v.as_u64())?;
+    u16::try_from(port).ok().filter(|&p| p > 0)
+}
+
+pub(super) fn cockpit_tools_api_port() -> Option<u16> {
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    cockpit_tools_api_port_at(profile.as_deref())
+}
+
+fn command_args(
+    port: u16,
+    extra_args: &[String],
+    default_cdp_port: Option<u16>,
+) -> Vec<String> {
+    let url = crate::proxy::url_at(port);
+    let mut out = vec![
+        format!("--proxy-server={url}"),
+        // HTTPS targets are resolved by the CONNECT proxy. Chromium can also
+        // speculate DNS outside URL loads, so allow only the local proxy to resolve.
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost".into(),
+    ];
+    let has_debug_flag = extra_args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower.starts_with("--remote-debugging-port=") || lower == "--remote-debugging-pipe"
+    });
+    if !has_debug_flag {
+        if let Some(cdp_port) = default_cdp_port {
+            out.push("--remote-debugging-address=127.0.0.1".into());
+            out.push(format!("--remote-debugging-port={cdp_port}"));
+        }
+    }
+    out.extend(extra_args.iter().cloned());
+    out
 }
 
 fn command_with_options(
@@ -461,23 +630,7 @@ fn command_with_options(
 ) -> Command {
     let url = crate::proxy::url_at(port);
     let mut cmd = Command::new(exe);
-    cmd.arg(format!("--proxy-server={url}"));
-    // HTTPS targets are resolved by the CONNECT proxy. Chromium can also
-    // speculate DNS outside URL loads, so allow only the local proxy to resolve.
-    cmd.arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost");
-    let has_debug_flag = extra_args.iter().any(|arg| {
-        let lower = arg.to_ascii_lowercase();
-        lower.starts_with("--remote-debugging-port=") || lower == "--remote-debugging-pipe"
-    });
-    if !has_debug_flag {
-        if let Some(cdp_port) = default_cdp_port {
-            cmd.arg("--remote-debugging-address=127.0.0.1");
-            cmd.arg(format!("--remote-debugging-port={cdp_port}"));
-        }
-    }
-    for arg in extra_args {
-        cmd.arg(arg);
-    }
+    cmd.args(command_args(port, extra_args, default_cdp_port));
     // Both Chromium and the separately spawned Rust/Node clients make requests.
     for name in [
         "HTTP_PROXY",
@@ -498,6 +651,175 @@ fn command_with_options(
         cmd.env(k, v);
     }
     cmd
+}
+
+fn quote_activation_args(args: &[String]) -> String {
+    let mut out = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            out.push_str(arg);
+            continue;
+        }
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+    out
+}
+
+fn activate_msix_package(family: &str, app_id: &str, args: &[String]) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::core::GUID;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_INPROC_AND_LOCAL_SERVER: u32 = 0x5;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+    const CLSID_APPLICATION_ACTIVATION_MANAGER: GUID =
+        GUID::from_u128(0x45ba127d_10a8_46ea_8ab7_56ea9078943c);
+    const IID_IAPPLICATION_ACTIVATION_MANAGER: GUID =
+        GUID::from_u128(0x2e941141_7f97_4756_ba1d_9decde894a3d);
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *const c_void, dw_co_init: u32) -> i32;
+        fn CoCreateInstance(
+            rclsid: *const GUID,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+        fn CoUninitialize();
+    }
+
+    struct ComInit(bool);
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ComPtr(*mut c_void);
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = *(self.0 as *const *const usize);
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*vtbl.add(2));
+                    release(self.0);
+                }
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED) };
+    let _com = if hr >= 0 {
+        ComInit(true)
+    } else if hr == RPC_E_CHANGED_MODE {
+        ComInit(false)
+    } else {
+        return Err(format!("CoInitializeEx: 0x{:08X}", hr as u32));
+    };
+
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_APPLICATION_ACTIVATION_MANAGER,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_AND_LOCAL_SERVER,
+            &IID_IAPPLICATION_ACTIVATION_MANAGER,
+            &mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        return Err(format!("CoCreateInstance: 0x{:08X}", hr as u32));
+    }
+    let mgr = ComPtr(raw);
+
+    let aumid: Vec<u16> = std::ffi::OsStr::new(&format!("{family}!{app_id}"))
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let joined = quote_activation_args(args);
+    let args_w: Vec<u16> = std::ffi::OsStr::new(&joined)
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut pid: u32 = 0;
+    let hr = unsafe {
+        let vtbl = *(mgr.0 as *const *const usize);
+        let activate: unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *const u16,
+            u32,
+            *mut u32,
+        ) -> i32 = std::mem::transmute(*vtbl.add(3));
+        activate(mgr.0, aumid.as_ptr(), args_w.as_ptr(), 0, &mut pid)
+    };
+    if hr < 0 {
+        return Err(format!("ActivateApplication: 0x{:08X}", hr as u32));
+    }
+    Ok(())
+}
+
+fn spawn_packaged(
+    exe: &Path,
+    alias: Option<&Path>,
+    aumid: Option<(&str, &str)>,
+    port: u16,
+    extra_args: &[String],
+    extra_envs: &[(String, String)],
+    default_cdp_port: Option<u16>,
+) -> Result<(), String> {
+    if let Some(alias_path) = alias {
+        if command_with_options(alias_path, port, extra_args, extra_envs, default_cdp_port)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    match command_with_options(exe, port, extra_args, extra_envs, default_cdp_port).spawn() {
+        Ok(_) => Ok(()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && aumid.is_some() =>
+        {
+            let (family, app_id) = aumid.unwrap();
+            let args = command_args(port, extra_args, default_cdp_port);
+            activate_msix_package(family, app_id, &args)
+                .map_err(|act_err| format!("{}: {e} ({act_err})", exe.display()))
+        }
+        Err(e) => Err(format!("{}: {e}", exe.display())),
+    }
 }
 
 pub(super) fn launch(family: Option<&str>) -> Result<(), String> {
@@ -523,9 +845,20 @@ pub(super) fn launch(family: Option<&str>) -> Result<(), String> {
     let filename = exe.file_name().unwrap().to_string_lossy();
     ps(&format!("$exe={}; if (Get-CimInstance Win32_Process -Filter {} | Where-Object {{ !$_.ExecutablePath -or $_.ExecutablePath -eq $exe }}) {{ throw 'Полностью выйдите из выбранного ChatGPT, затем откройте его ярлык PAID.' }}",
         quote(&exe.to_string_lossy()), quote(&format!("Name='{filename}'"))))?;
-    command(&exe, state.port)
-        .spawn()
-        .map_err(|e| format!("{}: {e}", exe.display()))?;
+    let alias = package.launch_alias();
+    let aumid = package
+        .app_id
+        .as_deref()
+        .map(|id| (package.family.as_str(), id));
+    spawn_packaged(
+        &exe,
+        alias.as_deref(),
+        aumid,
+        state.port,
+        &[],
+        &[],
+        cockpit_tools_cdp_port(),
+    )?;
     Ok(())
 }
 
@@ -684,9 +1017,19 @@ pub(super) fn launch_cockpit_relaunch() -> Result<(), String> {
                 && (k.eq_ignore_ascii_case("CODEX_HOME") || k.eq_ignore_ascii_case("NODE_OPTIONS"))
         })
         .collect();
-    command_with_options(&spec.exe, state.port, &safe_args, &safe_envs, None)
-        .spawn()
-        .map_err(|e| format!("{}: {e}", spec.exe.display()))?;
+    let (alias, aumid) = manifest_launch_target(&spec.exe);
+    let aumid_ref = aumid
+        .as_ref()
+        .map(|(family, id)| (family.as_str(), id.as_str()));
+    spawn_packaged(
+        &spec.exe,
+        alias.as_deref(),
+        aumid_ref,
+        state.port,
+        &safe_args,
+        &safe_envs,
+        None,
+    )?;
     Ok(())
 }
 
@@ -1231,10 +1574,19 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
                         extra_envs: envs,
                     })
                 } else {
-                    command_with_options(&image, paid_port, &forwarded_args, &envs, None)
-                        .spawn()
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    let (alias, aumid) = manifest_launch_target(&image);
+                    let aumid_ref = aumid
+                        .as_ref()
+                        .map(|(family, id)| (family.as_str(), id.as_str()));
+                    spawn_packaged(
+                        &image,
+                        alias.as_deref(),
+                        aumid_ref,
+                        paid_port,
+                        &forwarded_args,
+                        &envs,
+                        None,
+                    )
                 };
                 match launch_res {
                     Ok(()) => {
@@ -1330,6 +1682,8 @@ mod tests {
                 full: String::new(),
                 root: PathBuf::new(),
                 entry: None,
+                app_id: None,
+                alias: None,
             })
             .collect();
         assert_eq!(
@@ -1490,6 +1844,19 @@ if (@(Inspect) -notcontains 'chatgpt-image={ext_path}') {{ throw 'Existing exten
             cockpit_tools_cdp_port_at(None, Some(&profile)),
             Some(COCKPIT_TOOLS_CDP_PORT)
         );
+        assert_eq!(cockpit_tools_api_port_at(Some(&profile)), None);
+        fs::write(
+            dot.join("codex_local_access.json"),
+            r#"{"enabled": true, "port": 6165}"#,
+        )
+        .unwrap();
+        assert_eq!(cockpit_tools_api_port_at(Some(&profile)), Some(6165));
+        fs::write(
+            dot.join("codex_local_access.json"),
+            r#"{"enabled": false, "port": 0}"#,
+        )
+        .unwrap();
+        assert_eq!(cockpit_tools_api_port_at(Some(&profile)), None);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -1618,5 +1985,54 @@ try {
             quote(LAUNCH_FLAG)
         ))
         .expect("isolated Start shortcut fixture");
+    }
+
+    #[test]
+    fn manifest_app_info_extracts_id_and_optional_execution_alias() {
+        let xml = r#"
+<Package>
+  <Applications>
+    <Application Id="Helper" Executable="app/resources/helper.exe" EntryPoint="Windows.FullTrustApplication">
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias"><uap5:AppExecutionAlias><uap5:ExecutionAlias Alias="helper.exe" /></uap5:AppExecutionAlias></uap5:Extension>
+      </Extensions>
+    </Application>
+    <Application Id="App" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias"><uap5:AppExecutionAlias><uap5:ExecutionAlias Alias="chatgpt-desktop.exe" /></uap5:AppExecutionAlias></uap5:Extension>
+      </Extensions>
+    </Application>
+    <Application Id="ClassicApp" Executable="app/ChatGPT Classic.exe" EntryPoint="Windows.FullTrustApplication" />
+  </Applications>
+</Package>
+"#;
+        assert_eq!(
+            manifest_app_info_from_xml(xml, "ChatGPT.exe"),
+            Some(("App".into(), Some("chatgpt-desktop.exe".into())))
+        );
+        assert_eq!(
+            manifest_app_info_from_xml(xml, "ChatGPT Classic.exe"),
+            Some(("ClassicApp".into(), None))
+        );
+    }
+
+    #[test]
+    fn quote_activation_args_preserves_spaces_and_rules() {
+        let args = vec![
+            "--proxy-server=http://127.0.0.1:53130".into(),
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost".into(),
+        ];
+        assert_eq!(
+            quote_activation_args(&args),
+            "--proxy-server=http://127.0.0.1:53130 \"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost\""
+        );
+    }
+
+    #[test]
+    fn valid_alias_name_rejects_traversal_and_non_exe() {
+        assert!(valid_alias_name("chatgpt-desktop.exe"));
+        assert!(!valid_alias_name("..\\evil.exe"));
+        assert!(!valid_alias_name("sub/a.exe"));
+        assert!(!valid_alias_name("not_exe.bat"));
     }
 }

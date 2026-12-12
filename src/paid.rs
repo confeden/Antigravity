@@ -121,6 +121,153 @@ pub struct Device {
     proof: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredDevice {
+    code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof_dpapi: Option<String>,
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            data_descr: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            data_descr: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const CRYPTPROTECT_LOCAL_MACHINE: u32 = 0x4;
+
+    fn entropy_bytes() -> Vec<u8> {
+        obfstr::obfstr! { let salt = "AIU-PAID-DPAPI-v1"; }
+        format!("{salt}\n{}", crate::hwid::pc_code()).into_bytes()
+    }
+
+    pub(super) fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut entropy = entropy_bytes();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(plain.len()).map_err(|_| "DPAPI input too large")?,
+            pb_data: plain.as_ptr() as *mut u8,
+        };
+        let ent_blob = DataBlob {
+            cb_data: u32::try_from(entropy.len()).map_err(|_| "DPAPI entropy too large")?,
+            pb_data: entropy.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                &ent_blob,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "DPAPI protect failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let out = if out_blob.cb_data > 0 && !out_blob.pb_data.is_null() {
+            unsafe {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        if !out_blob.pb_data.is_null() {
+            unsafe {
+                LocalFree(out_blob.pb_data.cast());
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut entropy = entropy_bytes();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(cipher.len()).map_err(|_| "DPAPI input too large")?,
+            pb_data: cipher.as_ptr() as *mut u8,
+        };
+        let ent_blob = DataBlob {
+            cb_data: u32::try_from(entropy.len()).map_err(|_| "DPAPI entropy too large")?,
+            pb_data: entropy.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                &ent_blob,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "DPAPI unprotect failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let out = if out_blob.cb_data > 0 && !out_blob.pb_data.is_null() {
+            unsafe {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        if !out_blob.pb_data.is_null() {
+            unsafe {
+                LocalFree(out_blob.pb_data.cast());
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LicenseReason {
@@ -293,24 +440,122 @@ impl Device {
         Self::load_from(&Self::path())
     }
 
+    fn is_valid_code(code: &str) -> bool {
+        code.len() == 12 && code.bytes().all(|byte| CODE_ALPHABET.contains(&byte))
+    }
+
+    fn is_valid_proof(proof: &str) -> bool {
+        proof.len() == 64
+            && proof
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+
+    fn encode_for_disk(&self) -> Result<Vec<u8>, String> {
+        #[cfg(windows)]
+        let stored = {
+            let blob = dpapi::protect(self.proof.as_bytes())?;
+            StoredDevice {
+                code: self.code.clone(),
+                proof: None,
+                proof_dpapi: Some(hex::encode(blob)),
+            }
+        };
+        #[cfg(not(windows))]
+        let stored = StoredDevice {
+            code: self.code.clone(),
+            proof: Some(self.proof.clone()),
+            proof_dpapi: None,
+        };
+        serde_json::to_vec(&stored).map_err(|err| err.to_string())
+    }
+
+    fn write_atomic_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        let data = self.encode_for_disk()?;
+        let tmp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            &self.code[..self.code.len().min(4)]
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(target_os = "linux")]
+        options.mode(0o600);
+        let mut file = options.open(&tmp).map_err(|err| err.to_string())?;
+        let written = file.write_all(&data);
+        drop(file);
+        if let Err(error) = written {
+            fs::remove_file(&tmp).ok();
+            return Err(error.to_string());
+        }
+        if let Err(error) = fs::rename(&tmp, path) {
+            fs::remove_file(&tmp).ok();
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
     fn load_from(path: &Path) -> Result<Self, String> {
         let data = Self::read_identity(path)
             .map_err(|err| format!("Не удалось прочитать код устройства: {err}"))?;
-        let device: Self = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
-        if device.code.len() != 12
-            || !device
-                .code
-                .bytes()
-                .all(|byte| CODE_ALPHABET.contains(&byte))
-            || device.proof.len() != 64
-            || !device
-                .proof
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        let stored: StoredDevice = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+        if !Self::is_valid_code(&stored.code) {
             return Err("Сохранённый код устройства повреждён".into());
         }
-        Ok(device)
+
+        #[cfg(windows)]
+        {
+            if let Some(enc) = stored.proof_dpapi {
+                let cipher = hex::decode(&enc)
+                    .map_err(|_| "Сохранённый код устройства повреждён".to_string())?;
+                let plain = dpapi::unprotect(&cipher).map_err(|_| {
+                    "Сохранённый код устройства привязан к другому ПК или повреждён".to_string()
+                })?;
+                let proof = String::from_utf8(plain).map_err(|_| {
+                    "Сохранённый код устройства привязан к другому ПК или повреждён".to_string()
+                })?;
+                if !Self::is_valid_proof(&proof) {
+                    return Err("Сохранённый код устройства повреждён".into());
+                }
+                return Ok(Self {
+                    code: stored.code,
+                    proof,
+                });
+            }
+            if let Some(proof) = stored.proof {
+                if !Self::is_valid_proof(&proof) {
+                    return Err("Сохранённый код устройства повреждён".into());
+                }
+                let device = Self {
+                    code: stored.code,
+                    proof,
+                };
+                // Best-effort silent migration of legacy plaintext paid-device.json to DPAPI.
+                let _ = device.write_atomic_to(path);
+                return Ok(device);
+            }
+            Err("Сохранённый код устройства повреждён".into())
+        }
+
+        #[cfg(not(windows))]
+        {
+            if let Some(proof) = stored.proof {
+                if !Self::is_valid_proof(&proof) {
+                    return Err("Сохранённый код устройства повреждён".into());
+                }
+                return Ok(Self {
+                    code: stored.code,
+                    proof,
+                });
+            }
+            if stored.proof_dpapi.is_some() {
+                return Err("Сохранённый код устройства привязан к другому ПК".into());
+            }
+            Err("Сохранённый код устройства повреждён".into())
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -339,6 +584,16 @@ impl Device {
         fs::read(path)
     }
 
+    pub fn rotate() -> Result<Self, String> {
+        Self::rotate_at(&Self::path())
+    }
+
+    fn rotate_at(path: &Path) -> Result<Self, String> {
+        let device = Self::generate()?;
+        device.write_atomic_to(path)?;
+        Ok(device)
+    }
+
     pub fn load_or_create() -> Result<Self, String> {
         Self::load_or_create_at(&Self::path())
     }
@@ -352,7 +607,7 @@ impl Device {
             fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
         let scratch = path.with_extension(format!("{}.{}.tmp", std::process::id(), device.code));
-        let data = serde_json::to_vec(&device).map_err(|err| err.to_string())?;
+        let data = device.encode_for_disk()?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(target_os = "linux")]
@@ -605,6 +860,7 @@ pub enum PaidApp {
     AntigravityDesktop,
     AntigravityIde,
     AntigravityCli,
+    AntigravityCliWsl,
     AntigravityVscode,
     ClaudeCode,
     ClaudeDesktop,
@@ -614,10 +870,11 @@ pub enum PaidApp {
 }
 
 impl PaidApp {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::AntigravityDesktop,
         Self::AntigravityIde,
         Self::AntigravityCli,
+        Self::AntigravityCliWsl,
         Self::AntigravityVscode,
         Self::ClaudeCode,
         Self::ClaudeDesktop,
@@ -631,6 +888,7 @@ impl PaidApp {
             Self::AntigravityDesktop => "antigravity-desktop",
             Self::AntigravityIde => "antigravity-ide",
             Self::AntigravityCli => "antigravity-cli",
+            Self::AntigravityCliWsl => "antigravity-cli-wsl",
             Self::AntigravityVscode => "antigravity-vscode",
             Self::ClaudeCode => "claude-code",
             Self::ClaudeDesktop => "claude-desktop",
@@ -645,6 +903,7 @@ impl PaidApp {
             "antigravity-desktop" => Some(Self::AntigravityDesktop),
             "antigravity-ide" => Some(Self::AntigravityIde),
             "antigravity-cli" => Some(Self::AntigravityCli),
+            "antigravity-cli-wsl" => Some(Self::AntigravityCliWsl),
             "antigravity-vscode" => Some(Self::AntigravityVscode),
             "claude-code" => Some(Self::ClaudeCode),
             "claude-desktop" => Some(Self::ClaudeDesktop),
@@ -660,6 +919,7 @@ impl PaidApp {
             Self::AntigravityDesktop => "Antigravity 2.0",
             Self::AntigravityIde => "Antigravity IDE",
             Self::AntigravityCli => "Antigravity CLI",
+            Self::AntigravityCliWsl => "Antigravity CLI (WSL)",
             Self::AntigravityVscode => "Antigravity для VS Code",
             Self::ClaudeCode => "Claude Code",
             Self::ClaudeDesktop => "Claude Desktop",
@@ -674,6 +934,7 @@ impl PaidApp {
             Self::AntigravityDesktop
             | Self::AntigravityIde
             | Self::AntigravityCli
+            | Self::AntigravityCliWsl
             | Self::AntigravityVscode => PaidGroup::Antigravity,
             Self::ClaudeCode | Self::ClaudeDesktop => PaidGroup::Claude,
             Self::CodexCli | Self::ChatGptDesktop => PaidGroup::Codex,
@@ -690,18 +951,18 @@ impl PaidApp {
     }
 
     pub fn paid_implemented(self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::AntigravityCliWsl => cfg!(windows),
             Self::AntigravityDesktop
-                | Self::AntigravityIde
-                | Self::AntigravityCli
-                | Self::AntigravityVscode
-                | Self::ClaudeCode
-                | Self::ClaudeDesktop
-                | Self::CodexCli
-                | Self::ChatGptDesktop
-                | Self::GeminiDesktop
-        )
+            | Self::AntigravityIde
+            | Self::AntigravityCli
+            | Self::AntigravityVscode
+            | Self::ClaudeCode
+            | Self::ClaudeDesktop
+            | Self::CodexCli
+            | Self::ChatGptDesktop
+            | Self::GeminiDesktop => true,
+        }
     }
 }
 
@@ -1397,6 +1658,43 @@ fn discover_routes(
     }
 }
 
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+fn route_auth_header(device: &Device, now_secs: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let proof_bytes = hex::decode(&device.proof).ok()?;
+    let proof_hash = Sha256::digest(&proof_bytes);
+    let msg = format!("routes\n{}\n{}", device.code, now_secs);
+    let mac = hmac_sha256(&proof_hash, msg.as_bytes());
+    Some(format!("{}.{}.{}", device.code, now_secs, &hex::encode(mac)[..32]))
+}
+
 fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
     let relays = route_state()
         .lock()
@@ -1404,8 +1702,15 @@ fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
         .map(|s| s.cached_relays.clone())
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect());
+    let auth_line = Device::load()
+        .ok()
+        .and_then(|d| route_auth_header(&d, crate::gate::now_unix()))
+        .map(|tok| format!("X-AIU-Route-Token: {tok}\r\n"))
+        .unwrap_or_default();
     for relay in relays {
-        let req = format!("GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\nConnection: close\r\n\r\n");
+        let req = format!(
+            "GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\n{auth_line}Connection: close\r\n\r\n"
+        );
         for port in PORTS {
             let Ok(addrs) = resolve_gateway_host(&relay, port) else {
                 continue;
@@ -2673,7 +2978,14 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
 
         let device = Device::load_or_create_at(&path).unwrap();
-        assert_eq!(serde_json::to_value(device).unwrap(), old);
+        assert_eq!(serde_json::to_value(&device).unwrap(), old);
+        #[cfg(windows)]
+        {
+            let on_disk = fs::read_to_string(&path).unwrap();
+            assert!(on_disk.contains("\"proof_dpapi\""), "expected DPAPI migration: {on_disk}");
+            assert!(!on_disk.contains(&"1".repeat(64)));
+        }
+        #[cfg(not(windows))]
         assert_eq!(fs::read(&path).unwrap(), bytes);
         #[cfg(target_os = "linux")]
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
@@ -3535,5 +3847,48 @@ mod tests {
         );
         assert_eq!(ips, vec![expected]);
         assert_eq!(ttl, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn device_rotate_replaces_identity_with_new_code_and_proof() {
+        let dir = std::env::temp_dir().join(format!("ag-paid-rotate-{}", next_conn_id()));
+        let path = dir.join("paid-device.json");
+        let first = Device::load_or_create_at(&path).unwrap();
+        let second = Device::rotate_at(&path).unwrap();
+        assert_ne!(first.code, second.code);
+        assert_ne!(first.proof, second.proof);
+        let reloaded = Device::load_from(&path).unwrap();
+        assert_eq!(reloaded.code, second.code);
+        assert_eq!(reloaded.proof, second.proof);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_protect_roundtrip_and_rejects_tamper() {
+        let plain = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut cipher = dpapi::protect(plain).unwrap();
+        assert_ne!(cipher.as_slice(), plain);
+        assert_eq!(dpapi::unprotect(&cipher).unwrap(), plain);
+        cipher[0] ^= 0xff;
+        assert!(dpapi::unprotect(&cipher).is_err());
+    }
+
+    #[test]
+    fn route_auth_header_produces_valid_format_and_hmac() {
+        let device = Device {
+            code: "7G9KD3KW3N67".to_string(),
+            proof: "0123456789abcdef".repeat(4),
+        };
+        let tok1 = route_auth_header(&device, 1_800_000_000).unwrap();
+        let tok2 = route_auth_header(&device, 1_800_000_001).unwrap();
+        let parts: Vec<&str> = tok1.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "7G9KD3KW3N67");
+        assert_eq!(parts[1], "1800000000");
+        assert_eq!(parts[2].len(), 32);
+        assert!(parts[2].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(tok1, tok2);
     }
 }

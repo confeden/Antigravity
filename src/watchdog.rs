@@ -218,6 +218,10 @@ fn run() {
     let mut chatgpt_guard_at: Option<Instant> = None;
     #[cfg(windows)]
     let mut ide_restarted_at: HashMap<PathBuf, Instant> = HashMap::new();
+    #[cfg(windows)]
+    let mut gemini_waiting_unlock: HashMap<PathBuf, (u64, SystemTime)> = HashMap::new();
+    #[cfg(windows)]
+    let mut gemini_verified_asars: HashMap<PathBuf, (u64, SystemTime)> = HashMap::new();
 
     loop {
         // An update being installed is the one moment a poll every two seconds
@@ -260,6 +264,12 @@ fn run() {
                     #[cfg(windows)]
                     repair_paid_bootstrap(inst, &mut ide_restarted_at);
                 }
+                #[cfg(windows)]
+                crate::paid_windows::repair_gemini_desktop(
+                    &mut gemini_waiting_unlock,
+                    &mut gemini_verified_asars,
+                    &log,
+                );
             }
             thread::sleep(FAST_POLL);
             continue;
@@ -308,8 +318,21 @@ fn run() {
                 }
             }
         }
+        #[cfg(windows)]
+        if !updater_active && (unlock_subticks == 0 || !gemini_waiting_unlock.is_empty()) {
+            crate::paid_windows::repair_gemini_desktop(
+                &mut gemini_waiting_unlock,
+                &mut gemini_verified_asars,
+                &log,
+            );
+        }
 
-        if states.values().any(|s| s.desktop_waiting_unlock.is_some()) {
+        #[cfg(windows)]
+        let waiting_gemini = !gemini_waiting_unlock.is_empty();
+        #[cfg(not(windows))]
+        let waiting_gemini = false;
+
+        if states.values().any(|s| s.desktop_waiting_unlock.is_some()) || waiting_gemini {
             unlock_subticks = (unlock_subticks + 1) % 4;
             thread::sleep(DESKTOP_UNLOCK_POLL);
         } else {

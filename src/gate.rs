@@ -461,6 +461,8 @@ pub struct View {
     pub server_errors: Option<crate::ls_log::Sighting>,
     /// Direct socket blocked locally by Windows WFP (error 10013) inside `RECENT`.
     pub direct_blocked_10013: Option<crate::ls_log::Sighting>,
+    /// Third-party local endpoint/proxy on port 8047 inside `RECENT`.
+    pub third_party_8047: Option<crate::ls_log::Sighting>,
     /// The relay's record, or `None` when there is none or it has gone stale.
     pub relay: Option<Report>,
     /// Whether this window reaches the internet, asked only while the relay is
@@ -663,6 +665,7 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
     let mut unauthorized: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut account_location: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut direct_blocked_10013: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut third_party_8047: Option<(crate::ls_log::Sighting, Instant)> = None;
     // The first tick scans whatever is already there: a user who hits the gate
     // and *then* opens this window is the case this whole path exists for.
     let mut scan = true;
@@ -727,6 +730,7 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
                 .direct_blocked_10013
                 .map(|s| (s, at))
                 .or(direct_blocked_10013);
+            third_party_8047 = h.third_party_8047.map(|s| (s, at)).or(third_party_8047);
         }
 
         let view_answered = answered.and_then(|(s, at)| {
@@ -777,6 +781,10 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
                 (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
             }),
             direct_blocked_10013: direct_blocked_10013.and_then(|(s, at)| {
+                let ago = s.ago + at.elapsed();
+                (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
+            }),
+            third_party_8047: third_party_8047.and_then(|(s, at)| {
                 let ago = s.ago + at.elapsed();
                 (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
             }),
@@ -867,6 +875,7 @@ fn worth_sending(fresh: &View, shown: &View) -> bool {
         || newer(fresh.unauthorized, shown.unauthorized)
         || newer(fresh.account_location, shown.account_location)
         || newer(fresh.direct_blocked_10013, shown.direct_blocked_10013)
+        || newer(fresh.third_party_8047, shown.third_party_8047)
         || verify_changed
         || overload_changed
 }
@@ -899,6 +908,7 @@ mod tests {
             unauthorized: None,
             account_location: None,
             direct_blocked_10013: None,
+            third_party_8047: None,
             relay: None,
             net_ok: None,
         };
@@ -1009,6 +1019,7 @@ mod tests {
             unauthorized: None,
             account_location: None,
             direct_blocked_10013: None,
+            third_party_8047: None,
             relay: Some(base),
             net_ok: None,
         };

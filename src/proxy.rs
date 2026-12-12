@@ -539,20 +539,33 @@ pub fn is_gemini_web_host(host: &str) -> bool {
     ) || (h.starts_with("alkali") && h.ends_with(".clients6.google.com"))
 }
 
+fn is_google_country_accounts_host(host: &str) -> bool {
+    let Some(rest) = host.strip_prefix("accounts.google.") else {
+        return false;
+    };
+    let tail = rest
+        .strip_prefix("co.")
+        .or_else(|| rest.strip_prefix("com."))
+        .unwrap_or(rest);
+    let b = tail.as_bytes();
+    b.len() == 2 && b.iter().all(|c| c.is_ascii_lowercase())
+}
+
 /// Auxiliary Google auth/account hosts needed by Gemini Desktop so session
 /// checks leave through the same non-RU exit as `gemini.google.com` instead of
 /// leaking RU location via direct tunnel (causing region error 1060).
 pub fn is_gemini_auth_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        h.as_str(),
-        "accounts.google.com"
-            | "ogs.google.com"
-            | "play.google.com"
-            | "apis.google.com"
-            | "people-pa.clients6.google.com"
-            | "peoplestack-pa.clients6.google.com"
-    )
+    is_google_country_accounts_host(&h)
+        || matches!(
+            h.as_str(),
+            "accounts.google.com"
+                | "ogs.google.com"
+                | "play.google.com"
+                | "apis.google.com"
+                | "people-pa.clients6.google.com"
+                | "peoplestack-pa.clients6.google.com"
+        )
 }
 
 /// All hosts that should be routed through the FREE gate-route table instead of
@@ -561,7 +574,7 @@ pub fn is_free_routed_host(host: &str) -> bool {
     is_gate_host(host) || is_gemini_web_host(host)
 }
 
-fn is_antigravity_support_host(host: &str) -> bool {
+pub(crate) fn is_antigravity_support_host(host: &str) -> bool {
     [
         "accounts.google.com",
         "oauth2.googleapis.com",
@@ -583,18 +596,20 @@ fn free_gemini_active() -> bool {
 
 fn is_google_domain(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        h.as_str(),
-        "google.com"
-            | "googleapis.com"
-            | "gstatic.com"
-            | "googleusercontent.com"
-            | "withgoogle.com"
-            | "ai.studio"
-            | "ai.google.dev"
-            | "generativeai.google"
-            | "deepmind.com"
-    ) || h.ends_with(".google.com")
+    is_google_country_accounts_host(&h)
+        || matches!(
+            h.as_str(),
+            "google.com"
+                | "googleapis.com"
+                | "gstatic.com"
+                | "googleusercontent.com"
+                | "withgoogle.com"
+                | "ai.studio"
+                | "ai.google.dev"
+                | "generativeai.google"
+                | "deepmind.com"
+        )
+        || h.ends_with(".google.com")
         || h.ends_with(".googleapis.com")
         || h.ends_with(".gstatic.com")
         || h.ends_with(".googleusercontent.com")
@@ -660,6 +675,7 @@ fn is_antigravity_group_client(_client: &TcpStream) -> bool {
 fn try_own_proxy(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
     if port != 443
         || (!is_free_routed_host(host)
+            && !is_antigravity_support_host(host)
             && !is_gemini_proxy_host(host)
             && !(free_gemini_active() && is_google_domain(host) && is_gemini_desktop_client(&client)))
         || !upstream::available()
@@ -1518,6 +1534,39 @@ fn should_route_free_port_to_paid(
     app.filter(|a| active.contains(a))
 }
 
+fn parse_private_ipv4_host(host: &str) -> Option<std::net::Ipv4Addr> {
+    host.parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(|ip| ip.is_private())
+}
+
+fn serve_paid_private_direct(
+    mut client: TcpStream,
+    ip: std::net::Ipv4Addr,
+    port: u16,
+    http: Option<&[u8]>,
+) {
+    let addr = std::net::SocketAddr::from((ip, port));
+    let mut upstream = match TcpStream::connect_timeout(&addr, DIRECT_OPEN_BUDGET) {
+        Ok(stream) => stream,
+        Err(error) => {
+            crate::dns_forwarder::log_proxy(&format!("PAID private direct {addr}: {error}"));
+            client.write_all(RESP_BAD_GATEWAY).ok();
+            return;
+        }
+    };
+    let write_res = match http {
+        None => client.write_all(RESP_ESTABLISHED),
+        Some(head) => upstream.write_all(head),
+    };
+    if let Err(error) = write_res {
+        crate::dns_forwarder::log_proxy(&format!("PAID private direct {addr}: {error}"));
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    splice(client, upstream);
+}
+
 fn forward_paid(
     mut client: TcpStream,
     host: &str,
@@ -1534,6 +1583,10 @@ fn forward_paid(
     #[cfg(not(windows))]
     let _ = active;
     client.set_read_timeout(None).ok();
+    if let Some(ip) = parse_private_ipv4_host(host) {
+        serve_paid_private_direct(client, ip, port, http);
+        return;
+    }
     if let Ok(peer) = client.try_clone() {
         if let Err(error) = crate::paid::serve(peer, host, port, http, || {
             cfg!(test) || app.map_or_else(crate::paid::enabled, crate::paid::is_app_active)
@@ -1585,12 +1638,35 @@ fn serve_free_connect(mut client: TcpStream, host: &str, port: u16) {
         return;
     }
 
-    if port == 443 && is_antigravity_support_host(host) && crate::settings::group_proxy_enabled() {
-        if let Err(mut client) = crate::group::tunnel(client, host, false) {
-            crate::dns_forwarder::log_proxy(&format!(
-                "Antigravity FREE: маршрут группы недоступен для {host}"
-            ));
-            client.write_all(RESP_BAD_GATEWAY).ok();
+    if port == 443 && is_antigravity_support_host(host) {
+        let mut c = match try_own_proxy(client, host, port) {
+            Ok(()) => return,
+            Err(returned) => returned,
+        };
+        if crate::settings::group_proxy_enabled() {
+            c = match crate::group::tunnel(c, host, false) {
+                Ok(()) => return,
+                Err(returned) => {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "Antigravity FREE: маршрут группы недоступен для {host} — пробуем напрямую"
+                    ));
+                    returned
+                }
+            };
+        }
+        c.set_read_timeout(None).ok();
+        match connect_bounded(host, port, TUNNEL_OPEN_BUDGET) {
+            Ok(upstream) => {
+                if c.write_all(RESP_ESTABLISHED).is_ok() {
+                    splice(c, upstream);
+                }
+            }
+            Err(err) => {
+                crate::dns_forwarder::log_proxy(&format!(
+                    "Antigravity FREE: прямой туннель к {host}:{port} не открылся: {err}"
+                ));
+                c.write_all(RESP_BAD_GATEWAY).ok();
+            }
         }
         return;
     }
@@ -2136,6 +2212,22 @@ fn serve_paid(mut client: TcpStream) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parse_private_ipv4_host_matches_only_rfc1918() {
+        for valid in ["10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.1.1"] {
+            assert!(parse_private_ipv4_host(valid).is_some(), "{valid}");
+        }
+        for rejected in [
+            "127.0.0.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "8.8.8.8",
+            "sheets.googleapis.com",
+        ] {
+            assert!(parse_private_ipv4_host(rejected).is_none(), "{rejected}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn connect_addrs_preserves_address_family_order() {
@@ -2522,5 +2614,39 @@ mod tests {
             assert_eq!(b.cause, "held");
         }
         assert!(b.addr.ends_with(&format!(":{held}")));
+    }
+
+    #[test]
+    fn antigravity_support_host_matches_oauth_and_rejects_unrelated() {
+        assert!(is_antigravity_support_host("oauth2.googleapis.com"));
+        assert!(is_antigravity_support_host("WWW.GOOGLEAPIS.COM"));
+        assert!(is_antigravity_support_host("Accounts.Google.Com"));
+        assert!(!is_antigravity_support_host("example.com"));
+        assert!(!is_antigravity_support_host("cloudcode-pa.googleapis.com"));
+    }
+
+    #[test]
+    fn country_google_accounts_hosts_match_gemini_auth_and_google_domain() {
+        for host in [
+            "accounts.google.ru",
+            "accounts.google.de",
+            "accounts.google.nl",
+            "accounts.google.co.uk",
+            "accounts.google.com.tr",
+            "Accounts.Google.Ru.",
+        ] {
+            assert!(is_gemini_auth_host(host), "{host} should be auth host");
+            assert!(is_google_domain(host), "{host} should be google domain");
+        }
+        for bad in [
+            "accounts.google.evil.com",
+            "accounts.google.12",
+            "evil.accounts.google.ru",
+            "accounts.google.com.evil",
+            "www.google.ru",
+        ] {
+            assert!(!is_gemini_auth_host(bad), "{bad} must not be auth host");
+            assert!(!is_google_domain(bad), "{bad} must not be google domain");
+        }
     }
 }

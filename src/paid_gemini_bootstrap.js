@@ -35,6 +35,14 @@
 
     if (aiuPort !== null && aiuApp) {
         const proxy = 'http://127.0.0.1:' + aiuPort;
+        process.env.HTTP_PROXY = proxy;
+        process.env.http_proxy = proxy;
+        process.env.HTTPS_PROXY = proxy;
+        process.env.https_proxy = proxy;
+        process.env.ALL_PROXY = proxy;
+        process.env.all_proxy = proxy;
+        process.env.NO_PROXY = 'localhost,127.0.0.1,::1';
+        process.env.no_proxy = 'localhost,127.0.0.1,::1';
         for (const key of ['proxy-server', 'proxy-bypass-list', 'no-proxy-server', 'proxy-pac-url', 'proxy-auto-detect', 'disable-quic', 'host-resolver-rules']) {
             aiuApp.commandLine.removeSwitch(key);
         }
@@ -56,12 +64,18 @@
             if (aiuSession && aiuSession.defaultSession) protect(aiuSession.defaultSession);
         }).catch(error => console.error('AI Unlocker: could not configure Gemini session proxy', error));
 
+        const isGoogleAuthHost = h => (
+            h === 'accounts.google.com'
+            || /^accounts\.google\.(?:[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/.test(h)
+        );
+
         const isInternalGeminiUrl = raw => {
             try {
                 const u = new URL(String(raw));
                 if (u.protocol !== 'https:') return false;
                 const h = u.hostname.toLowerCase();
-                return h === 'gemini.google.com'
+                return isGoogleAuthHost(h)
+                    || h === 'gemini.google.com'
                     || h === 'gemini.google'
                     || h === 'aistudio.google.com'
                     || h === 'makersuite.google.com'
@@ -75,13 +89,37 @@
             }
         };
 
+        let lastInternalUrl = '';
+        let lastInternalAt = 0;
+
+        const pickGeminiWindow = wins => {
+            const urlStarts = (win, prefix) => {
+                try {
+                    return win.webContents
+                        && typeof win.webContents.getURL === 'function'
+                        && win.webContents.getURL().toLowerCase().startsWith(prefix);
+                } catch (_) {
+                    return false;
+                }
+            };
+            return wins.find(w => urlStarts(w, 'https://accounts.google.'))
+                || wins.find(w => urlStarts(w, 'https://gemini.google.'))
+                || wins.find(w => typeof w.isFocused === 'function' && w.isFocused())
+                || wins.find(w => typeof w.isVisible === 'function' && w.isVisible())
+                || wins[0];
+        };
+
         const openInElectronWindow = url => {
             try {
+                const now = Date.now();
+                if (url === lastInternalUrl && now - lastInternalAt < 2000) return false;
                 const BW = aiuElectron && aiuElectron.BrowserWindow;
                 if (!BW || typeof BW.getAllWindows !== 'function') return false;
                 const wins = BW.getAllWindows().filter(w => w && !w.isDestroyed());
-                const win = wins[0];
+                const win = pickGeminiWindow(wins);
                 if (!win) return false;
+                lastInternalUrl = url;
+                lastInternalAt = now;
                 win.loadURL(url).catch(() => {});
                 if (typeof win.show === 'function') win.show();
                 if (typeof win.focus === 'function') win.focus();
@@ -102,8 +140,34 @@
             };
         }
 
+        const isCountryGoogleAuthUrl = raw => {
+            try {
+                const u = new URL(String(raw));
+                if (u.protocol !== 'https:') return false;
+                const h = u.hostname.toLowerCase();
+                return /^accounts\.google\.(?:[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/.test(h);
+            } catch (_) {
+                return false;
+            }
+        };
+
         aiuApp.on('web-contents-created', (_event, contents) => {
-            if (!contents || typeof contents.setWindowOpenHandler !== 'function') return;
+            if (!contents) return;
+            for (const method of ['on', 'addListener', 'prependListener']) {
+                if (typeof contents[method] !== 'function') continue;
+                const origMethod = contents[method].bind(contents);
+                contents[method] = function (eventName, listener) {
+                    if ((eventName === 'will-redirect' || eventName === 'will-navigate') && typeof listener === 'function') {
+                        const wrapped = function (event, url, ...rest) {
+                            if (isCountryGoogleAuthUrl(url)) return;
+                            return listener.call(this, event, url, ...rest);
+                        };
+                        return origMethod(eventName, wrapped);
+                    }
+                    return origMethod(eventName, listener);
+                };
+            }
+            if (typeof contents.setWindowOpenHandler !== 'function') return;
             const origSetHandler = contents.setWindowOpenHandler.bind(contents);
             const wrapHandler = handler => details => {
                 if (details && isInternalGeminiUrl(details.url)) {

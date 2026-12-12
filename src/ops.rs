@@ -217,6 +217,7 @@ pub struct Status {
     pub providers: Vec<ProviderRow>,
     pub paid_apps: Vec<crate::paid::PaidAppStatus>,
     pub paid_restart_needed: Vec<String>,
+    pub desktop_wsl_distro: Option<String>,
     /// Where **our own** service's connections leave. `None` when there was
     /// nothing to read, or no tunnel to read it against.
     ///
@@ -324,8 +325,12 @@ pub enum Cmd {
     RefreshPaidRestart,
     /// Repair Antigravity PAID configuration and restart stale Antigravity windows.
     FixPaidRestart,
+    /// Switch Antigravity 2.0 Desktop from WSL backend back to Windows and relaunch it.
+    SwitchDesktopFromWsl,
     #[cfg(target_os = "linux")]
     SetLinuxPaidRoute(crate::paid::PaidApp, bool, Option<PathBuf>),
+    #[cfg(windows)]
+    ScanWsl,
     Set(Cap, bool),
     AddPath(PathBuf),
     #[allow(dead_code)]
@@ -605,6 +610,28 @@ fn run_worker(
                 push_status(&mut ctx, Scan::System);
                 ctx.busy(None);
             }
+            Cmd::SwitchDesktopFromWsl => {
+                ctx.busy(Some("Переключаю Antigravity на Windows"));
+                #[cfg(windows)]
+                match crate::paid_windows::switch_antigravity_desktop_to_windows() {
+                    Ok(Some(distro)) => ctx.log(
+                        Level::Ok,
+                        format!(
+                            "Antigravity переключён с WSL ({distro}) на Windows и перезапущен."
+                        ),
+                    ),
+                    Ok(None) => ctx.log(
+                        Level::Ok,
+                        "WSL-режим Antigravity отключён, приложение перезапущено на Windows.",
+                    ),
+                    Err(error) => ctx.log(
+                        Level::Err,
+                        format!("Не удалось переключить Antigravity на Windows: {error}"),
+                    ),
+                }
+                push_status(&mut ctx, Scan::Settings);
+                ctx.busy(None);
+            }
             Cmd::Set(cap, on) => {
                 ctx.busy(Some(cap.title()));
                 apply(&mut ctx, cap, on);
@@ -701,6 +728,23 @@ fn run_worker(
                     }
                 }
                 push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
+            #[cfg(windows)]
+            Cmd::ScanWsl => {
+                ctx.busy(Some("Поиск agy в WSL"));
+                let found = crate::paid_wsl::scan_all_distros();
+                if found.is_empty() {
+                    ctx.log(Level::Warn, "Antigravity CLI (agy) не найден в дистрибутивах WSL.");
+                } else {
+                    for inst in &found {
+                        ctx.log(
+                            Level::Ok,
+                            format!("WSL {}: найден agy в {}", inst.distro, inst.linux_dir),
+                        );
+                    }
+                }
+                push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
             Cmd::Deactivate => {
@@ -1134,6 +1178,10 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         .collect();
     #[cfg(not(windows))]
     let paid_restart_needed = Vec::new();
+    #[cfg(windows)]
+    let desktop_wsl_distro = crate::paid_windows::antigravity_desktop_wsl_distro();
+    #[cfg(not(windows))]
+    let desktop_wsl_distro = None;
 
     Status {
         admin,
@@ -1164,6 +1212,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         paid_apps,
         paid_restart_needed,
         installs,
+        desktop_wsl_distro,
     }
     .with_settings_switches(&ctx.settings)
 }
@@ -1420,6 +1469,18 @@ fn collect_installs(
                 path: None,
             },
         });
+    }
+    #[cfg(windows)]
+    if crate::paid_wsl::wsl_available() {
+        let wsl_installs = crate::paid_wsl::discover_installs_fast();
+        if !rows.iter().any(|r| r.label == "Antigravity CLI (WSL)") {
+            rows.push(InstallRow {
+                label: "Antigravity CLI (WSL)",
+                patched: None,
+                manual: false,
+                path: wsl_installs.first().map(|i| i.unc_dir.clone()),
+            });
+        }
     }
     // Anything the user pointed at that does not answer to one of the three
     // names still gets a row - it is theirs, and dropping it silently would look
@@ -2968,6 +3029,7 @@ mod tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         }
     }
