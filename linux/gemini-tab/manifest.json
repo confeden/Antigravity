@@ -1,12 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "Gemini · AI Unlocker",
+  "name": "AI Unlocker",
   "description": "Открывает Gemini в текущем профиле Chrome через режим FREE или PAID, выбранный в AI Unlocker для Linux.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minimum_chrome_version": "105",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+gHFkzSkbY4E3VQpanCCOeXuzrIWoIcMtG2vlP89pwVC/zJv8AM2G2K3P1t1Q4VvEONJWAbpp93MwQnnH+AzHXN7vn5+H3/oVpSbBZz4e5qH+v+RRLyyDf89kukJLPVt/Kie1adKnRwU6sY1UfGi/Dm9b7NC/bS8jkFX2W4DunbxVYFrRusmS2iOG+o08KX0DJ+6b/JBAwTCNblVQTchAfE1Dyn0QNPQr846QtyDPydgm2hHDyb2yHfL7tRkMA+SSLTJt+CcMLGtCPdgDKigJguANGYQ270r7iSg4VH3j6RwZblGusvUdTsaY3Jor6QHQj85mxkdaAacgB5l1xQjQwIDAQAB",
   "incognito": "not_allowed",
   "permissions": ["nativeMessaging", "proxy"],
   "background": { "service_worker": "worker.js" },
-  "action": { "default_title": "Открыть Gemini через AI Unlocker" }
+  "action": { "default_title": "AI Unlocker · Открыть Gemini" }
 }

@@ -26,10 +26,48 @@ function setting(method, details) {
   });
 }
 
-function badge(text = "", title = "Открыть Gemini через AI Unlocker") {
-  return Promise.all([
-    chrome.action.setBadgeBackgroundColor({ color: text === "!" ? "#AE3326" : "#245D93" }),
-    chrome.action.setBadgeText({ text }),
+// Chrome can clip even four characters in the native badge. Fit the actual
+// ink bounds to the action icon and rasterize separately at each scale.
+function toolbarIcon(mode) {
+  const label = mode || "AI";
+  const color = { PAID: "#164bb5", FREE: "#00694a", AI: "#233654" }[label];
+  const images = {};
+  for (const size of [16, 20, 24, 28, 32, 40, 48, 64]) {
+    const ctx = new OffscreenCanvas(size, size).getContext("2d");
+    if (!ctx) throw new Error("Missing canvas context");
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.roundRect(0, 0, size, size, size / 5);
+    ctx.fill();
+    ctx.font = "800 64px sans-serif";
+    ctx.fillStyle = "#fff";
+    const m = ctx.measureText(label);
+    const inkWidth = m.actualBoundingBoxLeft + m.actualBoundingBoxRight;
+    const inkHeight = m.actualBoundingBoxAscent + m.actualBoundingBoxDescent;
+    if (!(inkWidth > 0 && inkHeight > 0)) throw new Error("Missing font metrics");
+    const width = size * (mode ? 0.88 : 0.70);
+    const height = size * (mode ? 0.50 : 0.57);
+    ctx.translate((size - width) / 2, (size - height) / 2);
+    ctx.scale(width / inkWidth, height / inkHeight);
+    ctx.fillText(label, m.actualBoundingBoxLeft, m.actualBoundingBoxAscent);
+    images[size] = ctx.getImageData(0, 0, size, size);
+  }
+  return images;
+}
+
+async function badge(text = "", title = "AI Unlocker · Открыть Gemini") {
+  const error = text === "!";
+  let overlay = error ? "!" : "";
+  try {
+    await chrome.action.setIcon({ imageData: toolbarIcon(error ? "" : text) });
+  } catch {
+    // A missing graphics context must not prevent opening or closing a route.
+    console.warn("AI Unlocker: toolbar icon unavailable, using a short badge.");
+    overlay = text.slice(0, 1);
+  }
+  await Promise.all([
+    chrome.action.setBadgeBackgroundColor({ color: error ? "#AE3326" : text === "FREE" ? "#00694a" : "#164bb5" }),
+    chrome.action.setBadgeText({ text: overlay }),
     chrome.action.setTitle({ title })
   ]);
 }
@@ -117,8 +155,8 @@ async function open(id) {
     const latest = await setting("get", { incognito: false });
     if (session.closed || !owns(latest, session)) throw new Error(conflict);
     await chrome.tabs.get(id);
+    await badge(session.route, "AI Unlocker · " + session.route + " · Gemini\nДля отключения закройте вкладки, открытые через значок.");
     tabs.add(id);
-    await badge(session.route, "Gemini · " + session.route + ". Для отключения закройте вкладки, открытые через значок.");
     return { ready: true };
   } catch (error) {
     if (session && !tabs.size) await stop();

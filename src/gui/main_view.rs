@@ -1997,7 +1997,7 @@ fn gemini_tab_options(state: &mut ViewState, ui: &mut egui::Ui, idle: bool) {
             widgets::hint(ui, message);
         }
         widgets::hint(ui, "В Chrome для Linux откройте chrome://extensions, включите режим разработчика и выберите «Загрузить распакованное расширение». Нажмите Ctrl+L и вставьте путь к папке. После обновления перезагрузите расширение.");
-        widgets::hint(ui, "Нажмите значок «Gemini · AI Unlocker» в Chrome. Чтобы сменить режим, закройте все открытые через него вкладки.");
+        widgets::hint(ui, "Закрепите «AI Unlocker» на панели Chrome. Нажмите значок, чтобы открыть Gemini. Для смены режима закройте все открытые через него вкладки.");
         if installed && ui.add_enabled(idle, egui::Button::new("Убрать подключение к Chrome")).clicked() {
             state.gemini_tab_message = Some(match tab::remove() {
                 Ok(()) => "Связь с Chrome отключена. Удалите расширение на странице chrome://extensions.".into(),
