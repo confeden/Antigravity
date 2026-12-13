@@ -97,6 +97,19 @@ pub fn clean_input_path(input: &str) -> String {
     }
     s = s.trim();
     s = s.trim_matches('"').trim_matches('\'').trim();
+    #[cfg(not(target_os = "windows"))]
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| (s == "~").then_some("")) {
+        if let Ok(home) = env::var("HOME") {
+            if !home.is_empty() {
+                let home = home.trim_end_matches('/');
+                return if rest.is_empty() {
+                    home.to_string()
+                } else {
+                    format!("{home}/{rest}")
+                };
+            }
+        }
+    }
     s.to_string()
 }
 
@@ -188,6 +201,7 @@ pub fn resolve_install_root(raw: &Path) -> Option<PathBuf> {
         "Antigravity IDE",
         "Antigravity",
         "agy",
+        "bin",
         "Programs\\Antigravity IDE",
         "Programs\\Antigravity",
         "resources",
@@ -275,6 +289,7 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         v.push(h.join(".agy"));
         v.push(h.join(".local/share/agy/bin"));
         v.push(h.join(".gemini/bin"));
+        v.push(h.join(".gemini/antigravity-cli/bin"));
     }
     // macOS: `.app` bundles in /Applications and ~/Applications; the install
     // root is the bundle's `Contents` (S80).
@@ -295,6 +310,7 @@ fn find_agy_dir() -> Option<PathBuf> {
     }
     dirs.push(PathBuf::from(format!("{}/.local/bin", home)));
     dirs.push(PathBuf::from(format!("{}/.agy/bin", home)));
+    dirs.push(PathBuf::from(format!("{}/.gemini/antigravity-cli/bin", home)));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/usr/bin"));
     // Never a snap dir: `/snap/bin/agy` is a read-only wrapper, not the real
@@ -898,5 +914,40 @@ mod tests {
         fs::write(base.join("agy"), b"binary").unwrap();
         assert!(is_install_root(&base));
         fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn resolve_install_root_finds_bin_subfolder_for_cli_parent() {
+        let base = env::temp_dir().join("ag_resolve_bin_sub_test");
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("antigravity-cli").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("agy"), b"binary").unwrap();
+        assert_eq!(
+            resolve_install_root(&base.join("antigravity-cli")),
+            Some(bin.clone())
+        );
+
+        let win_bin = base.join("agy-win").join("bin");
+        fs::create_dir_all(&win_bin).unwrap();
+        fs::write(win_bin.join("agy.exe"), b"binary").unwrap();
+        assert_eq!(
+            resolve_install_root(&base.join("agy-win")),
+            Some(win_bin)
+        );
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn clean_input_path_expands_leading_tilde_only() {
+        let home = env::var("HOME").unwrap();
+        let home_trimmed = home.trim_end_matches('/');
+        assert_eq!(
+            clean_input_path("~/.gemini/antigravity-cli/"),
+            format!("{home_trimmed}/.gemini/antigravity-cli/")
+        );
+        assert_eq!(clean_input_path("'~'"), home_trimmed);
+        assert_eq!(clean_input_path("~other/foo"), "~other/foo");
     }
 }

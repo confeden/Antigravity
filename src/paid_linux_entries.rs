@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 const DESKTOP_MARK: &str = "# AI Unlocker PAID entry ";
 const CLI_MARK: &str = "#!/bin/sh\n# AI Unlocker PAID CLI\n";
+const CLI_SHADOW_MARK: &str = "# AI Unlocker PAID CLI shadow ";
 const CLI_BACKUP: &str = ".agy-agunlocker-original";
 
 fn desktop_name(app: PaidApp) -> Option<&'static str> {
@@ -63,8 +64,56 @@ fn cli_wrapper(path: &Path) -> bool {
         })
 }
 
+fn shadow_cli_path_for(home: &Path) -> PathBuf {
+    home.join(".local/bin").join("agy")
+}
+
+fn shadow_cli_path() -> io::Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME не задан."))?;
+    Ok(shadow_cli_path_for(&fs::canonicalize(home)?))
+}
+
+fn read_shadow_target(path: &Path) -> Option<PathBuf> {
+    let text = read_user_entry(path).ok().flatten()?.0;
+    if !text.starts_with(CLI_MARK) {
+        return None;
+    }
+    let line = text.lines().nth(2)?;
+    let raw = line.strip_prefix(CLI_SHADOW_MARK)?;
+    let target: String = serde_json::from_str(raw).ok()?;
+    let target = PathBuf::from(target);
+    target.is_absolute().then_some(target)
+}
+
+fn path_precedes(path_env: Option<&std::ffi::OsStr>, preferred: &Path, other: &Path) -> bool {
+    let Some(path_env) = path_env else {
+        return false;
+    };
+    let normalize = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let preferred = normalize(preferred);
+    let other = normalize(other);
+    let mut preferred_idx = None;
+    let mut other_idx = None;
+    for (idx, entry) in std::env::split_paths(path_env).enumerate() {
+        let norm = normalize(&entry);
+        if preferred_idx.is_none() && norm == preferred {
+            preferred_idx = Some(idx);
+        }
+        if other_idx.is_none() && norm == other {
+            other_idx = Some(idx);
+        }
+    }
+    match (preferred_idx, other_idx) {
+        (Some(p), Some(o)) => p < o,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn native_cli(path: PathBuf) -> PathBuf {
-    if cli_wrapper(&path) {
+    if let Some(target) = read_shadow_target(&path) {
+        target
+    } else if cli_wrapper(&path) {
         path.with_file_name(CLI_BACKUP)
     } else {
         path
@@ -87,6 +136,9 @@ pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
                     })
             } else {
                 install.is_some_and(|dir| cli_wrapper(&dir.join("agy")))
+                    || shadow_cli_path()
+                        .ok()
+                        .is_some_and(|path| read_shadow_target(&path).is_some())
             };
             PaidAppStatus {
                 app,
@@ -161,6 +213,13 @@ pub(crate) fn restore(installs: &[PathBuf]) -> Vec<String> {
     for install in installs.iter().filter(|dir| cli_wrapper(&dir.join("agy"))) {
         if let Err(error) = set(PaidApp::AntigravityCli, Some(install), false) {
             errors.push(format!("Antigravity CLI ({}): {error}", install.display()));
+        }
+    }
+    if let Ok(shadow) = shadow_cli_path() {
+        if read_shadow_target(&shadow).is_some() {
+            if let Err(error) = fs::remove_file(&shadow) {
+                errors.push(format!("Antigravity CLI ({}): {error}", shadow.display()));
+            }
         }
     }
     errors
@@ -249,43 +308,100 @@ fn render_desktop(
 }
 
 fn set_cli(dir: &Path, launcher: &Path, paid: bool) -> io::Result<()> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME не задан."))?;
+    let path_env = std::env::var_os("PATH");
+    set_cli_in(dir, launcher, paid, Path::new(&home), path_env.as_deref())
+}
+
+fn set_cli_in(
+    dir: &Path,
+    launcher: &Path,
+    paid: bool,
+    home: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> io::Result<()> {
     let path = dir.join("agy");
     let backup = dir.join(CLI_BACKUP);
+    if read_shadow_target(&path).is_some() {
+        if !paid {
+            fs::remove_file(&path)?;
+        }
+        return Ok(());
+    }
     if cli_wrapper(&path) {
         if !paid {
             fs::rename(backup, path)?;
         }
         return Ok(());
     }
-    if !paid {
+    let home_canon = fs::canonicalize(home)?;
+    let dir_canon = fs::canonicalize(dir)?;
+    if dir_canon.starts_with(&home_canon) {
+        if !paid {
+            return Ok(());
+        }
+        if !path.is_file() {
+            return Err(io::Error::other("Исполняемый файл agy не найден."));
+        }
+        let launcher = launcher
+            .to_str()
+            .ok_or_else(|| io::Error::other("Некорректный путь AI Unlocker."))?;
+        let wrapper = format!(
+            "{CLI_MARK}exec {} {LAUNCH_FLAG} antigravity-cli -- \"$@\"\n",
+            crate::elevate::shell_quote(launcher)
+        );
+        fs::hard_link(&path, &backup).map_err(|error| {
+            io::Error::other(format!(
+                "Не удалось сохранить исходный agy ({}): {error}",
+                backup.display()
+            ))
+        })?;
+        if let Err(error) = atomic_entry(&path, &wrapper, 0o755) {
+            fs::remove_file(&backup)?;
+            return Err(error);
+        }
         return Ok(());
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME не задан."))?;
-    if !dir.starts_with(fs::canonicalize(home)?) {
-        return Err(io::Error::other(
-            "Для переключения режима agy нужна установка CLI в домашнем каталоге.",
-        ));
+
+    let shadow = shadow_cli_path_for(&home_canon);
+    let shadow_dir = shadow
+        .parent()
+        .ok_or_else(|| io::Error::other("Неверный путь ~/.local/bin."))?;
+    if !paid {
+        if read_shadow_target(&shadow).is_some() {
+            fs::remove_file(&shadow)?;
+        }
+        return Ok(());
     }
     if !path.is_file() {
         return Err(io::Error::other("Исполняемый файл agy не найден."));
     }
+    if read_shadow_target(&shadow).is_none() && fs::symlink_metadata(&shadow).is_ok() {
+        return Err(io::Error::other(
+            "В ~/.local/bin/agy уже существует другой файл — переключение режима системного agy невозможно.",
+        ));
+    }
+    if !path_precedes(path_env, shadow_dir, &dir_canon) {
+        return Err(io::Error::other(format!(
+            "Для переключения режима системного agy добавьте {} в начало PATH (перед {}) или установите CLI в домашний каталог.",
+            shadow_dir.display(),
+            dir_canon.display(),
+        )));
+    }
     let launcher = launcher
         .to_str()
         .ok_or_else(|| io::Error::other("Некорректный путь AI Unlocker."))?;
+    let target = fs::canonicalize(&path)?;
+    let target_str = target
+        .to_str()
+        .ok_or_else(|| io::Error::other("Некорректный путь agy."))?;
     let wrapper = format!(
-        "{CLI_MARK}exec {} {LAUNCH_FLAG} antigravity-cli -- \"$@\"\n",
+        "{CLI_MARK}{CLI_SHADOW_MARK}{}\nexec {} {LAUNCH_FLAG} antigravity-cli -- \"$@\"\n",
+        serde_json::to_string(target_str)?,
         crate::elevate::shell_quote(launcher)
     );
-    fs::hard_link(&path, &backup).map_err(|error| {
-        io::Error::other(format!(
-            "Не удалось сохранить исходный agy ({}): {error}",
-            backup.display()
-        ))
-    })?;
-    if let Err(error) = atomic_entry(&path, &wrapper, 0o755) {
-        fs::remove_file(&backup)?;
-        return Err(error);
-    }
+    fs::create_dir_all(shadow_dir)?;
+    atomic_entry(&shadow, &wrapper, 0o755)?;
     Ok(())
 }
 
@@ -358,5 +474,90 @@ mod tests {
         assert!(entry.contains(
             "Exec=\"/home/oppa/.local/share/ag-unlocker/ag_unlocker\" --paid-launch --gui antigravity-ide --\n"
         ));
+    }
+
+    #[test]
+    fn shadow_cli_wrapper_enables_resolves_native_and_restores() {
+        let base = std::env::temp_dir().join("ag_shadow_cli_ok");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let sys_dir = base.join("usr_bin");
+        let launcher = base.join("ag_unlocker");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(sys_dir.join("agy"), b"#!/bin/sh\necho real\n").unwrap();
+        fs::write(&launcher, b"#!/bin/sh\n").unwrap();
+
+        let local_bin = home.join(".local/bin");
+        let path_env = std::env::join_paths([&local_bin, &sys_dir]).unwrap();
+
+        set_cli_in(&sys_dir, &launcher, true, &home, Some(path_env.as_os_str())).unwrap();
+
+        let shadow = local_bin.join("agy");
+        assert!(shadow.is_file());
+        assert!(cli_wrapper(&shadow));
+        let expected_target = fs::canonicalize(sys_dir.join("agy")).unwrap();
+        assert_eq!(read_shadow_target(&shadow), Some(expected_target.clone()));
+        assert_eq!(native_cli(shadow.clone()), expected_target);
+        assert_eq!(
+            fs::read(sys_dir.join("agy")).unwrap(),
+            b"#!/bin/sh\necho real\n"
+        );
+
+        // Disabling via system dir removes shadow wrapper.
+        set_cli_in(&sys_dir, &launcher, false, &home, Some(path_env.as_os_str())).unwrap();
+        assert!(!shadow.exists());
+
+        // Re-enable, then disable via shadow dir directly.
+        set_cli_in(&sys_dir, &launcher, true, &home, Some(path_env.as_os_str())).unwrap();
+        assert!(shadow.is_file());
+        set_cli_in(&local_bin, &launcher, false, &home, Some(path_env.as_os_str())).unwrap();
+        assert!(!shadow.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shadow_cli_rejects_when_local_bin_not_ahead_in_path() {
+        let base = std::env::temp_dir().join("ag_shadow_cli_path");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let sys_dir = base.join("usr_bin");
+        let launcher = base.join("ag_unlocker");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(sys_dir.join("agy"), b"real").unwrap();
+        fs::write(&launcher, b"unlocker").unwrap();
+
+        let local_bin = home.join(".local/bin");
+        let reversed = std::env::join_paths([&sys_dir, &local_bin]).unwrap();
+        assert!(set_cli_in(&sys_dir, &launcher, true, &home, Some(reversed.as_os_str())).is_err());
+
+        let missing = std::env::join_paths([&sys_dir]).unwrap();
+        assert!(set_cli_in(&sys_dir, &launcher, true, &home, Some(missing.as_os_str())).is_err());
+        assert!(!local_bin.join("agy").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shadow_cli_refuses_to_overwrite_unrelated_local_bin_agy() {
+        let base = std::env::temp_dir().join("ag_shadow_cli_conflict");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let local_bin = home.join(".local/bin");
+        let sys_dir = base.join("usr_bin");
+        let launcher = base.join("ag_unlocker");
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(local_bin.join("agy"), b"custom-script").unwrap();
+        fs::write(sys_dir.join("agy"), b"real").unwrap();
+        fs::write(&launcher, b"unlocker").unwrap();
+
+        let path_env = std::env::join_paths([&local_bin, &sys_dir]).unwrap();
+        assert!(set_cli_in(&sys_dir, &launcher, true, &home, Some(path_env.as_os_str())).is_err());
+        assert_eq!(fs::read(local_bin.join("agy")).unwrap(), b"custom-script");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
