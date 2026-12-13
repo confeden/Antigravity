@@ -7,6 +7,60 @@ use std::time::Duration;
 
 use crate::update::{self, ReleaseAsset, ReleaseInfo};
 
+/// Open the full URL through the existing desktop's unelevated shell, without
+/// the `explorer.exe` command-line parser and its MAX_PATH truncation. Creating
+/// a new Shell.Application object would instead inherit our elevated identity.
+/// Call on a worker thread: this initializes a single-threaded COM apartment.
+pub fn open_url_from_desktop(url: &str) -> windows::core::Result<()> {
+    use windows::core::{Interface, BSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider,
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser,
+        ShellWindows, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    };
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    // Every interface and VARIANT below is owned and dropped before Apartment.
+    // No interface escapes this thread or outlives its initialized apartment.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = Apartment;
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let empty = VARIANT::default();
+        let mut hwnd = 0;
+        let desktop = windows.FindWindowSW(
+            &VARIANT::from(0i32), // CSIDL_DESKTOP
+            &empty,
+            SWC_DESKTOP,
+            &mut hwnd,
+            SWFO_NEEDDISPATCH,
+        )?;
+        let services: IServiceProvider = desktop.cast()?;
+        let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser)?;
+        let view = browser.QueryActiveShellView()?;
+        let dispatch: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+        let folder: IShellFolderViewDual = dispatch.cast()?;
+        let shell: IShellDispatch2 = folder.Application()?.cast()?;
+        shell.ShellExecute(
+            &BSTR::from(url),
+            &VARIANT::from(""),
+            &VARIANT::from(""),
+            &VARIANT::from("open"),
+            &VARIANT::from(1i32), // SW_SHOWNORMAL
+        )
+    }
+}
+
 const SHORTCUT: &str = r#"
 $root = (New-Object -ComObject WScript.Shell).SpecialFolders.Item('Startup')
 if (!$root) { throw 'Windows Startup folder is unavailable' }
@@ -218,6 +272,77 @@ pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    /// Exercise the real shell and default browser, including both sides of
+    /// Explorer's old 259-character limit. No Google account or token is used.
+    #[test]
+    #[ignore = "opens local test pages in the default browser; requires the Windows desktop"]
+    fn long_urls_reach_the_browser_intact() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        for length in [259, 260, 319, 2048, 8192] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let prefix = format!("{origin}/verify?plt=");
+            let suffix =
+                "&continue=https%3A%2F%2Fexample.com%2Fauth_success&comma=a,b&equals=a=b&authuser=";
+            let url = format!(
+                "{prefix}{}{suffix}",
+                "A".repeat(length - prefix.len() - suffix.len())
+            );
+            let expected = format!("GET {} HTTP/1.1", &url[origin.len()..]);
+            open_url_from_desktop(&url).expect("desktop shell opened the URL");
+
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "browser did not request {length}-character URL"
+                        );
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    Err(error) => panic!("local test listener: {error}"),
+                };
+                // Windows can inherit the listener's nonblocking mode.
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0 && request.len() + n <= 32768, "invalid HTTP request");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let first = request.lines().next().unwrap();
+                if first.starts_with("GET /favicon.ico ") {
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                    continue;
+                }
+                let body = format!(
+                    "<title>AI Unlocker URL test</title>URL length: {length}. Received intact: {}.",
+                    first == expected
+                );
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                assert_eq!(
+                    first, expected,
+                    "the {length}-character URL changed in transit"
+                );
+                break;
+            }
+        }
+    }
 
     #[test]
     fn only_a_digest_checked_installer_pair_can_update() {
