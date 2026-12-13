@@ -1,4 +1,4 @@
-﻿# Run inside the existing, same-user PAID transition. Tests supply isolated
+﻿# Legacy migration only. Never write a browser policy. Tests supply isolated
 # registry roots. No profile files or system-wide Internet Settings are edited.
 function Set-AiuBrowserRoute {
     param($UserRoot, $MachineRoot, [string]$Browser, [string]$Action, [int]$Port)
@@ -9,7 +9,7 @@ function Set-AiuBrowserRoute {
         default { throw 'Unknown browser.' }
     }
     $ports = @(53130, 43130, 44130, 45130, 46130, 47130, 48130)
-    if ($Action -notin @('check', 'verify', 'set', 'remove') -or $Port -notin $ports) {
+    if ($Action -notin @('verify', 'remove') -or $Port -notin $ports) {
         throw 'Invalid browser proxy operation.'
     }
     $firefox = $Browser -eq 'mozilla-firefox'
@@ -21,7 +21,7 @@ function Set-AiuBrowserRoute {
     $recommended = $null
     $userRecommended = $null
     try {
-        $write = $Action -in @('set', 'remove')
+        $write = $Action -eq 'remove'
         $owner = $UserRoot.OpenSubKey($receipt, $write)
         $old = if ($owner) { $owner.GetValue($Browser) }
         if ($null -ne $old -and ($old -isnot [int] -or $old -notin $ports)) {
@@ -32,8 +32,7 @@ function Set-AiuBrowserRoute {
         $server = '127.0.0.2:' + $targetPort
         $local = '<local>,localhost,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
         if ($firefox) {
-            # Publish Mode last, and remove it first. Locked makes this a
-            # temporary managed preference, preserving the user's prefs.js.
+            # Reverse order removes Mode before the other owned values.
             $values = [ordered]@{
                 HTTPProxy = $server
                 SSLProxy = $server
@@ -102,7 +101,6 @@ function Set-AiuBrowserRoute {
                 if ($firefox -or $name -like 'Proxy*') { throw $conflict }
             }
         }
-        if ($Action -eq 'check') { return }
         if ($Action -eq 'verify') {
             if ($null -eq $old -or !$key) { throw 'Browser proxy verification failed.' }
             foreach ($name in $values.Keys) {
@@ -111,26 +109,6 @@ function Set-AiuBrowserRoute {
                 }
             }
             return
-        }
-        if (!$owner) { $owner = $UserRoot.CreateSubKey($receipt) }
-        # Write intent before the first value so rollback can recover a partial set.
-        $owner.SetValue($Browser, $Port, [Microsoft.Win32.RegistryValueKind]::DWord)
-        if (!$key) {
-            $owner.SetValue($createdKey, 1)
-            $key = $UserRoot.CreateSubKey($policy)
-        }
-        foreach ($name in $values.Keys) {
-            $value = $values[$name]
-            $kind = if ($value -is [int]) { 'DWord' } else { 'String' }
-            if ($key.GetValueNames() -contains $name) {
-                if ($null -eq $old -or $key.GetValueKind($name) -ne $kind -or
-                    $key.GetValue($name) -cne $value) { throw $conflict }
-            } else {
-                $key.SetValue($name, $value, [Microsoft.Win32.RegistryValueKind]$kind)
-            }
-            if ($key.GetValueKind($name) -ne $kind -or $key.GetValue($name) -cne $value) {
-                throw 'Browser proxy verification failed.'
-            }
         }
     } finally {
         foreach ($opened in @($key, $machine, $owner, $recommended, $userRecommended)) {

@@ -192,7 +192,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 76 = Detect Google safety/unsafe blocks in Antigravity status and eliminate hot-loop PROCESS_VM_READ in ChatGPT launch guard.
 /// 77 = Reserve the separate Windows browser listener for opted-in PAID applications.
 /// 78 = Report the source interfaces of forwarded application connections on Windows.
-pub const RELAY_VERSION: u32 = 78;
+/// 79 = Retire the all-sites browser listener. The extension owns its scoped route.
+pub const RELAY_VERSION: u32 = 79;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

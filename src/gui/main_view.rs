@@ -77,6 +77,8 @@ pub(super) struct ViewState {
     free_clipboard_checked_at: Option<Instant>,
     #[cfg(target_os = "linux")]
     gemini_tab_message: Option<String>,
+    #[cfg(windows)]
+    pub(super) web: super::web_extension::Panel,
     relay_path_copied: Option<Instant>,
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
@@ -138,6 +140,8 @@ impl ViewState {
 }
 
 pub fn view(app: &mut App, ui: &mut egui::Ui) {
+    #[cfg(windows)]
+    app.main_view.web.poll();
     #[cfg(any(windows, target_os = "linux"))]
     if app.main_view.page != Page::Overview {
         app.paid_activation.dismiss_device_popup();
@@ -581,6 +585,8 @@ fn license_header(ui: &mut egui::Ui, label: &str, active: bool) {
 
 fn license(app: &mut App, ui: &mut egui::Ui) {
     let paid = crate::paid::enabled();
+    #[cfg(windows)]
+    let paid = paid || app.main_view.web.selected() == crate::browser_web::Mode::Paid;
     let colors = theme::palette(ui);
     let group = app.status.as_ref().map(|status| status.group_proxy.clone());
     let saved = proxy_configured(app, Cap::GroupProxy);
@@ -739,7 +745,12 @@ fn free_license_block(
     state: Option<&State>,
 ) {
     let colors = theme::palette(ui);
-    let free_active = saved && matches!(state, Some(State::On));
+    let desktop_free = saved && matches!(state, Some(State::On));
+    #[cfg(windows)]
+    let web_free = saved && app.main_view.web.selected() == crate::browser_web::Mode::Free;
+    #[cfg(not(windows))]
+    let web_free = false;
+    let free_active = desktop_free || web_free;
     let free_rejected = saved && matches!(state, Some(State::Partial(_)));
     let enabled = !app.is_busy() && app.main_view.saving_proxy.is_none();
     ui.horizontal(|ui| {
@@ -756,7 +767,9 @@ fn free_license_block(
             && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
         #[cfg(not(windows))]
         let paid_in_use = false;
-        let (status, color) = if free_active {
+        let (status, color) = if web_free && !desktop_free {
+            ("В браузерах выбран FREE", colors.ok)
+        } else if free_active {
             ("Лицензия FREE: активна", colors.ok)
         } else if paid_in_use {
             ("Не используется: активен PAID", colors.ok)
@@ -776,6 +789,17 @@ fn free_license_block(
                     "Включить FREE"
                 };
                 if ui.add_enabled(enabled, egui::Button::new(action)).clicked() {
+                    #[cfg(windows)]
+                    if web_free {
+                        if let Err(error) = crate::browser_web::set_mode(crate::browser_web::Mode::Off) {
+                            app.main_view.proxy_saved = Some((Cap::GroupProxy, Err(error)));
+                            return;
+                        }
+                        app.main_view.web.invalidate();
+                        if !desktop_free {
+                            return;
+                        }
+                    }
                     app.worker.send(Cmd::Set(Cap::GroupProxy, !free_active));
                 }
             }
@@ -904,7 +928,7 @@ fn paid_license_block(
     });
     ui.add_space(3.0);
     #[cfg(windows)]
-    app.paid_activation.view_compact(ui, found_paid);
+    app.paid_activation.view_compact(ui, found_paid, &mut app.main_view.web);
     #[cfg(target_os = "linux")]
     app.paid_activation.view_storefront(ui);
     if let Some((color, text)) = paid_status_line(app, colors, paid) {
@@ -1463,7 +1487,11 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 widgets::hint(
                     ui,
-                    "FREE доступен для Antigravity и Gemini. Подключить PAID можно на вкладке «Обзор».",
+                    if cfg!(windows) {
+                        "FREE доступен для Antigravity, Gemini и Google AI Studio. Подключить PAID можно на вкладке «Обзор»."
+                    } else {
+                        "FREE доступен для Antigravity и Gemini. Подключить PAID можно на вкладке «Обзор»."
+                    },
                 );
             }
             #[cfg(windows)]
@@ -1522,33 +1550,13 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     #[cfg(windows)]
     {
         ui.add_space(12.0);
-        paid_group_section(
-            &mut app.main_view,
-            ui,
-            "Браузеры",
-            crate::paid::PaidGroup::Browsers,
-            &paid_apps,
-            idle,
-            paid_eligible,
-            &mut toggle_app,
-        );
-        let browsers = || paid_apps.iter().filter(|row| row.app.is_browser());
-        let found = browsers().filter(|row| row.found).count();
-        let selected = browsers().filter(|row| row.active).count();
-        if found > 1 || selected > 0 {
-            ui.horizontal_wrapped(|ui| {
-                let can_add = paid_eligible && browsers().any(|row| row.found && !row.active);
-                let enable = ui.add_enabled(
-                    idle && can_add, egui::Button::new("Включить все найденные браузеры"),
-                ).clicked();
-                let remove = ui.add_enabled(
-                    idle && selected > 0, egui::Button::new("Отключить браузеры"),
-                ).clicked();
-                if enable || remove {
-                    let next = next_browser_apps(&crate::paid::active_apps(), &paid_apps, enable);
-                    app.paid_activation.request_apps(next, ui.ctx());
-                }
-            });
+        ui.horizontal(|ui| {
+            product_icon(&mut app.main_view, ui, crate::paid::PaidGroup::Browsers);
+            section_title(ui, "Браузеры");
+        });
+        ui.separator();
+        if app.main_view.web.show(ui, &paid_apps, idle) {
+            app.paid_activation.request_apps(without_legacy_browsers(&crate::paid::active_apps()), ui.ctx());
         }
     }
     #[cfg(windows)]
@@ -1574,16 +1582,8 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
 }
 
 #[cfg(any(windows, test))]
-fn next_browser_apps(
-    active: &[crate::paid::PaidApp],
-    rows: &[crate::paid::PaidAppStatus],
-    enable: bool,
-) -> Vec<crate::paid::PaidApp> {
-    let mut next: Vec<_> = active.iter().copied().filter(|app| !app.is_browser()).collect();
-    if enable {
-        next.extend(rows.iter().filter(|row| row.app.is_browser() && row.found).map(|row| row.app));
-    }
-    next
+fn without_legacy_browsers(active: &[crate::paid::PaidApp]) -> Vec<crate::paid::PaidApp> {
+    active.iter().copied().filter(|app| !app.is_browser()).collect()
 }
 
 #[cfg(any(windows, test))]
@@ -1894,10 +1894,6 @@ fn paid_group_section(
         });
     });
     ui.separator();
-    if group == crate::paid::PaidGroup::Browsers {
-        widgets::hint(ui, "Отдельно от общей активации. HTTP и HTTPS во всех профилях выбранного браузера пойдут через PAID. Локальные адреса остаются доступны. Браузер может показать «Управляется вашей организацией».");
-        widgets::hint(ui, "После переключения перезапустите Firefox. Если сайты в Chrome или Edge не открываются, перезапустите и их. При недоступности PAID прямой выход в интернет блокируется.");
-    }
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
             ui.separator();
@@ -2729,6 +2725,10 @@ fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
         ui.set_max_width(420.0);
         section_title(ui, "Полная деактивация");
         ui.label("Antigravity будет закрыт. Патчи будут сняты, обход выключен, фоновые службы и данные анлокера удалены.");
+        #[cfg(windows)]
+        if crate::browser_web::root().is_dir() {
+            ui.label("Расширение AI Unlocker останется в браузере с выключенным маршрутом.");
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let confirm = widgets::command(ui, widgets::POWER, "Деактивировать", false, !app.is_busy()).clicked();
             let cancel = ui.button("Отмена").clicked();
@@ -4290,15 +4290,11 @@ mod panel_tests {
     }
 
     #[test]
-    fn browser_group_changes_only_installed_browsers_and_preserves_other_routes() {
-        use crate::paid::{PaidApp::*, PaidAppStatus};
-        let active = [CodexCli, Chrome, Edge];
-        let rows = [Chrome, Firefox, Edge, ClaudeDesktop].map(|app| PaidAppStatus {
-            app, active: active.contains(&app), found: app != Edge, path_hint: None,
-        });
-        assert_eq!(next_browser_apps(&active, &rows, true), [CodexCli, Chrome, Firefox]);
-        assert_eq!(next_browser_apps(&active, &rows, false), [CodexCli]);
-        assert_eq!(next_paid_apps_after_toggle(&active, &rows, Chrome, false), [CodexCli]);
+    fn migrating_browser_policies_preserves_selected_desktop_apps() {
+        use crate::paid::PaidApp::*;
+        let active = [CodexCli, Chrome, Edge, ClaudeDesktop, Firefox];
+        assert_eq!(without_legacy_browsers(&active), [CodexCli, ClaudeDesktop]);
+        assert!(without_legacy_browsers(&[Chrome]).is_empty());
     }
 
     #[test]

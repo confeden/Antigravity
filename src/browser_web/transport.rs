@@ -1,0 +1,442 @@
+//! One native port per extension profile. Each enabled generation owns a fresh
+//! loopback listener. OFF and route changes revoke existing tunnels as well.
+use super::{mode, network, sites, Mode, PaidApp, Site};
+use crate::paid_windows::browsers;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_SOCKETS: usize = 96;
+const DENIED: &[u8] = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const FAILED: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Request {
+    Watch { version: u8 },
+    Observe { id: u32, site: String, ip: IpAddr },
+}
+
+fn receive(input: &mut impl Read) -> io::Result<Request> {
+    let mut prefix = [0; 4];
+    input.read_exact(&mut prefix)?;
+    let len = u32::from_le_bytes(prefix) as usize;
+    if !(1..=1024).contains(&len) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut body = vec![0; len];
+    input.read_exact(&mut body)?;
+    serde_json::from_slice(&body).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn send(output: &mut impl Write, value: Value) -> io::Result<()> {
+    let body = value.to_string();
+    output.write_all(&(body.len() as u32).to_le_bytes())?;
+    output.write_all(body.as_bytes())?;
+    output.flush()
+}
+
+enum Event {
+    Closed,
+    Frame(Request),
+    Failed(u16, &'static Site),
+    Proxy(u64, network::SystemProxy),
+}
+
+fn request(input: &mut impl Read, route: Mode) -> Option<(&'static Site, String)> {
+    // Leave the TLS stream exactly where the browser starts it. No plain HTTP,
+    // implicit ports, URL-style targets, IPv4/IPv6 literals or wildcard suffixes.
+    let mut header = Vec::new();
+    let mut byte = [0; 1];
+    while !header.ends_with(b"\r\n\r\n") {
+        if header.len() >= 16 * 1024 {
+            return None;
+        }
+        input.read_exact(&mut byte).ok()?;
+        header.push(byte[0]);
+    }
+    let mut fields = std::str::from_utf8(&header)
+        .ok()?
+        .lines()
+        .next()?
+        .split(' ');
+    if fields.next()? != "CONNECT" {
+        return None;
+    }
+    let target = fields.next()?.strip_suffix(":443")?;
+    if !matches!(fields.next()?, "HTTP/1.1" | "HTTP/1.0") || fields.next().is_some() {
+        return None;
+    }
+    let host = target
+        .strip_suffix('.')
+        .unwrap_or(target)
+        .to_ascii_lowercase();
+    Some((route.site(&host)?, host))
+}
+
+#[derive(Default)]
+struct Sockets {
+    closed: AtomicBool,
+    clients: Mutex<Vec<Weak<TcpStream>>>,
+}
+
+impl Sockets {
+    fn open(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+
+    fn track(&self, client: &Arc<TcpStream>) -> bool {
+        let Ok(mut clients) = self.clients.lock() else {
+            return false;
+        };
+        clients.retain(|c| c.strong_count() > 0);
+        if clients.len() >= MAX_SOCKETS || !self.open() {
+            return false;
+        }
+        clients.push(Arc::downgrade(client));
+        true
+    }
+
+    fn revoke(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(clients) = self.clients.lock() {
+            for client in clients.iter().filter_map(Weak::upgrade) {
+                let _ = client.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+struct Route {
+    port: u16,
+    sockets: Arc<Sockets>,
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.sockets.revoke();
+        // Wake a blocked accept. No remote connect and no steady-state polling.
+        let _ = TcpStream::connect_timeout(
+            &([127, 0, 0, 1], self.port).into(),
+            Duration::from_millis(100),
+        );
+    }
+}
+
+fn serve(
+    mut client: &TcpStream,
+    browser: PaidApp,
+    mode: Mode,
+    sockets: &Sockets,
+    events: &mpsc::SyncSender<Event>,
+    port: u16,
+) -> io::Result<()> {
+    client.set_read_timeout(Some(Duration::from_secs(8)))?;
+    if !browsers::client(client).is_some_and(|peer| peer.app == browser) {
+        return client.write_all(DENIED);
+    }
+    let Some((site, host)) = request(&mut client, mode) else {
+        return client.write_all(DENIED);
+    };
+    if !sockets.open() {
+        return Ok(());
+    }
+    client.set_read_timeout(None)?;
+    let stream = client.try_clone()?;
+    let ok = match mode {
+        Mode::Free => crate::group::tunnel_browser(stream, &host, || sockets.open()).is_ok(),
+        Mode::Paid => crate::paid::serve_browser(stream, &host, || sockets.open()).is_ok(),
+        Mode::Off => false,
+    };
+    if !ok && sockets.open() {
+        // Only a group identifier crosses the pipe, never a request, header or URL.
+        let _ = events.try_send(Event::Failed(port, site));
+        client.write_all(FAILED)?;
+    }
+    Ok(())
+}
+
+impl Route {
+    fn start(browser: PaidApp, mode: Mode, events: mpsc::SyncSender<Event>) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let sockets = Arc::new(Sockets::default());
+        let pool = sockets.clone();
+        thread::Builder::new()
+            .name("web-listener".into())
+            .spawn(move || {
+                for accepted in listener.incoming() {
+                    if !pool.open() {
+                        break;
+                    }
+                    let client = match accepted {
+                        Ok(tcp) => Arc::new(tcp),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    if !pool.track(&client) {
+                        continue;
+                    }
+                    let sockets = pool.clone();
+                    let events = events.clone();
+                    if thread::Builder::new()
+                        .name("web-tunnel".into())
+                        .spawn(move || {
+                            // A closed browser socket or cancelled request ends this tunnel only.
+                            let _ = serve(&client, browser, mode, &sockets, &events, port);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                pool.revoke();
+            })?;
+        Ok(Self { port, sockets })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct State(Mode, &'static str, u16);
+
+pub(super) fn watch(firefox: bool) -> io::Result<()> {
+    let browser = network::browser_parent(firefox).ok_or(io::ErrorKind::PermissionDenied)?;
+    let mut input = io::stdin();
+    if !matches!(receive(&mut input)?, Request::Watch { version: 1 }) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let _presence = super::presence(browser, true);
+    let mut output = io::stdout().lock();
+    let (sender, events) = mpsc::sync_channel(64);
+    let controls = sender.clone();
+    thread::spawn(move || {
+        while let Ok(frame) = receive(&mut input) {
+            if controls.send(Event::Frame(frame)).is_err() {
+                return;
+            }
+        }
+        let _ = controls.send(Event::Closed);
+    });
+
+    // WPAD discovery may block. Do not let it delay OFF, pipe closure or a revoked licence.
+    let (check, checks) = mpsc::sync_channel(1);
+    let results = sender.clone();
+    if !firefox {
+        thread::spawn(move || {
+            let mut probe = network::ProxyCheck::default();
+            while let Ok(generation) = checks.recv() {
+                if results
+                    .send(Event::Proxy(generation, probe.read()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    let mut generation = 0u64;
+    let mut selected = Mode::Off;
+    let mut route: Option<Route> = None;
+    let mut reported: Option<State> = None;
+    let mut proxy = None;
+    let mut probing = false;
+    let mut read_at = Instant::now();
+    let mut probe_at = read_at;
+    let mut refresh = true;
+    loop {
+        let now = Instant::now();
+        if refresh || now >= read_at {
+            refresh = false;
+            read_at = now + Duration::from_millis(750);
+            let requested = mode();
+            if requested != selected {
+                route = None;
+                selected = requested;
+                proxy = None;
+                generation = generation.wrapping_add(1);
+                probe_at = now;
+            }
+            let reason = if selected == Mode::Off {
+                "off"
+            } else if crate::paid::active_apps().iter().any(|a| a.is_browser()) {
+                "legacy"
+            } else if !selected.available() {
+                "license"
+            } else if firefox {
+                "ready"
+            } else {
+                if !probing && now >= probe_at {
+                    check
+                        .send(generation)
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    probing = true;
+                    probe_at = now + Duration::from_secs(2);
+                }
+                match proxy {
+                    Some(network::SystemProxy::Configured) => "system",
+                    Some(network::SystemProxy::Unknown) => "unknown",
+                    Some(network::SystemProxy::Direct) => "ready",
+                    None => "pending",
+                }
+            };
+            if reason != "ready" || route.as_ref().is_some_and(|r| !r.sockets.open()) {
+                route = None;
+            }
+            let reason = if reason == "ready" && route.is_none() {
+                match Route::start(browser, selected, sender.clone()) {
+                    Ok(new_route) => {
+                        route = Some(new_route);
+                        "ready"
+                    }
+                    Err(_) => "listener",
+                }
+            } else {
+                reason
+            };
+            let state = State(selected, reason, route.as_ref().map_or(0, |r| r.port));
+            if reported != Some(state) {
+                send(
+                    &mut output,
+                    json!({"type":"state", "version":1, "mode":selected.label(),
+                    "reason":reason, "port":state.2}),
+                )?;
+                reported = Some(state);
+            }
+        }
+        match events.recv_timeout(read_at.saturating_duration_since(Instant::now())) {
+            Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Event::Frame(Request::Watch { .. })) => {
+                return Err(io::ErrorKind::InvalidData.into())
+            }
+            Ok(Event::Frame(Request::Observe { id, site, ip })) => {
+                if sites().iter().any(|s| s.key == site && selected.allows(s)) {
+                    let vpn = network::browser_vpn(browser, ip);
+                    send(
+                        &mut output,
+                        json!({"type":"evidence","id":id,"site":site,"vpn":vpn}),
+                    )?;
+                }
+            }
+            Ok(Event::Failed(port, site)) if route.as_ref().is_some_and(|r| r.port == port) => {
+                send(
+                    &mut output,
+                    json!({"type":"failed","site":site.key,"port":port}),
+                )?;
+            }
+            Ok(Event::Failed(..)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Event::Proxy(id, result)) => {
+                probing = false;
+                if generation == id {
+                    proxy = Some(result);
+                }
+                refresh = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_frames_accept_only_the_local_protocol() {
+        let mut frame = vec![];
+        send(&mut frame, json!({"op":"watch","version":1})).unwrap();
+        assert!(matches!(
+            receive(&mut frame.as_slice()).unwrap(),
+            Request::Watch { version: 1 }
+        ));
+        for msg in [
+            json!({"op":"watch", "version":1, "url":"https://example.org/"}),
+            json!({"op":"route", "host":"example.org"}),
+            json!({"op":"observe", "id":1, "site":"gemini", "ip":"example.org"}),
+        ] {
+            frame.clear();
+            send(&mut frame, msg).unwrap();
+            assert!(receive(&mut frame.as_slice()).is_err());
+        }
+        assert!(receive(&mut 1025u32.to_le_bytes().as_slice()).is_err());
+    }
+
+    #[test]
+    fn accepts_only_an_exact_tiered_https_connect_and_preserves_tls_bytes() {
+        let mut good =
+            &b"CONNECT GEMINI.GOOGLE.COM.:443 HTTP/1.1\r\nHost: gemini.google.com:443\r\n\r\nTLS"[..];
+        assert_eq!(
+            request(&mut good, Mode::Free).unwrap().1,
+            "gemini.google.com"
+        );
+        assert_eq!(good, b"TLS");
+        for (addr, free, paid) in [
+            ("claude.ai:443", false, true),
+            ("chatgpt.com:443", false, true),
+            ("aistudio.google.com:443", true, true),
+            ("example.org:443", false, false),
+            ("gemini.google.com:80", false, false),
+            ("gemini.google.com:443@evil.org:443", false, false),
+            ("127.0.0.1:443", false, false),
+            ("gemini.google.com:8443", false, false),
+            ("gemini.google.com:443 extra", false, false),
+        ] {
+            let header = format!("CONNECT {addr} HTTP/1.1\r\n\r\n");
+            assert_eq!(request(&mut header.as_bytes(), Mode::Free).is_some(), free);
+            assert_eq!(request(&mut header.as_bytes(), Mode::Paid).is_some(), paid);
+            assert!(request(&mut header.as_bytes(), Mode::Off).is_none());
+        }
+        let http = b"GET https://chatgpt.com/ HTTP/1.1\r\n\r\n";
+        assert!(request(&mut http.as_slice(), Mode::Paid).is_none());
+        let large = format!(
+            "CONNECT chatgpt.com:443 HTTP/1.1\r\nX: {}\r\n\r\n",
+            "a".repeat(16_384)
+        );
+        assert!(request(&mut large.as_bytes(), Mode::Paid).is_none());
+    }
+
+    #[test]
+    fn a_local_non_browser_cannot_open_an_allowed_destination() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        assert_eq!(
+            crate::portcheck::client_pid(&peer),
+            Some(std::process::id())
+        );
+        local
+            .write_all(b"CONNECT gemini.google.com:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let (tx, _) = mpsc::sync_channel(1);
+        serve(
+            &peer,
+            PaidApp::Chrome,
+            Mode::Free,
+            &Sockets::default(),
+            &tx,
+            0,
+        )
+        .unwrap();
+        let mut response = vec![0; DENIED.len()];
+        local.read_exact(&mut response).unwrap();
+        assert_eq!(response, DENIED);
+    }
+
+    #[test]
+    fn switching_modes_shuts_down_live_sockets() {
+        let pool = Sockets::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut other = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        other
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let socket = Arc::new(listener.accept().unwrap().0);
+        assert!(pool.track(&socket));
+        pool.revoke();
+        assert_eq!(other.read(&mut [0u8; 1]).unwrap(), 0);
+        assert!(!pool.track(&socket));
+    }
+}

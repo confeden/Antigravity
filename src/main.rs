@@ -19,6 +19,8 @@ use std::time::Duration;
 
 mod asar;
 mod background;
+#[cfg(windows)]
+mod browser_web;
 mod canary;
 mod dns;
 mod deactivate;
@@ -672,6 +674,10 @@ pub fn install_label(install: &Path) -> &'static str {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = browser_web::dispatch() {
+        std::process::exit(code);
+    }
     #[cfg(target_os = "linux")]
     if env::args_os()
         .nth(1)
@@ -787,7 +793,12 @@ fn main() {
                     .collect()
             };
             let result = paid_windows::check_worker_user(env::args().nth(4).as_deref())
-                .and_then(|()| paid_windows::apply_apps(&apps));
+                .and_then(|()| {
+                    if apps.iter().any(|app| app.is_browser()) {
+                        return Err("Для браузеров подключите расширение на вкладке «Интеграция».".into());
+                    }
+                    paid_windows::apply_apps(&apps)
+                });
             if let Err(error) = result {
                 dns_forwarder::log_proxy(&error);
                 if let Some(path) = err_file {

@@ -2038,7 +2038,7 @@ fn disable_claude_code_at(settings_path: &Path, backup_path: &Path) -> Result<()
 fn normalize_apps(desired: &[PaidApp]) -> Vec<PaidApp> {
     PaidApp::ALL
         .into_iter()
-        .filter(|app| desired.contains(app) && app.paid_implemented())
+        .filter(|app| desired.contains(app) && app.include_in_bulk())
         .collect()
 }
 
@@ -2337,7 +2337,6 @@ pub(crate) fn kill_switch_status(apps: &[PaidApp]) -> bool {
 
 struct StrictTargets {
     programs: Vec<PathBuf>,
-    browser_programs: Vec<PathBuf>,
     desktop_programs: Vec<PathBuf>,
     loopback_programs: Vec<PathBuf>,
     packages: Vec<&'static str>,
@@ -2351,9 +2350,11 @@ struct StrictTargets {
 
 impl StrictTargets {
     fn find(apps: &[PaidApp]) -> Result<Self, String> {
+        if apps.iter().any(|app| app.is_browser()) {
+            return Err("Для браузеров подключите расширение AI Unlocker.".into());
+        }
         let mut targets = Self {
             programs: Vec::new(),
-            browser_programs: Vec::new(),
             desktop_programs: Vec::new(),
             loopback_programs: Vec::new(),
             packages: Vec::new(),
@@ -2486,13 +2487,6 @@ impl StrictTargets {
             let root = exe.parent().ok_or("Не найден каталог Gemini")?;
             collect_programs(root, &mut targets.programs).map_err(|error| error.to_string())?;
         }
-        for &app in apps.iter().filter(|app| app.is_browser()) {
-            let programs = browsers::installations(app);
-            if programs.is_empty() {
-                return Err(format!("Стандартная установка {} не найдена.", app.label()));
-            }
-            targets.browser_programs.extend(programs);
-        }
         targets.programs = dedup_paths_canonical(targets.programs);
         targets.desktop_programs = dedup_paths_canonical(targets.desktop_programs);
         targets.loopback_programs = dedup_paths_canonical(targets.loopback_programs);
@@ -2500,8 +2494,6 @@ impl StrictTargets {
     }
 
     fn merge(&mut self, other: Self) {
-        self.browser_programs.extend(other.browser_programs);
-        self.browser_programs = dedup_paths_canonical(std::mem::take(&mut self.browser_programs));
         self.programs.extend(other.programs);
         self.programs = dedup_paths_canonical(std::mem::take(&mut self.programs));
         self.desktop_programs.extend(other.desktop_programs);
@@ -2541,7 +2533,6 @@ impl StrictTargets {
     ) -> (Self, Vec<PaidApp>) {
         let mut combined = Self {
             programs: Vec::new(),
-            browser_programs: Vec::new(),
             desktop_programs: Vec::new(),
             loopback_programs: Vec::new(),
             packages: Vec::new(),
@@ -2585,16 +2576,7 @@ impl StrictTargets {
     }
 
     fn install(&self, apps: &[PaidApp], port: u16) -> Result<(), String> {
-        self.install_before_proxies(apps, port, None)
-    }
-
-    fn install_before_proxies(
-        &self, apps: &[PaidApp], port: u16, restore_apps: Option<&[PaidApp]>,
-    ) -> Result<(), String> {
         verify_paid_listener(port)?;
-        if !self.browser_programs.is_empty() {
-            browsers::verify_listener(port)?;
-        }
         let ipc = if let Some(hub) = &self.hub {
             hub.verify(port)?;
             Some(crate::paid_firewall::IdeIpc {
@@ -2629,7 +2611,6 @@ impl StrictTargets {
         crate::patch_ide::write_atomic(&marker, "pending").map_err(|error| error.to_string())?;
         let chatgpt_receipt = match crate::paid_firewall::install(
             &self.programs,
-            &self.browser_programs,
             &self.packages,
             &crate::background::installed_exe(),
             port,
@@ -2651,30 +2632,11 @@ impl StrictTargets {
                 };
             }
         };
-        // WFP has committed, but no proxy setting has changed yet. A failed
-        // listener recheck or receipt write must not strand a newly added
-        // browser behind a persistent block. Never republish an old receipt
-        // without actually restoring the filters it describes.
-        let result = self.publish_state(apps, port, chatgpt_receipt);
-        let (Err(error), Some(previous)) = (&result, restore_apps) else {
-            return result;
-        };
-        let restored = if previous.is_empty() {
-            clear_kill_switch()
-        } else {
-            StrictTargets::find(previous).and_then(|targets| targets.install(previous, port))
-        };
-        match restored {
-            Ok(()) => result,
-            Err(reason) => Err(format!("{error}. Восстановление защиты PAID: {reason}")),
-        }
+        self.publish_state(apps, port, chatgpt_receipt)
     }
 
     fn publish_state(&self, apps: &[PaidApp], port: u16, chatgpt_receipt: String) -> Result<(), String> {
         verify_paid_listener(port)?;
-        if !self.browser_programs.is_empty() {
-            browsers::verify_listener(port)?;
-        }
         let claude_deployments = if apps.contains(&PaidApp::ClaudeDesktop) {
             current_claude_deployments()
         } else {
@@ -2689,7 +2651,7 @@ impl StrictTargets {
             chatgpt_packages: self.chatgpt_packages.clone(),
             chatgpt_receipt,
             claude_deployments,
-            browser_programs: browsers::program_keys(&self.browser_programs),
+            browser_programs: Vec::new(),
             allow_plugin_direct: false,
         };
         state.verify(apps)?;
@@ -2741,7 +2703,7 @@ fn configure_app_proxies(
     previous: &[PaidApp], apps: &[PaidApp], port: u16, refresh: bool,
 ) -> Result<(), String> {
     let paid_url = &crate::proxy::url_at(port);
-    browsers::configure(previous, apps, port, refresh)?;
+    browsers::configure(previous, apps, port)?;
     if browser_only_transition(previous, apps, refresh) {
         // A browser-only change must not reconfigure FREE Gemini or NRPT.
         return Ok(());
@@ -2978,8 +2940,6 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
             .is_none_or(|state| !state.matches_route(&previous) || state.verified_chatgpt_packages().is_err());
     let reapply = refresh || (!previous.is_empty() && desired == previous);
     let browser_change = browser_only_transition(&previous, &desired, reapply);
-    let original_port = crate::proxy::paid_port();
-    browsers::preflight(&previous, &desired, original_port, reapply)?;
     let require_closed_chatgpt =
         || check_chatgpt_transition(&previous, &desired, chatgpt_refresh, running_for);
     require_closed_chatgpt()?;
@@ -3036,18 +2996,13 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     } else {
         crate::proxy::paid_port()
     };
-    if original_port != port {
-        browsers::preflight(&previous, &desired, port, true)?;
-    }
     if !browser_change {
         ensure_antigravity_patched(&desired)?;
     }
-    let restore_apps = desired.iter().any(|a| a.is_browser() && !previous.contains(a))
-        .then_some(previous.as_slice());
     if let Some((scope, apps)) = &hold {
-        scope.install_before_proxies(apps, port, restore_apps)?;
+        scope.install(apps, port)?;
     } else if let Some(scope) = next.as_ref().filter(|_| !removes) {
-        scope.install_before_proxies(&desired, port, restore_apps)?;
+        scope.install(&desired, port)?;
     }
     let result = (|| {
         if let Some(targets) = next.as_ref().filter(|_| !browser_change) {
@@ -3088,7 +3043,7 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     })();
     if let Err(error) = result {
         // Keep the kernel blocks until the previous proxy settings are restored.
-        let restore = configure_app_proxies(&desired, &previous, port, reapply)
+        let restore = configure_app_proxies(&desired, &normalize_apps(&previous), port, reapply)
             .and_then(|()| {
                 if previous.is_empty() && !desired.is_empty() {
                     if desired.contains(&PaidApp::AntigravityIde) {
@@ -3135,11 +3090,9 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
 pub fn start() -> Result<(), String> {
     require_admin()?;
     let installs = crate::ops::collect_install_rows_fast();
-    let active = crate::paid::active_apps();
     let found: Vec<PaidApp> = discover_apps(&installs)
         .into_iter()
-        .filter(|row| row.found && (row.app.include_in_bulk()
-            || (row.app.is_browser() && active.contains(&row.app))))
+        .filter(|row| row.found && row.app.include_in_bulk())
         .map(|row| row.app)
         .collect();
     if found.is_empty() {
@@ -3149,13 +3102,15 @@ pub fn start() -> Result<(), String> {
 }
 
 pub fn disable() -> Result<(), String> {
-    apply_apps(&[])
+    apply_apps(&[])?;
+    crate::browser_web::disable_paid()
 }
 
 pub fn clean() -> Result<(), String> {
+    crate::browser_web::set_mode(crate::browser_web::Mode::Off)?;
     let _transition = lock_transition()?;
     check_paid_cleanup()?;
-    browsers::configure(&[], &[], crate::proxy::paid_port(), false)?;
+    browsers::configure(&[], &[], crate::proxy::paid_port())?;
     if crate::paid::is_app_active(PaidApp::CodexCli) {
         configure_codex_cli(false)?;
     }
@@ -3552,6 +3507,13 @@ mod tests {
             panic!("an unchanged protected ChatGPT installation need not exit")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn legacy_browsers_never_enter_a_new_policy_or_firewall_selection() {
+        use PaidApp::*;
+        assert_eq!(normalize_apps(&[Chrome, Firefox, CodexCli, Edge]), vec![CodexCli]);
+        assert!(normalize_apps(&[Chrome, Edge]).is_empty());
     }
 
     #[test]
@@ -4611,7 +4573,6 @@ public static class Program {{
                 }
                 PaidApp::CodexCli => Ok(StrictTargets {
                     programs: vec![PathBuf::from(r"C:\Apps\codex.exe")],
-                    browser_programs: Vec::new(),
                     desktop_programs: Vec::new(),
                     loopback_programs: Vec::new(),
                     packages: Vec::new(),

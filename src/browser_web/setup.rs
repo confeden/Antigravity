@@ -1,0 +1,328 @@
+//! User-scoped Native Messaging registration. Never edits browser preferences,
+//! installs a policy, or impersonates a store installation.
+use super::{root, sites, PaidApp, CHROME_ID, FIREFOX_ID, HOST, SITES};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::System::Registry::{
+    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+};
+
+const PUBLIC_KEY: &str = include_str!("../../windows/ai-unlocker/chromium-key.txt");
+const FILES: &[(&str, &str)] = &[
+    ("sites.json", SITES),
+    (
+        "worker.js",
+        include_str!("../../windows/ai-unlocker/worker.js"),
+    ),
+    (
+        "notice.js",
+        include_str!("../../windows/ai-unlocker/notice.js"),
+    ),
+    (
+        "popup.html",
+        include_str!("../../windows/ai-unlocker/popup.html"),
+    ),
+    (
+        "popup.js",
+        include_str!("../../windows/ai-unlocker/popup.js"),
+    ),
+    (
+        "popup.css",
+        include_str!("../../windows/ai-unlocker/popup.css"),
+    ),
+];
+
+fn manifest(firefox: bool) -> Value {
+    let pages: Vec<_> = sites()
+        .iter()
+        .map(|s| format!("https://{}/*", s.hosts[0]))
+        .collect();
+    let mut hosts: Vec<_> = sites()
+        .iter()
+        .flat_map(|s| s.hosts.iter())
+        .map(|host| format!("https://{host}/*"))
+        .collect();
+    if firefox {
+        hosts.extend(
+            sites()
+                .iter()
+                .flat_map(|s| s.hosts.iter())
+                .map(|host| format!("wss://{host}/*")),
+        );
+    }
+    let mut m = json!({
+        "name": "AI Unlocker",
+        "description": "Gemini и Google AI Studio через FREE или PAID. ChatGPT и Claude через PAID. Управление в AI Unlocker для Windows.",
+        "version": crate::update::current_version(),
+        "manifest_version": 3,
+        "action": { "default_popup": "popup.html", "default_title": "AI Unlocker" },
+        "incognito": "not_allowed",
+        "permissions": ["nativeMessaging", "proxy", "webRequest", "alarms"],
+        "host_permissions": hosts,
+        "content_scripts": [{ "matches": pages, "js": ["notice.js"], "run_at": "document_start" }]
+    });
+    if firefox {
+        m["background"] = json!({ "scripts": ["worker.js"] });
+        m["browser_specific_settings"] = json!({
+            "gecko": {
+                "id": FIREFOX_ID, "strict_min_version": "140.0",
+                "data_collection_permissions": { "required": ["none"] }
+            }
+        });
+    } else {
+        m["minimum_chrome_version"] = json!("116");
+        m["background"] = json!({ "service_worker": "worker.js" });
+        m["key"] = json!(PUBLIC_KEY.trim());
+    }
+    m
+}
+
+fn native_manifest(firefox: bool, executable: &Path) -> Value {
+    let mut m = json!({
+        "name": HOST, "description": "AI Unlocker", "path": executable, "type": "stdio"
+    });
+    if firefox {
+        m["allowed_extensions"] = json!([FIREFOX_ID]);
+    } else {
+        m["allowed_origins"] = json!([format!("chrome-extension://{CHROME_ID}/")]);
+    }
+    m
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+fn key_for(app: PaidApp) -> Result<Vec<u16>, String> {
+    let vendor = match app {
+        PaidApp::Chrome => r"Google\Chrome",
+        PaidApp::Edge => r"Microsoft\Edge",
+        PaidApp::Firefox => "Mozilla",
+        _ => return Err("Неизвестный браузер.".into()),
+    };
+    Ok(wide(&format!(
+        r"Software\{vendor}\NativeMessagingHosts\{HOST}"
+    )))
+}
+
+fn registration(key: &[u16]) -> Result<Option<PathBuf>, String> {
+    let mut value = vec![0u16; 32768];
+    let mut bytes = (value.len() * 2) as u32;
+    // SAFETY: NUL-terminated key; byte count covers the writable UTF-16 buffer.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            ptr::null(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    match result {
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        ERROR_SUCCESS => {
+            let end = value.iter().position(|c| *c == 0).unwrap_or(value.len());
+            Ok(Some(PathBuf::from(String::from_utf16_lossy(&value[..end]))))
+        }
+        code => Err(format!(
+            "Не удалось проверить подключение расширения ({code})."
+        )),
+    }
+}
+
+fn register(key: &[u16], path: &Path) -> Result<(), String> {
+    if let Some(old) = registration(key)? {
+        return if old == path {
+            Ok(())
+        } else {
+            Err("У расширения уже есть другое подключение. Оно сохранено.".into())
+        };
+    }
+    let value = wide(&path.to_string_lossy());
+    // SAFETY: key and value are NUL-terminated; REG_SZ includes the terminator.
+    let result = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            ptr::null(),
+            REG_SZ,
+            value.as_ptr().cast(),
+            (value.len() * 2) as u32,
+        )
+    };
+    if result != ERROR_SUCCESS || registration(key)?.as_deref() != Some(path) {
+        return Err(format!(
+            "Не удалось подключить расширение к приложению ({result})."
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_directory(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Не найден локальный профиль Windows.".into());
+    }
+    fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    check_kind(path, true)
+}
+
+fn check_kind(path: &Path, directory: bool) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    const REPARSE: u32 = 0x400;
+    if meta.file_attributes() & REPARSE != 0 || meta.is_dir() != directory {
+        return Err(format!("Неподходящий путь расширения: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => {
+            check_kind(path, false)?;
+            fs::read_to_string(path)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn digest(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+fn install_files(dir: &Path, firefox: bool, executable: &Path) -> Result<PathBuf, String> {
+    let family = if firefox { "firefox" } else { "chromium" };
+    let folder = dir.join(family);
+    ensure_directory(dir)?;
+    ensure_directory(&folder)?;
+    let receipt = dir.join(format!("files-{family}.json"));
+    let previous: BTreeMap<String, String> = match read_optional(&receipt)? {
+        Some(text) => {
+            serde_json::from_str(&text).map_err(|_| "Повреждён список файлов расширения.")?
+        }
+        None => BTreeMap::new(),
+    };
+    let native = dir.join(format!("native-{family}.json"));
+    let mut files: Vec<_> = FILES
+        .iter()
+        .map(|(name, body)| (folder.join(name), body.to_string()))
+        .collect();
+    files.push((folder.join("manifest.json"), manifest(firefox).to_string()));
+    files.push((native, native_manifest(firefox, executable).to_string()));
+    let mut next = BTreeMap::new();
+    let mut changes = vec![];
+    for (path, body) in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        next.insert(name.clone(), digest(&body));
+        if let Some(old) = read_optional(&path)? {
+            if old == body {
+                continue;
+            }
+            if previous.get(&name) != Some(&digest(&old)) {
+                return Err(format!(
+                    "Файл {name} изменён вручную. AI Unlocker сохранил его."
+                ));
+            }
+        }
+        changes.push((path, body));
+    }
+    for (path, body) in changes {
+        crate::patch_ide::write_atomic(&path, &body).map_err(|e| e.to_string())?;
+    }
+    if next != previous {
+        let body = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+        crate::patch_ide::write_atomic(&receipt, &body).map_err(|e| e.to_string())?;
+    }
+    Ok(folder)
+}
+
+pub(crate) fn prepare(app: PaidApp) -> Result<PathBuf, String> {
+    let key = key_for(app)?;
+    let firefox = app == PaidApp::Firefox;
+    let dir = root();
+    let native = dir.join(if firefox {
+        "native-firefox.json"
+    } else {
+        "native-chromium.json"
+    });
+    if registration(&key)?.is_some_and(|p| p != native) {
+        return Err("У расширения уже есть другое подключение. Оно сохранено.".into());
+    }
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let folder = install_files(&dir, firefox, &executable)?;
+    register(&key, &native)?;
+    Ok(folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_is_repeatable_and_keeps_user_edits_and_unrelated_files() {
+        let root = std::env::temp_dir().join(format!(
+            "aiu-web-files-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let exe = root.join("AI Unlocker.exe");
+        let dir = install_files(&root, false, &exe).unwrap();
+        let note = dir.join("notes.txt");
+        fs::write(&note, "untouched").unwrap();
+        assert_eq!(
+            install_files(&root, false, &root.join("renamed.exe")).unwrap(),
+            dir
+        );
+        fs::write(dir.join("worker.js"), "modified").unwrap();
+        assert!(install_files(&root, false, &exe).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("worker.js")).unwrap(),
+            "modified"
+        );
+        assert_eq!(fs::read_to_string(note).unwrap(), "untouched");
+        assert!(install_files(&root, true, &exe)
+            .unwrap()
+            .join("manifest.json")
+            .is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn limited_permissions_and_stable_native_identity() {
+        for firefox in [false, true] {
+            let m = manifest(firefox);
+            assert_eq!(m["name"], "AI Unlocker");
+            assert_eq!(m["incognito"], "not_allowed");
+            assert_eq!(
+                m["content_scripts"][0]["matches"].as_array().unwrap().len(),
+                4
+            );
+            for host in m["host_permissions"].as_array().unwrap() {
+                let pattern = host.as_str().unwrap();
+                assert!(!pattern.contains("*.") && !pattern.contains("<all_urls>"));
+            }
+            let native = native_manifest(firefox, Path::new("program.exe"));
+            assert_eq!(native["name"], HOST);
+            assert_eq!(native["allowed_extensions"].is_array(), firefox);
+            assert_eq!(native["allowed_origins"].is_array(), !firefox);
+            assert_eq!(
+                m["permissions"],
+                json!(["nativeMessaging", "proxy", "webRequest", "alarms"])
+            );
+        }
+    }
+}

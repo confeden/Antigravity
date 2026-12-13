@@ -143,6 +143,10 @@ fn verdict(sources: &[IpAddr], rows: &[(IpAddr, Option<Link>)]) -> Option<Link> 
 
 pub(crate) fn sample() -> Option<Link> {
     let sources: Vec<_> = ACTIVE.lock().ok()?.keys().copied().collect();
+    sources_link(&sources)
+}
+
+pub(crate) fn sources_link(sources: &[IpAddr]) -> Option<Link> {
     if sources.is_empty() {
         return None;
     }
@@ -169,7 +173,7 @@ pub(crate) fn sample() -> Option<Link> {
                 .then(|| (addr, link(row.InterfaceIndex)))
         })
         .collect::<Vec<_>>();
-    verdict(&sources, &rows)
+    verdict(sources, &rows)
 }
 
 #[cfg(test)]

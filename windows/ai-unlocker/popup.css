@@ -1,0 +1,21 @@
+* { box-sizing: border-box }
+:root { color-scheme: light dark; --bg: #fff; --text: #192b44; --muted: #53647b; --line: #e3e9f1; --panel: #f0f5fc; --paid: #174eae; --free: #00684d; --warn: #99411b; --alert: #fff2df }
+body { margin: 0; width: 322px; padding: 18px; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI", sans-serif }
+header, li, a { display: flex; align-items: center; gap: 10px }
+h1 { margin: 0; font-size: 17px; font-weight: 650; flex: 1 }
+.mark { border-radius: 9px; padding: 4px 7px; color: white; background: #204fae; font-weight: 700 }
+b { font-size: 12px; color: var(--muted); background: var(--panel); padding: 4px 9px; border-radius: 8px }
+body[data-mode="PAID"] b, a { color: var(--paid) }
+body[data-mode="FREE"] b { color: var(--free) }
+p { padding: 11px 12px; margin: 15px 0 7px; border-radius: 10px; background: var(--panel) }
+body[data-warning="true"] p { background: var(--alert); color: var(--warn) }
+ul { padding: 0; margin: 0; list-style: none }
+li, a { justify-content: space-between }
+li { color: var(--muted); min-height: 41px; border-bottom: 1px solid var(--line) }
+a { flex: 1; text-decoration: none; font-weight: 600; padding: 9px 3px }
+a:hover, a:focus-visible { text-decoration: underline }
+small { font-size: 12px }
+footer { margin-top: 13px; font-size: 12px; color: var(--muted) }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #182332; --text: #f3f6fb; --muted: #b7c5d8; --line: #374456; --panel: #233750; --paid: #a4c7ff; --free: #88e4c0; --warn: #ffd3a0; --alert: #493328 }
+}

@@ -1068,7 +1068,7 @@ fn enabled_for_host(host: &str) -> bool {
 }
 
 pub fn tunnel(client: TcpStream, host: &str, same_gemini_exit: bool) -> Result<(), TcpStream> {
-    tunnel_when(client, host, same_gemini_exit, || enabled_for_host(host))
+    tunnel_when(client, host, same_gemini_exit, true, || enabled_for_host(host))
 }
 
 /// Only an explicit WSL Gemini FREE launch uses this path. Windows keeps the
@@ -1078,11 +1078,23 @@ pub(crate) fn tunnel_wsl_gemini(client: TcpStream, host: &str) -> Result<(), Tcp
     if crate::proxy::is_gate_host(host) || !crate::proxy::gemini_origin(host) {
         return Err(client);
     }
-    tunnel_when(client, host, true, crate::settings::wsl_gemini_group_enabled)
+    tunnel_when(client, host, true, true, crate::settings::wsl_gemini_group_enabled)
+}
+
+/// The extension has its own explicit switch. Never include a browser
+/// destination in the relay log or forward an unrelated site via FREE.
+#[cfg(windows)]
+pub(crate) fn tunnel_browser(
+    client: TcpStream, host: &str, enabled: impl Fn() -> bool,
+) -> Result<(), TcpStream> {
+    if !crate::browser_web::free_host(host) {
+        return Err(client);
+    }
+    tunnel_when(client, host, true, false, enabled)
 }
 
 fn tunnel_when(
-    mut client: TcpStream, host: &str, same_gemini_exit: bool, enabled: impl Fn() -> bool,
+    mut client: TcpStream, host: &str, same_gemini_exit: bool, record: bool, enabled: impl Fn() -> bool,
 ) -> Result<(), TcpStream> {
     let core = crate::proxy::is_gate_host(host);
     if !enabled() || (core && !available()) {
@@ -1133,12 +1145,14 @@ fn tunnel_when(
                     crate::routes::note_used(crate::routes::Kind::Group);
                     #[cfg(not(target_os = "windows"))]
                     crate::routes::note_upstream_source(&sock);
-                    crate::dns_forwarder::log_proxy(&format!(
-                        "{} #{} -> {}",
-                        route.label(),
-                        idx + 1,
-                        host
-                    ));
+                    if record {
+                        crate::dns_forwarder::log_proxy(&format!(
+                            "{} #{} -> {}",
+                            route.label(),
+                            idx + 1,
+                            host
+                        ));
+                    }
 
                     let mut check_at = Instant::now();
                     tls_pump(client, tls, sock, leftover, || {
@@ -1152,12 +1166,14 @@ fn tunnel_when(
                     return Ok(());
                 }
                 Err(why) => {
-                    crate::dns_forwarder::log_proxy(&format!(
-                        "{} #{}: {}",
-                        route.label(),
-                        idx + 1,
-                        scrub(&why)
-                    ));
+                    if record {
+                        crate::dns_forwarder::log_proxy(&format!(
+                            "{} #{}: {}",
+                            route.label(),
+                            idx + 1,
+                            scrub(&why)
+                        ));
+                    }
                     if core {
                         set_tunnel_ok(&server, false);
                     }

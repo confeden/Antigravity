@@ -2375,21 +2375,19 @@ fn tunnel_request(
 pub(crate) fn serve_browser(
     client: impl crate::group::TunnelClient,
     host: &str,
-    port: u16,
-    http: Option<&[u8]>,
     mut keep_open: impl FnMut() -> bool,
 ) -> Result<(), &'static str> {
-    if is_blocked_telemetry_host(host) || !keep_open() {
+    if !crate::browser_web::paid_host(host) || is_blocked_telemetry_host(host) || !keep_open() {
         return Err("denied");
     }
     let conn_id = next_conn_id();
     let device = Device::load().map_err(|_| "device")?;
-    let reply = tunnel_request(&device, host, port, &conn_id).map_err(|_| "gateway")?;
+    let reply = tunnel_request(&device, host, 443, &conn_id).map_err(|_| "gateway")?;
     if !keep_open() {
         return Err("disabled");
     }
     serve_with_reply_impl(
-        client, "browser", port, http, keep_open, &conn_id, reply, |_| {}, |_, _, _| {},
+        client, "browser", 443, None, keep_open, &conn_id, reply, |_| {}, |_, _, _| {},
     ).map_err(|_| "tunnel")
 }
 

@@ -63,6 +63,7 @@ struct Transition {
     desired: Vec<PaidApp>,
     inspect_apps: Vec<PaidApp>,
     enable_mode: bool,
+    disable_web: bool,
 }
 
 enum ResultValue {
@@ -84,7 +85,7 @@ pub(super) struct PaidActivation {
     #[cfg(windows)]
     pending_transition: Option<Transition>,
     #[cfg(windows)]
-    confirm: Option<(Vec<PaidApp>, bool, Vec<&'static str>)>,
+    confirm: Option<(Transition, Vec<&'static str>)>,
     next_check: Option<Instant>,
     last_check: Option<Instant>,
     was_focused: bool,
@@ -261,6 +262,11 @@ impl PaidActivation {
 
     #[cfg(windows)]
     pub(super) fn request_apps(&mut self, desired: Vec<PaidApp>, ctx: &egui::Context) {
+        self.request_routes(desired, false, ctx);
+    }
+
+    #[cfg(windows)]
+    fn request_routes(&mut self, desired: Vec<PaidApp>, disable_web: bool, ctx: &egui::Context) {
         if self.busy() {
             return;
         }
@@ -287,6 +293,7 @@ impl PaidActivation {
             desired,
             inspect_apps,
             enable_mode,
+            disable_web,
         });
         self.launch(Action::Inspect, ctx);
     }
@@ -344,6 +351,8 @@ impl PaidActivation {
             .as_ref()
             .map(|t| t.desired.clone())
             .unwrap_or_default();
+        #[cfg(windows)]
+        let disable_web = self.pending_transition.as_ref().is_some_and(|t| t.disable_web);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let thread = std::thread::Builder::new()
@@ -356,6 +365,7 @@ impl PaidActivation {
                         .map_err(DeviceError::from),
                     #[cfg(windows)]
                     Action::Apply => crate::paid_windows::transition_apps(&apply_apps)
+                        .and_then(|()| if disable_web { crate::browser_web::disable_paid() } else { Ok(()) })
                         .map(|()| ResultValue::Applied)
                         .map_err(DeviceError::from),
                     Action::Register => device
@@ -477,8 +487,7 @@ impl PaidActivation {
                         return;
                     }
                     if let Some(transition) = self.pending_transition.take() {
-                        self.confirm =
-                            Some((transition.desired, transition.enable_mode, running));
+                        self.confirm = Some((transition, running));
                     }
                 }
                 #[cfg(windows)]
@@ -685,33 +694,42 @@ impl PaidActivation {
         &mut self,
         ui: &mut egui::Ui,
         found_paid_apps: &[PaidApp],
+        web: &mut super::web_extension::Panel,
     ) {
         let selected = crate::paid::enabled();
-        let idle = !self.busy();
+        let web_paid = web.selected() == crate::browser_web::Mode::Paid;
+        let idle = !self.busy() && !web.busy();
         ui.horizontal_wrapped(|ui| {
             if selected {
                 if ui
                     .add_enabled(idle, egui::Button::new("Отключить PAID"))
                     .clicked()
                 {
-                    self.request_apps(Vec::new(), ui.ctx());
+                    self.request_routes(Vec::new(), true, ui.ctx());
                 }
             } else if self.license.eligible
                 && ui
                     .add_enabled(
                         idle,
                         egui::Button::new(
-                            egui::RichText::new("Включить PAID").color(egui::Color32::WHITE),
+                            egui::RichText::new(if web_paid { "Включить PAID для приложений" } else { "Включить PAID" })
+                                .color(egui::Color32::WHITE),
                         )
                         .fill(egui::Color32::from_rgb(28, 106, 63)),
                     )
                     .clicked()
             {
                 if found_paid_apps.is_empty() {
-                    self.note = Some("Приложения для общей активации не найдены. Браузеры можно выбрать на вкладке «Интеграция».".into());
+                    self.note = Some("Приложения для общей активации не найдены. Расширение для браузеров доступно на вкладке «Интеграция».".into());
                 } else {
                     self.request_apps(found_paid_apps.to_vec(), ui.ctx());
                 }
+            }
+            if !selected && web_paid
+                && ui.add_enabled(idle, egui::Button::new("Отключить PAID в браузерах")).clicked()
+            {
+                self.note = crate::browser_web::disable_paid().err();
+                web.invalidate();
             }
             self.view_storefront(ui);
         });
@@ -769,11 +787,11 @@ impl PaidActivation {
 
     #[cfg(windows)]
     pub(super) fn dialog(&mut self, ctx: &egui::Context) {
-        let Some((desired, enable_mode, names)) = &self.confirm else {
+        let Some((transition, names)) = &self.confirm else {
             return;
         };
-        let desired = desired.clone();
-        let enable_mode = *enable_mode;
+        let transition = transition.clone();
+        let enable_mode = transition.enable_mode;
         let dialog = egui::Modal::new(egui::Id::new("paid-routing-confirmation")).show(ctx, |ui| {
             ui.set_max_width(430.0);
             let browser_running = crate::paid_windows::browsers::BROWSERS
@@ -788,10 +806,8 @@ impl PaidActivation {
                 "Отключить маршрутизацию PAID"
             });
             let chatgpt_running = names.contains(&PaidApp::ChatGptDesktop.label());
-            ui.label(if only_browsers && enable_mode {
-                "PAID будет передавать HTTP и HTTPS через свой сервер во всех профилях выбранного браузера. Браузер может показать, что им управляет организация."
-            } else if only_browsers {
-                "Настройки прокси AI Unlocker будут сняты. Браузер вернётся к обычному маршруту."
+            ui.label(if only_browsers {
+                "AI Unlocker снимет прежние настройки для всех сайтов. Затем можно подключить расширение для нейросетей."
             } else if chatgpt_running {
                 "Для переключения маршрута полностью закройте ChatGPT Desktop и Codex Desktop, включая значок в трее."
             } else if enable_mode {
@@ -805,7 +821,7 @@ impl PaidActivation {
                 ui.label(*name);
             }
             if browser_running {
-                ui.label("Вкладки не закроются. Перезапустите Firefox после переключения. Для Chrome и Edge перезапуск нужен, если старые соединения остались открыты или сайты не загружаются.");
+                ui.label("Вкладки останутся открыты. После снятия старых настроек перезапустите Firefox.");
             }
             if chatgpt_running && enable_mode {
                 ui.label("После включения откройте «ChatGPT (PAID)» из меню «Пуск».");
@@ -820,7 +836,9 @@ impl PaidActivation {
             }
             ui.horizontal(|ui| {
                 (
-                    ui.button(if enable_mode {
+                    ui.button(if only_browsers {
+                        "Снять прежние настройки"
+                    } else if enable_mode {
                         "Продолжить активацию"
                     } else {
                         "Отключить PAID"
@@ -833,11 +851,7 @@ impl PaidActivation {
         });
         if dialog.inner.0 {
             self.confirm = None;
-            self.pending_transition = Some(Transition {
-                desired,
-                inspect_apps: Vec::new(),
-                enable_mode,
-            });
+            self.pending_transition = Some(transition);
             self.launch(Action::Apply, ctx);
         } else if dialog.inner.1 || dialog.should_close() {
             self.confirm = None;

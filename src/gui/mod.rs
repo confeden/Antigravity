@@ -15,6 +15,8 @@ mod store_test;
 mod theme;
 mod widgets;
 #[cfg(windows)]
+mod web_extension;
+#[cfg(windows)]
 mod windows_controls;
 mod update_controls;
 
@@ -181,7 +183,7 @@ impl App {
 
     fn is_busy(&self) -> bool {
         #[cfg(windows)]
-        if self.startup.applying() {
+        if self.startup.applying() || self.main_view.web.busy() {
             return true;
         }
         #[cfg(any(windows, target_os = "linux"))]

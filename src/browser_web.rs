@@ -1,0 +1,296 @@
+//! Windows browser extension. The native host is this executable with browser-
+//! supplied arguments and framed stdio. The native protocol carries no licence,
+//! credentials, device identity, request URL or access to the general proxy.
+mod network;
+mod setup;
+mod transport;
+
+use crate::paid::{Device, PaidApp};
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+pub(crate) use setup::prepare;
+
+const HOST: &str = "eu.nova_app.ai_unlocker.web";
+const CHROME_ID: &str = "diceibfolnibbacmljalbdofmnagfcoo";
+const FIREFOX_ID: &str = "web@ai-unlocker.nova-app.eu";
+const SITES: &str = include_str!("../windows/ai-unlocker/sites.json");
+
+// A process-lifetime presence indicator, not an authorization decision. No
+// stale "connected" marker remains when the last profile disconnects.
+struct Presence(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn presence(app: PaidApp, create: bool) -> Option<Presence> {
+    use std::ptr;
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE,
+    };
+    let name: Vec<_> = format!(
+        r"Local\AIUnlocker.Web.{}.{}",
+        crate::paid_firewall::current_sid().ok()?,
+        app.id()
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    // SAFETY: name is NUL terminated, process-owned handles are closed on drop.
+    let handle = unsafe {
+        if create {
+            CreateEventW(ptr::null(), 1, 0, name.as_ptr())
+        } else {
+            OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr())
+        }
+    };
+    (!handle.is_null()).then(|| Presence(handle))
+}
+
+pub(crate) fn connected(app: PaidApp) -> bool {
+    presence(app, false).is_some()
+}
+
+#[derive(Deserialize)]
+struct Site {
+    key: String,
+    free: bool,
+    hosts: Vec<String>,
+}
+
+fn sites() -> &'static [Site] {
+    static LIST: OnceLock<Vec<Site>> = OnceLock::new();
+    LIST.get_or_init(|| serde_json::from_str(SITES).expect("bundled browser destinations"))
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Off,
+    Free,
+    Paid,
+}
+
+impl Mode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Free => "FREE",
+            Self::Paid => "PAID",
+        }
+    }
+
+    fn from_label(s: &str) -> Self {
+        match s.trim() {
+            "FREE" => Self::Free,
+            "PAID" => Self::Paid,
+            _ => Self::Off,
+        }
+    }
+
+    fn allows(self, site: &Site) -> bool {
+        self == Self::Paid || (self == Self::Free && site.free)
+    }
+
+    fn site(self, host: &str) -> Option<&'static Site> {
+        sites()
+            .iter()
+            .find(|site| self.allows(site) && site.hosts.iter().any(|allowed| allowed == host))
+    }
+
+    fn available(self) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Free => crate::group::get_active_key().is_some() && !crate::group::key_rejected(),
+            Self::Paid => Device::exists(),
+        }
+    }
+}
+
+pub(crate) fn paid_host(host: &str) -> bool {
+    Mode::Paid.site(host).is_some()
+}
+
+pub(crate) fn free_host(host: &str) -> bool {
+    Mode::Free.site(host).is_some()
+}
+
+pub(crate) fn root() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("web-extension")
+}
+
+pub(crate) fn mode() -> Mode {
+    fs::read_to_string(root().join("mode"))
+        .map(|s| Mode::from_label(&s))
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_mode(next: Mode) -> Result<(), String> {
+    let dir = root();
+    if next == Mode::Off && !dir.join("mode").try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    if next != Mode::Off
+        && crate::paid::active_apps()
+            .iter()
+            .any(|app| app.is_browser())
+    {
+        return Err(
+            "Сначала отключите прежний маршрут всех сайтов на вкладке «Интеграция».".into(),
+        );
+    }
+    match next {
+        Mode::Free if !next.available() => {
+            return Err("Сначала подключите лицензию FREE в AI Unlocker.".into());
+        }
+        Mode::Paid => {
+            let device = Device::load().map_err(|_| "Сначала подключите устройство к PAID.")?;
+            let license = device.check().map_err(|_| {
+                "Не удалось проверить PAID. Проверьте подключение и повторите попытку."
+            })?;
+            if !license.eligible {
+                return Err("Для этого устройства нет активной лицензии PAID.".into());
+            }
+        }
+        _ => {}
+    }
+    setup::ensure_directory(&dir)?;
+    crate::patch_ide::write_atomic(&dir.join("mode"), next.label()).map_err(|e| e.to_string())
+}
+
+pub(crate) fn disable_paid() -> Result<(), String> {
+    if mode() == Mode::Paid {
+        set_mode(Mode::Off)?;
+    }
+    Ok(())
+}
+
+fn from_browser_arg(s: &str) -> Option<PaidApp> {
+    match s {
+        "chrome" => Some(PaidApp::Chrome),
+        "edge" => Some(PaidApp::Edge),
+        "firefox" => Some(PaidApp::Firefox),
+        _ => None,
+    }
+}
+
+fn invoke(args: &[String]) -> Result<String, String> {
+    match args {
+        [op, browser] if op == "--prepare" => {
+            let app = from_browser_arg(browser).ok_or("Неизвестный браузер.")?;
+            prepare(app).map(|p| p.display().to_string())
+        }
+        [op] if op == "--status" => Ok(mode().label().into()),
+        [op] if matches!(op.as_str(), "--off" | "--free" | "--paid") => {
+            let requested = Mode::from_label(&op[2..].to_uppercase());
+            set_mode(requested)?;
+            Ok(requested.label().into())
+        }
+        _ => Err("AI Unlocker --browser-web --prepare chrome|edge|firefox | --off | --free | --paid | --status".into()),
+    }
+}
+
+pub(crate) fn dispatch() -> Option<i32> {
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let first = args.first()?;
+    if first == "--browser-web" {
+        return Some(match invoke(&args[1..]) {
+            Ok(msg) => {
+                println!("{msg}");
+                0
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                1
+            }
+        });
+    }
+    let firefox =
+        first.ends_with("native-firefox.json") || args.get(1).is_some_and(|s| s == FIREFOX_ID);
+    if !firefox && !first.starts_with("chrome-extension://") {
+        return None;
+    }
+    let valid = if firefox {
+        args.len() == 2
+            && args[1] == FIREFOX_ID
+            && PathBuf::from(first) == root().join("native-firefox.json")
+    } else {
+        *first == format!("chrome-extension://{CHROME_ID}/")
+            && args.len() <= 2
+            && args.get(1).is_none_or(|arg| {
+                arg.strip_prefix("--parent-window=")
+                    .is_some_and(|hwnd| hwnd.parse::<u64>().is_ok())
+            })
+    };
+    Some(if valid && transport::watch(firefox).is_ok() {
+        0
+    } else {
+        1
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn exact_hosts_and_tier_are_enforced_by_the_native_host() {
+        let mut unique = BTreeSet::new();
+        assert_eq!(
+            sites()
+                .iter()
+                .filter(|s| s.free)
+                .map(|s| s.key.as_str())
+                .collect::<Vec<_>>(),
+            ["gemini", "studio"]
+        );
+        for group in sites() {
+            assert!(!group.hosts.is_empty());
+            for host in &group.hosts {
+                assert!(unique.insert(host));
+                assert!(host.bytes().all(|c| c.is_ascii_lowercase()
+                    || c.is_ascii_digit()
+                    || matches!(c, b'-' | b'.')));
+                assert!(Mode::Off.site(host).is_none());
+                assert_eq!(free_host(host), group.free);
+                assert_eq!(Mode::Paid.site(host).unwrap().key, group.key);
+                assert!(Mode::Paid.site(&format!("other.{host}")).is_none());
+                assert!(Mode::Paid.site(&format!("{host}.invalid")).is_none());
+            }
+        }
+        for host in [
+            "accounts.google.com",
+            "www.google.com",
+            "fonts.gstatic.com",
+            "www.youtube.com",
+            "openai.com",
+            "example.org",
+            "localhost",
+            "127.0.0.1",
+        ] {
+            assert!(Mode::Paid.site(host).is_none(), "{host}");
+        }
+        for host in [
+            "chatgpt.com",
+            "claude.ai",
+            "ws.chatgpt.com",
+            "cdn.oaistatic.com",
+            "api.claude.ai",
+        ] {
+            assert!(!free_host(host));
+            assert!(Mode::Paid.site(host).is_some());
+        }
+        assert_eq!(Mode::from_label("PAID?"), Mode::Off);
+    }
+}

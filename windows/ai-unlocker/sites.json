@@ -1,0 +1,55 @@
+[
+  {
+    "key": "gemini",
+    "name": "Gemini",
+    "url": "https://gemini.google.com/app",
+    "free": true,
+    "hosts": [
+      "gemini.google.com",
+      "gemini.google",
+      "gemini.gstatic.com",
+      "geminiweb-pa.clients6.google.com"
+    ]
+  },
+  {
+    "key": "studio",
+    "name": "Google AI Studio",
+    "url": "https://aistudio.google.com/",
+    "free": true,
+    "hosts": [
+      "aistudio.google.com",
+      "ai.studio",
+      "makersuite.google.com",
+      "alkalimakersuite-pa.clients6.google.com",
+      "aisandbox-pa.googleapis.com"
+    ]
+  },
+  {
+    "key": "chatgpt",
+    "name": "ChatGPT",
+    "url": "https://chatgpt.com/",
+    "free": false,
+    "hosts": [
+      "chatgpt.com",
+      "www.chatgpt.com",
+      "chat.openai.com",
+      "ab.chatgpt.com",
+      "ws.chatgpt.com",
+      "cdn.oaistatic.com",
+      "persistent.oaistatic.com",
+      "files.oaiusercontent.com"
+    ]
+  },
+  {
+    "key": "claude",
+    "name": "Claude",
+    "url": "https://claude.ai/",
+    "free": false,
+    "hosts": [
+      "claude.ai",
+      "www.claude.ai",
+      "api.claude.ai",
+      "claudeusercontent.com"
+    ]
+  }
+]
