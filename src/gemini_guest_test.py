@@ -3,16 +3,75 @@
 AIU_TEST_GUEST_PYTHON points to a Python venv with Playwright. Set
 AIU_TEST_WSL_HELPER to the Windows test exe to exercise the WSL HAPP route
 or AIU_TEST_WSL_FREE to the executable for the Windows FREE licence route.
+AIU_TEST_GUEST_ASSETS=1 checks icons and images instead of sending a prompt.
+Only that mode accepts AIU_TEST_GUEST_SCREENSHOT as a local output path.
 No account, existing browser context, stored state or tracing is used.
 """
+import os
 import re
 import sys
 import time
+from collections import Counter
+from urllib.parse import urlsplit
 
 from playwright.sync_api import Error, TimeoutError, sync_playwright
 
 
+def observe_assets(page):
+    assets = Counter()
+
+    def observe(request, status):
+        if request.resource_type not in ("font", "stylesheet", "image"):
+            return
+        host = urlsplit(request.url).hostname or ""
+        if host.endswith((".google.com", ".gstatic.com", ".googleapis.com", ".googleusercontent.com")):
+            assets[(request.resource_type, host, status)] += 1
+
+    page.on("requestfailed", lambda req: observe(req, req.failure or "failed"))
+    page.on("response", lambda res: observe(res.request, str(res.status)))
+    return assets
+
+
+def check_assets(page, assets):
+    page.wait_for_timeout(4500)
+    fonts = page.evaluate("""
+      async () => {
+        await document.fonts.ready;
+        const symbols = [...document.fonts].filter(f => /symbol|icon/i.test(f.family));
+        const loaded = [...new Set(symbols.filter(f => f.status === 'loaded').map(f => f.family))];
+        // Gemini also renders ligatures via CSS content on empty elements.
+        const icons = [...document.querySelectorAll('body *')].filter(el => {
+          if (!el.getBoundingClientRect().width || el.querySelector('svg')) return false;
+          if (!el.childElementCount && el.textContent.trim() &&
+              /symbol|icon/i.test(getComputedStyle(el).fontFamily)) return true;
+          return ['::before', '::after'].some(pseudo => {
+            const style = getComputedStyle(el, pseudo);
+            return /symbol|icon/i.test(style.fontFamily) &&
+              !['none', 'normal', '""'].includes(style.content);
+          });
+        });
+        return {
+          loaded, visible: icons.length,
+          overflowing: icons.filter(el => el.scrollWidth > el.clientWidth + 3).length,
+          brokenImages: [...document.images].filter(el => el.getBoundingClientRect().width &&
+              el.src && el.complete && !el.naturalWidth).length
+        }
+      }
+    """)
+    if path := os.environ.get("AIU_TEST_GUEST_SCREENSHOT"):
+        page.screenshot(path=path, timeout=10000)
+    for item, count in sorted(assets.items()):
+        print("Asset", *item, count)
+    print("Guest symbols", fonts)
+    return (assets[("font", "fonts.gstatic.com", "200")] > 0
+            and not any(kind == "font" and host == "fonts.gstatic.com" and status != "200"
+                        for kind, host, status in assets)
+            and "Google Symbols" in fonts["loaded"] and fonts["visible"] > 0
+            and fonts["overflowing"] == 0 and fonts["brokenImages"] == 0)
+
+
 def ask(page):
+    assets = observe_assets(page) if os.environ.get("AIU_TEST_GUEST_ASSETS") == "1" else None
     page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=35000)
     editor = page.locator('rich-textarea [contenteditable="true"]:visible, '
                           '[role="textbox"][contenteditable="true"]:visible').first
@@ -21,6 +80,8 @@ def ask(page):
     except TimeoutError:
         print("Guest editor unavailable. No question sent.")
         return False
+    if assets is not None:
+        return check_assets(page, assets)
     editor.fill("What is 29 times 13? Reply with the number only.", timeout=4000)
     editor.press("Enter", timeout=4000)
     print("Guest question submitted.", flush=True)

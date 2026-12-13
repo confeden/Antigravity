@@ -634,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "sends one anonymous arithmetic question using Playwright and a clean Chrome profile"]
+    #[ignore = "checks guest Gemini in a clean Chrome profile (one question or assets only)"]
     fn gemini_guest_answer() {
         let python = std::env::var_os("AIU_TEST_GUEST_PYTHON").expect("Python with Playwright");
         let session = match (
@@ -658,9 +658,9 @@ mod tests {
                     .arg(proxy),
                 Duration::from_secs(120),
             )
-            .expect("guest question timed out");
+            .expect("guest Gemini check timed out");
             eprintln!("{}", String::from_utf8_lossy(&result.stdout));
-            assert!(result.status.success(), "guest model answer not confirmed");
+            assert!(result.status.success(), "guest Gemini check did not pass");
         });
     }
 

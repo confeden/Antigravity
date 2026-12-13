@@ -1,6 +1,7 @@
-# Gemini Desktop destinations observed on the FREE route.
+# Gemini Desktop and Web destinations observed on the FREE route.
 # Merge these exact names into /etc/agate/allowed-hosts and replace it atomically.
 www.google.com
+fonts.gstatic.com
 ogads-pa.clients6.google.com
 signaler-pa.clients6.google.com
 geminiweb-pa.clients6.google.com
