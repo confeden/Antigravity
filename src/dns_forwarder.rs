@@ -193,7 +193,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 77 = Reserve the separate Windows browser listener for opted-in PAID applications.
 /// 78 = Report the source interfaces of forwarded application connections on Windows.
 /// 79 = Retire the all-sites browser listener. The extension owns its scoped route.
-pub const RELAY_VERSION: u32 = 79;
+/// 80 = Add a verified VPN product to Windows forwarding warnings.
+pub const RELAY_VERSION: u32 = 80;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

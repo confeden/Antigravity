@@ -150,6 +150,102 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, label: &str) -> e
     }
 }
 
+/// A three-stop switch with the same track, accent and travel time as switch().
+/// Each position is an independent keyboard and pointer target.
+#[cfg(windows)]
+pub fn three_way_switch(
+    ui: &mut egui::Ui,
+    labels: [&str; 3],
+    current: usize,
+    enabled: bool,
+) -> Option<usize> {
+    let colors = theme::palette(ui);
+    let (outer, response) = ui.allocate_exact_size(egui::vec2(180.0, 30.0), Sense::hover());
+    let track = outer.shrink2(egui::vec2(1.0, 2.0));
+    let radius = CornerRadius::same(13);
+    let segment = outer.width() / 3.0;
+    let position = ui
+        .ctx()
+        .animate_value_with_time(response.id, current as f32, 0.12);
+    let selection = egui::Rect::from_min_size(
+        outer.min + egui::vec2(position * segment, 0.0),
+        egui::vec2(segment, outer.height()),
+    )
+    .shrink2(egui::vec2(2.5, 3.5));
+    let tint = |color: egui::Color32| {
+        if enabled {
+            color
+        } else {
+            color.gamma_multiply(0.5)
+        }
+    };
+    ui.painter().rect_filled(track, radius, colors.chrome);
+    ui.painter().rect_stroke(
+        track,
+        radius,
+        Stroke::new(1.0, colors.line),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().rect_filled(
+        selection,
+        radius,
+        tint(if current == 0 {
+            colors.muted
+        } else {
+            colors.accent
+        }),
+    );
+    let mut changed = None;
+    for (index, label) in labels.into_iter().enumerate() {
+        let rect = egui::Rect::from_min_size(
+            outer.min + egui::vec2(index as f32 * segment, 0.0),
+            egui::vec2(segment, outer.height()),
+        );
+        let active = current == index;
+        let item = ui.interact(
+            rect,
+            response.id.with(index),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        item.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, active, label)
+        });
+        if enabled && !active && item.clicked() {
+            changed = Some(index);
+        }
+        let ink = if selection.contains(rect.center()) {
+            colors.on_accent
+        } else if enabled && (item.hovered() || item.has_focus()) {
+            colors.accent_text
+        } else {
+            colors.muted
+        };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            tint(ink),
+        );
+        if enabled {
+            if item.has_focus() {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    radius,
+                    Stroke::new(1.0, colors.accent_text),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            item.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+    }
+    changed
+}
+
 /// The switch target and the gap separating it from the row label.
 pub const SWITCH_COLUMN: f32 = 46.0;
 

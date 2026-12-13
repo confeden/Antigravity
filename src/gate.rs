@@ -80,6 +80,9 @@ pub struct Report {
     pub vpn_exit: String,
     /// At least one forwarded connection uses a VPN source interface.
     pub vpn_traffic: bool,
+    /// Product only, never the adapter alias, server or network name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn_product: Option<String>,
     /// The relay mapped every active upstream source to a physical adapter.
     pub physical_traffic: bool,
     /// The route table, best first, for the report the window copies out.
@@ -222,6 +225,7 @@ impl Report {
             && self.tunnel == other.tunnel
             && self.vpn_exit == other.vpn_exit
             && self.vpn_traffic == other.vpn_traffic
+            && self.vpn_product == other.vpn_product
             && self.physical_traffic == other.physical_traffic
             && self.blockers == other.blockers
             && self.reached_at == other.reached_at
@@ -329,7 +333,11 @@ pub fn publish(now: Now<'_>) {
         r.vpn_exit = now.vpn_exit.to_string();
         #[cfg(windows)]
         {
-            r.vpn_traffic = forwarded == Some(crate::relay_traffic::Link::Vpn);
+            r.vpn_traffic = matches!(forwarded, Some(crate::relay_traffic::Link::Vpn(_)));
+            r.vpn_product = match forwarded {
+                Some(crate::relay_traffic::Link::Vpn(Some(name))) => Some(name.to_string()),
+                _ => None,
+            };
             r.physical_traffic = forwarded == Some(crate::relay_traffic::Link::Physical);
         }
         #[cfg(not(target_os = "windows"))]

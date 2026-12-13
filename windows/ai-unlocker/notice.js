@@ -2,7 +2,7 @@
 
 // An isolated, top-frame-only notice. Never read or send page content.
 (() => {
-  const api = typeof browser !== "undefined" ? browser : chrome;
+  const api = chrome;
   let notice = null;
   let dismissed = "";
   let latest = "";

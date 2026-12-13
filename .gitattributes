@@ -6,3 +6,4 @@
 linux/README.md text eol=lf
 linux/gemini-tab/* text eol=lf
 windows/ai-unlocker/* text eol=lf
+windows/ai-unlocker/*.png binary !eol

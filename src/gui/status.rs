@@ -24,6 +24,19 @@ use crate::ops::{Cap, Status};
 
 pub const VPN_TRAFFIC_NOTICE: &str = "Служба передаёт запросы приложений через интерфейс VPN.\n\
     Если возникают ошибки, проверьте маршрут службы в настройках VPN.";
+/// The relay reports only a known product on the actual forwarding adapter.
+/// Older relay reports and mixed or anonymous tunnels keep the generic text.
+pub fn vpn_traffic_notice(gate: &View) -> std::borrow::Cow<'static, str> {
+    let name = gate.relay.as_ref().filter(|r| r.vpn_traffic)
+        .and_then(|r| r.vpn_product.as_deref()).filter(|name| !name.is_empty());
+    match name {
+        Some(name) => format!(
+            "Служба передаёт запросы приложений через {name}.\nЕсли возникают ошибки, проверьте маршрут службы в настройках {name}."
+        ).into(),
+        None => VPN_TRAFFIC_NOTICE.into(),
+    }
+}
+
 pub const GOOGLE_ONE_LABEL: &str = "one.google.com";
 pub const GOOGLE_ONE_URL: &str = "https://one.google.com/";
 
@@ -1608,6 +1621,19 @@ mod tests {
             manual: false,
         });
         s
+    }
+
+    #[test]
+    fn vpn_notice_names_only_a_confirmed_product() {
+        let mut view = View::default();
+        view.relay = Some(crate::gate::Report {
+            vpn_product: Some("HAPP".into()), ..Default::default()
+        });
+        assert_eq!(vpn_traffic_notice(&view), VPN_TRAFFIC_NOTICE);
+        view.relay.as_mut().unwrap().vpn_traffic = true;
+        assert!(vpn_traffic_notice(&view).contains("через HAPP"));
+        view.relay.as_mut().unwrap().vpn_product = None;
+        assert_eq!(vpn_traffic_notice(&view), VPN_TRAFFIC_NOTICE);
     }
 
     #[test]

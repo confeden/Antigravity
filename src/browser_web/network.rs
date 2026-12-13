@@ -1,6 +1,6 @@
 //! Observe Windows proxy settings and browser socket evidence. Nothing in this
 //! module changes the network, probes a destination, or stores visited addresses.
-use super::PaidApp;
+use super::Browser;
 use crate::paid_windows::browsers;
 use crate::relay_traffic::{sources_link, Link};
 use std::net::IpAddr;
@@ -84,7 +84,7 @@ impl ProxyCheck {
 
 /// Match the browser on the native messaging pipes, including launches through
 /// an intermediate shell. A manually supplied extension ID is insufficient.
-pub(super) fn browser_parent(firefox: bool) -> Option<PaidApp> {
+pub(super) fn browser_parent() -> Option<Browser> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::{
         GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
@@ -98,7 +98,7 @@ pub(super) fn browser_parent(firefox: bool) -> Option<PaidApp> {
             // SAFETY: stdio owns these handles. Windows writes only the PID.
             if unsafe { identify(pipe, &mut pid) } != 0 && pid != std::process::id() {
                 if let Some(peer) = browsers::identify(pid) {
-                    return ((peer.app == PaidApp::Firefox) == firefox).then_some(peer.app);
+                    return Some(peer);
                 }
             }
         }
@@ -109,10 +109,10 @@ pub(super) fn browser_parent(firefox: bool) -> Option<PaidApp> {
 // MIB_TCP[6]TABLE_OWNER_PID has a DWORD count followed by 4-byte aligned rows.
 // Reject mixed or ambiguous routes: a tunnel adapter existing on the machine
 // does not prove that the browser used it for this main-frame response.
-pub(super) fn browser_vpn(browser: PaidApp, remote: IpAddr) -> bool {
+pub(super) fn browser_link(browser: Browser, remote: IpAddr) -> Option<Link> {
     let remote = remote.to_canonical();
     if remote.is_loopback() || remote.is_unspecified() {
-        return false;
+        return None;
     }
     let af = if remote.is_ipv4() { AF_INET } else { AF_INET6 };
     let mut bytes = 0u32;
@@ -122,7 +122,7 @@ pub(super) fn browser_vpn(browser: PaidApp, remote: IpAddr) -> bool {
     let result =
         unsafe { ip::GetExtendedTcpTable(ptr::null_mut(), &mut bytes, 0, af.into(), class, 0) };
     if result != ERROR_INSUFFICIENT_BUFFER || !(4..=16_777_216).contains(&bytes) {
-        return false;
+        return None;
     }
     let mut buf = vec![0u32; bytes as usize / 4 + 128];
     bytes = (buf.len() * 4) as u32;
@@ -130,7 +130,7 @@ pub(super) fn browser_vpn(browser: PaidApp, remote: IpAddr) -> bool {
         ip::GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut bytes, 0, af.into(), class, 0)
     } != 0
     {
-        return false;
+        return None;
     }
     let count = buf[0] as usize;
     let mut sources = Vec::new();
@@ -138,7 +138,7 @@ pub(super) fn browser_vpn(browser: PaidApp, remote: IpAddr) -> bool {
         if state == ip::MIB_TCP_STATE_ESTAB as u32
             && dst == remote
             && u16::from_be(port as u16) == 443
-            && browsers::identify(pid).is_some_and(|p| p.app == browser)
+            && browsers::identify(pid) == Some(browser)
             && !sources.contains(&src)
         {
             sources.push(src);
@@ -147,7 +147,7 @@ pub(super) fn browser_vpn(browser: PaidApp, remote: IpAddr) -> bool {
     let data = &buf[1..];
     if remote.is_ipv4() {
         if count > std::mem::size_of_val(data) / size_of::<ip::MIB_TCPROW_OWNER_PID>() {
-            return false;
+            return None;
         }
         // SAFETY: length checked above. This repr(C) struct consists of DWORDs.
         let rows = unsafe {
@@ -164,7 +164,7 @@ pub(super) fn browser_vpn(browser: PaidApp, remote: IpAddr) -> bool {
         }
     } else {
         if count > std::mem::size_of_val(data) / size_of::<ip::MIB_TCP6ROW_OWNER_PID>() {
-            return false;
+            return None;
         }
         // SAFETY: length checked above. IPv6 rows have the same DWORD alignment.
         let rows = unsafe {
@@ -180,7 +180,11 @@ pub(super) fn browser_vpn(browser: PaidApp, remote: IpAddr) -> bool {
             );
         }
     }
-    sources.len() == 1 && sources_link(&sources) == Some(Link::Vpn)
+    if sources.len() == 1 {
+        sources_link(&sources)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -189,7 +193,7 @@ mod tests {
     #[test]
     fn loopback_is_never_a_browser_vpn() {
         for addr in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0"] {
-            assert!(!browser_vpn(PaidApp::Chrome, addr.parse().unwrap()));
+            assert_eq!(browser_link(Browser::Chrome, addr.parse().unwrap()), None);
         }
     }
 

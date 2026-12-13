@@ -369,7 +369,7 @@ pub(crate) fn sweep_stale_temps(target: &Path) {
 /// auto-patch (D27) - and with one shared name a second writer truncating the
 /// temp while the first renamed it over the target could leave a torn 150 MB
 /// binary in place. Separate temps make every rename a whole file.
-fn write_atomic(bin_path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(bin_path: &Path, data: &[u8]) -> std::io::Result<()> {
     sweep_stale_temps(bin_path);
     let tmp = temp_path(bin_path);
     if let Err(e) = fs::write(&tmp, data) {

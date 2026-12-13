@@ -1,6 +1,6 @@
 //! User-scoped Native Messaging registration. Never edits browser preferences,
 //! installs a policy, or impersonates a store installation.
-use super::{root, sites, PaidApp, CHROME_ID, FIREFOX_ID, HOST, SITES};
+use super::{root, sites, Browser, CHROME_ID, HOST, SITES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -14,101 +14,96 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const PUBLIC_KEY: &str = include_str!("../../windows/ai-unlocker/chromium-key.txt");
-const FILES: &[(&str, &str)] = &[
-    ("sites.json", SITES),
+const FILES: &[(&str, &[u8])] = &[
+    ("sites.json", SITES.as_bytes()),
     (
         "worker.js",
-        include_str!("../../windows/ai-unlocker/worker.js"),
+        include_bytes!("../../windows/ai-unlocker/worker.js"),
     ),
     (
         "notice.js",
-        include_str!("../../windows/ai-unlocker/notice.js"),
+        include_bytes!("../../windows/ai-unlocker/notice.js"),
     ),
     (
         "popup.html",
-        include_str!("../../windows/ai-unlocker/popup.html"),
+        include_bytes!("../../windows/ai-unlocker/popup.html"),
     ),
     (
         "popup.js",
-        include_str!("../../windows/ai-unlocker/popup.js"),
+        include_bytes!("../../windows/ai-unlocker/popup.js"),
     ),
     (
         "popup.css",
-        include_str!("../../windows/ai-unlocker/popup.css"),
+        include_bytes!("../../windows/ai-unlocker/popup.css"),
     ),
 ];
 
-fn manifest(firefox: bool) -> Value {
+// The same AI artwork is visible on the toolbar and the extensions page
+// before the worker starts, while disconnected and in every route mode.
+const ICONS: &[(u32, &[u8])] = &[
+    (16, include_bytes!("../../windows/ai-unlocker/ai-16.png")),
+    (20, include_bytes!("../../windows/ai-unlocker/ai-20.png")),
+    (24, include_bytes!("../../windows/ai-unlocker/ai-24.png")),
+    (32, include_bytes!("../../windows/ai-unlocker/ai-32.png")),
+    (48, include_bytes!("../../windows/ai-unlocker/ai-48.png")),
+    (64, include_bytes!("../../windows/ai-unlocker/ai-64.png")),
+    (128, include_bytes!("../../windows/ai-unlocker/ai-128.png")),
+];
+
+fn icon_name(size: u32) -> String {
+    format!("ai-{size}.png")
+}
+
+fn manifest() -> Value {
+    let icons: BTreeMap<_, _> = ICONS
+        .iter()
+        .map(|&(size, _)| (size, icon_name(size)))
+        .collect();
     let pages: Vec<_> = sites()
         .iter()
         .map(|s| format!("https://{}/*", s.hosts[0]))
         .collect();
-    let mut hosts: Vec<_> = sites()
+    let hosts: Vec<_> = sites()
         .iter()
         .flat_map(|s| s.hosts.iter())
         .map(|host| format!("https://{host}/*"))
         .collect();
-    if firefox {
-        hosts.extend(
-            sites()
-                .iter()
-                .flat_map(|s| s.hosts.iter())
-                .map(|host| format!("wss://{host}/*")),
-        );
-    }
-    let mut m = json!({
+    json!({
+        "minimum_chrome_version": "116",
+        "background": { "service_worker": "worker.js" },
+        "key": PUBLIC_KEY.trim(),
         "name": "AI Unlocker",
         "description": "Gemini и Google AI Studio через FREE или PAID. ChatGPT и Claude через PAID. Управление в AI Unlocker для Windows.",
         "version": crate::update::current_version(),
         "manifest_version": 3,
-        "action": { "default_popup": "popup.html", "default_title": "AI Unlocker" },
+        "icons": icons,
+        "action": { "default_popup": "popup.html", "default_title": "AI Unlocker", "default_icon": icons },
         "incognito": "not_allowed",
         "permissions": ["nativeMessaging", "proxy", "webRequest", "alarms"],
         "host_permissions": hosts,
         "content_scripts": [{ "matches": pages, "js": ["notice.js"], "run_at": "document_start" }]
-    });
-    if firefox {
-        m["background"] = json!({ "scripts": ["worker.js"] });
-        m["browser_specific_settings"] = json!({
-            "gecko": {
-                "id": FIREFOX_ID, "strict_min_version": "140.0",
-                "data_collection_permissions": { "required": ["none"] }
-            }
-        });
-    } else {
-        m["minimum_chrome_version"] = json!("116");
-        m["background"] = json!({ "service_worker": "worker.js" });
-        m["key"] = json!(PUBLIC_KEY.trim());
-    }
-    m
+    })
 }
 
-fn native_manifest(firefox: bool, executable: &Path) -> Value {
-    let mut m = json!({
-        "name": HOST, "description": "AI Unlocker", "path": executable, "type": "stdio"
-    });
-    if firefox {
-        m["allowed_extensions"] = json!([FIREFOX_ID]);
-    } else {
-        m["allowed_origins"] = json!([format!("chrome-extension://{CHROME_ID}/")]);
-    }
-    m
+fn native_manifest(executable: &Path) -> Value {
+    json!({
+        "name": HOST, "description": "AI Unlocker", "path": executable, "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{CHROME_ID}/")]
+    })
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
-fn key_for(app: PaidApp) -> Result<Vec<u16>, String> {
+fn key_for(app: Browser) -> Vec<u16> {
+    // Yandex Browser on Windows reads Chrome and Chromium registrations,
+    // not Software\Yandex\YandexBrowser\NativeMessagingHosts.
     let vendor = match app {
-        PaidApp::Chrome => r"Google\Chrome",
-        PaidApp::Edge => r"Microsoft\Edge",
-        PaidApp::Firefox => "Mozilla",
-        _ => return Err("Неизвестный браузер.".into()),
+        Browser::Chrome | Browser::Yandex => r"Google\Chrome",
+        Browser::Edge => r"Microsoft\Edge",
     };
-    Ok(wide(&format!(
-        r"Software\{vendor}\NativeMessagingHosts\{HOST}"
-    )))
+    wide(&format!(r"Software\{vendor}\NativeMessagingHosts\{HOST}"))
 }
 
 fn registration(key: &[u16]) -> Result<Option<PathBuf>, String> {
@@ -183,49 +178,54 @@ fn check_kind(path: &Path, directory: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>, String> {
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
         Ok(_) => {
             check_kind(path, false)?;
-            fs::read_to_string(path)
-                .map(Some)
-                .map_err(|e| e.to_string())
+            fs::read(path).map(Some).map_err(|e| e.to_string())
         }
     }
 }
 
-fn digest(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
+fn digest(s: &[u8]) -> String {
+    hex::encode(Sha256::digest(s))
 }
 
-fn install_files(dir: &Path, firefox: bool, executable: &Path) -> Result<PathBuf, String> {
-    let family = if firefox { "firefox" } else { "chromium" };
-    let folder = dir.join(family);
+fn install_files(dir: &Path, executable: &Path) -> Result<PathBuf, String> {
+    let folder = dir.join("chromium");
     ensure_directory(dir)?;
     ensure_directory(&folder)?;
-    let receipt = dir.join(format!("files-{family}.json"));
+    let receipt = dir.join("files-chromium.json");
     let previous: BTreeMap<String, String> = match read_optional(&receipt)? {
         Some(text) => {
-            serde_json::from_str(&text).map_err(|_| "Повреждён список файлов расширения.")?
+            serde_json::from_slice(&text).map_err(|_| "Повреждён список файлов расширения.")?
         }
         None => BTreeMap::new(),
     };
-    let native = dir.join(format!("native-{family}.json"));
-    let mut files: Vec<_> = FILES
+    let native = dir.join("native-chromium.json");
+    let extension = manifest().to_string();
+    let host = native_manifest(executable).to_string();
+    let files = FILES
         .iter()
-        .map(|(name, body)| (folder.join(name), body.to_string()))
-        .collect();
-    files.push((folder.join("manifest.json"), manifest(firefox).to_string()));
-    files.push((native, native_manifest(firefox, executable).to_string()));
+        .map(|&(name, data)| (folder.join(name), data))
+        .chain(
+            ICONS
+                .iter()
+                .map(|&(size, data)| (folder.join(icon_name(size)), data)),
+        )
+        .chain([
+            (folder.join("manifest.json"), extension.as_bytes()),
+            (native, host.as_bytes()),
+        ]);
     let mut next = BTreeMap::new();
     let mut changes = vec![];
     for (path, body) in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        next.insert(name.clone(), digest(&body));
+        next.insert(name.clone(), digest(body));
         if let Some(old) = read_optional(&path)? {
-            if old == body {
+            if old.as_slice() == body {
                 continue;
             }
             if previous.get(&name) != Some(&digest(&old)) {
@@ -237,7 +237,7 @@ fn install_files(dir: &Path, firefox: bool, executable: &Path) -> Result<PathBuf
         changes.push((path, body));
     }
     for (path, body) in changes {
-        crate::patch_ide::write_atomic(&path, &body).map_err(|e| e.to_string())?;
+        crate::patch_binary::write_atomic(&path, body).map_err(|e| e.to_string())?;
     }
     if next != previous {
         let body = serde_json::to_string(&next).map_err(|e| e.to_string())?;
@@ -246,20 +246,15 @@ fn install_files(dir: &Path, firefox: bool, executable: &Path) -> Result<PathBuf
     Ok(folder)
 }
 
-pub(crate) fn prepare(app: PaidApp) -> Result<PathBuf, String> {
-    let key = key_for(app)?;
-    let firefox = app == PaidApp::Firefox;
+pub(crate) fn prepare(app: Browser) -> Result<PathBuf, String> {
+    let key = key_for(app);
     let dir = root();
-    let native = dir.join(if firefox {
-        "native-firefox.json"
-    } else {
-        "native-chromium.json"
-    });
+    let native = dir.join("native-chromium.json");
     if registration(&key)?.is_some_and(|p| p != native) {
         return Err("У расширения уже есть другое подключение. Оно сохранено.".into());
     }
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let folder = install_files(&dir, firefox, &executable)?;
+    let folder = install_files(&dir, &executable)?;
     register(&key, &native)?;
     Ok(folder)
 }
@@ -280,49 +275,58 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         let exe = root.join("AI Unlocker.exe");
-        let dir = install_files(&root, false, &exe).unwrap();
+        let dir = install_files(&root, &exe).unwrap();
+        for &(size, bytes) in ICONS {
+            assert_eq!(fs::read(dir.join(icon_name(size))).unwrap(), bytes);
+        }
         let note = dir.join("notes.txt");
         fs::write(&note, "untouched").unwrap();
         assert_eq!(
-            install_files(&root, false, &root.join("renamed.exe")).unwrap(),
+            install_files(&root, &root.join("renamed.exe")).unwrap(),
             dir
         );
         fs::write(dir.join("worker.js"), "modified").unwrap();
-        assert!(install_files(&root, false, &exe).is_err());
+        assert!(install_files(&root, &exe).is_err());
         assert_eq!(
             fs::read_to_string(dir.join("worker.js")).unwrap(),
             "modified"
         );
         assert_eq!(fs::read_to_string(note).unwrap(), "untouched");
-        assert!(install_files(&root, true, &exe)
-            .unwrap()
-            .join("manifest.json")
-            .is_file());
+        assert!(dir.join("manifest.json").is_file());
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn limited_permissions_and_stable_native_identity() {
-        for firefox in [false, true] {
-            let m = manifest(firefox);
-            assert_eq!(m["name"], "AI Unlocker");
-            assert_eq!(m["incognito"], "not_allowed");
-            assert_eq!(
-                m["content_scripts"][0]["matches"].as_array().unwrap().len(),
-                4
-            );
-            for host in m["host_permissions"].as_array().unwrap() {
-                let pattern = host.as_str().unwrap();
-                assert!(!pattern.contains("*.") && !pattern.contains("<all_urls>"));
-            }
-            let native = native_manifest(firefox, Path::new("program.exe"));
-            assert_eq!(native["name"], HOST);
-            assert_eq!(native["allowed_extensions"].is_array(), firefox);
-            assert_eq!(native["allowed_origins"].is_array(), !firefox);
-            assert_eq!(
-                m["permissions"],
-                json!(["nativeMessaging", "proxy", "webRequest", "alarms"])
-            );
+        assert_eq!(key_for(Browser::Yandex), key_for(Browser::Chrome));
+        assert_ne!(key_for(Browser::Edge), key_for(Browser::Chrome));
+        let m = manifest();
+        assert_eq!(m["name"], "AI Unlocker");
+        assert_eq!(m["incognito"], "not_allowed");
+        assert_eq!(m["icons"], m["action"]["default_icon"]);
+        for &(size, bytes) in ICONS {
+            assert_eq!(m["icons"][size.to_string()], icon_name(size));
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(&bytes[16..20], &size.to_be_bytes());
+            assert_eq!(&bytes[20..24], &size.to_be_bytes());
         }
+        assert_eq!(
+            m["content_scripts"][0]["matches"].as_array().unwrap().len(),
+            4
+        );
+        for host in m["host_permissions"].as_array().unwrap() {
+            let pattern = host.as_str().unwrap();
+            assert!(!pattern.contains("*.") && !pattern.contains("<all_urls>"));
+        }
+        let native = native_manifest(Path::new("program.exe"));
+        assert_eq!(native["name"], HOST);
+        assert_eq!(
+            native["allowed_origins"],
+            json!([format!("chrome-extension://{CHROME_ID}/")])
+        );
+        assert_eq!(
+            m["permissions"],
+            json!(["nativeMessaging", "proxy", "webRequest", "alarms"])
+        );
     }
 }

@@ -1,9 +1,8 @@
 //! Windows extension setup is per browser. The route switch is shared by
 //! connected profiles and independent of desktop integration and WFP.
 use super::{theme, widgets};
-use crate::browser_web::{self, Mode};
-use crate::paid::{PaidApp, PaidAppStatus};
-use crate::paid_windows::browsers;
+use crate::browser_web::{self, setup_page, Browser, Mode};
+use crate::paid::PaidAppStatus;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -13,57 +12,50 @@ use std::time::{Duration, Instant};
 pub(super) struct Panel {
     selected: Mode,
     checked: Option<Instant>,
-    connected: Vec<PaidApp>,
-    setup: Option<(PaidApp, PathBuf, bool)>,
+    connected: Vec<Browser>,
+    installed: Vec<Browser>,
+    last_scan: Option<Instant>,
+    setup: Option<(Browser, PathBuf)>,
+    copied: Option<(CopyTarget, Instant)>,
     pending: Option<Receiver<Result<(), String>>>,
     error: Option<String>,
 }
 
-fn setup_page(app: PaidApp) -> &'static str {
-    match app {
-        PaidApp::Chrome => "chrome://extensions/",
-        PaidApp::Edge => "edge://extensions/",
-        PaidApp::Firefox => "about:debugging#/runtime/this-firefox",
-        _ => unreachable!("not a browser"),
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyTarget {
+    Settings,
+    Folder,
 }
 
-fn prepare(app: PaidApp) -> Result<(PaidApp, PathBuf, bool), String> {
-    let dir = browser_web::prepare(app)?;
-    let target = if app == PaidApp::Firefox {
-        dir.join("manifest.json")
-    } else {
-        dir
-    };
-    let copied = crate::utils::set_clipboard_text(&target.display().to_string());
-    Ok((app, target, copied))
+fn copy_link(ui: &mut egui::Ui, value: &str, tip: &str) -> egui::Response {
+    let link = ui
+        .link(egui::RichText::new(value).size(12.5))
+        .on_hover_text(tip);
+    if link.clicked() {
+        ui.ctx().copy_text(value.to_owned());
+    }
+    link
 }
 
-fn open_setup_page(app: PaidApp) -> Result<(), String> {
-    // Never launch the user's browser as administrator. The instructions also
-    // show the exact page for installs which reject internal command-line URLs.
-    if !crate::utils::is_admin() {
-        let path = browsers::installations(app)
-            .into_iter()
-            .next()
-            .ok_or("Браузер не найден. Проверьте установку.")?;
-        std::process::Command::new(path)
-            .arg(setup_page(app))
-            .spawn()
-            .map_err(|e| format!("Откройте {} вручную. {e}", setup_page(app)))?;
-    }
-    Ok(())
+fn route_switch(ui: &mut egui::Ui, selected: Mode, enabled: bool) -> Option<Mode> {
+    let modes = [Mode::Off, Mode::Free, Mode::Paid];
+    let index = modes.iter().position(|&mode| mode == selected).unwrap();
+    widgets::three_way_switch(ui, ["Выкл.", "FREE", "PAID"], index, enabled).map(|pos| modes[pos])
 }
 
 impl Panel {
-    fn switch(&mut self, next: Mode, ctx: &egui::Context) {
+    fn run(
+        &mut self,
+        ctx: &egui::Context,
+        job: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
         self.error = None;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let result = std::thread::Builder::new()
-            .name("web-mode".into())
+            .name("browser-integration".into())
             .spawn(move || {
-                let _ = tx.send(browser_web::set_mode(next));
+                let _ = tx.send(job());
                 ctx.request_repaint();
             });
         match result {
@@ -101,7 +93,7 @@ impl Panel {
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
         {
             self.selected = browser_web::mode();
-            self.connected = browsers::BROWSERS
+            self.connected = Browser::ALL
                 .into_iter()
                 .filter(|&app| browser_web::connected(app))
                 .collect();
@@ -123,26 +115,27 @@ impl Panel {
                 .clicked();
         }
         let idle = idle && self.pending.is_none();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("AI Unlocker");
-            for (route, label) in [
-                (Mode::Off, "Выкл."),
-                (Mode::Free, "FREE"),
-                (Mode::Paid, "PAID"),
-            ] {
-                let active = route == self.selected;
-                if ui
-                    .add_enabled(idle, egui::Button::selectable(active, label))
-                    .clicked()
-                    && !active
-                {
-                    self.switch(route, ui.ctx());
-                }
-            }
+        if self
+            .last_scan
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+        {
+            self.installed = Browser::ALL
+                .into_iter()
+                .filter(|browser| !browser.installations().is_empty())
+                .collect();
+            self.last_scan = Some(Instant::now());
+        }
+        ui.horizontal(|ui| {
+            ui.set_min_height(32.0);
+            ui.label("Режим расширения");
             if self.pending.is_some() {
                 ui.add(egui::Spinner::new().size(14.0));
-                widgets::hint(ui, "Проверяем подключение…");
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(next) = route_switch(ui, self.selected, idle) {
+                    self.run(ui.ctx(), move || browser_web::set_mode(next));
+                }
+            });
         });
         widgets::hint(
             ui,
@@ -152,75 +145,107 @@ impl Panel {
             ui,
             "Режим действует в профилях с расширением. Остальные сайты открываются как обычно.",
         );
-        let mut found = false;
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            for app in [PaidApp::Chrome, PaidApp::Edge, PaidApp::Firefox] {
-                if !rows.iter().any(|row| row.app == app && row.found) { continue; }
-                found = true;
+            for app in Browser::ALL {
+                if !self.installed.contains(&app) {
+                    continue;
+                }
                 let connected = self.connected.contains(&app);
-                let name = match app {
-                    PaidApp::Chrome => "Chrome",
-                    PaidApp::Edge => "Edge",
-                    _ => "Firefox",
+                let name = app.label();
+                let label = if connected {
+                    format!("{name} · на связи")
+                } else {
+                    format!("Подключить {name}")
                 };
-                let label = if connected { format!("{name} · на связи") } else { format!("Подключить {name}") };
-                let text = egui::RichText::new(label).color(if connected { colors.ok } else { colors.text });
-                if ui.add_enabled(idle, egui::Button::new(text))
-                    .on_hover_text("Подготовить расширение, скопировать путь и открыть страницу расширений браузера")
-                    .clicked() {
+                let text = egui::RichText::new(label).color(if connected {
+                    colors.ok
+                } else {
+                    colors.text
+                });
+                if ui
+                    .add_enabled(idle, egui::Button::new(text))
+                    .on_hover_text(
+                        "Открыть страницу расширений и скопировать путь к папке AI Unlocker",
+                    )
+                    .clicked()
+                {
                     self.setup = None;
-                    match prepare(app) {
-                        Ok(prepared) => {
-                            // Keep the copied path and the manual steps even if
-                            // Windows cannot open the browser's settings page.
-                            self.setup = Some(prepared);
-                            self.error = open_setup_page(app).err();
+                    self.copied = None;
+                    match browser_web::prepare(app) {
+                        Ok(dir) => {
+                            if crate::utils::set_clipboard_text(&dir.display().to_string()) {
+                                self.copied = Some((CopyTarget::Folder, Instant::now()));
+                            }
+                            self.setup = Some((app, dir));
+                            self.run(ui.ctx(), move || browser_web::open_settings(app));
                         }
                         Err(e) => self.error = Some(e),
                     }
                 }
             }
         });
-        if !found {
+        if self.installed.is_empty() {
             widgets::hint(
                 ui,
-                "Установите Google Chrome, Microsoft Edge или Mozilla Firefox.",
+                "Установите Google Chrome, Microsoft Edge или Яндекс Браузер.",
             );
         } else if self.connected.is_empty() && self.setup.is_none() {
             widgets::hint(ui, "Сначала подключите расширение в нужном браузере.");
         }
-        if let Some((app, target, copied)) = &self.setup {
+        if let Some((app, target)) = &self.setup {
+            ui.add_space(4.0);
             if self.connected.contains(app) {
-                ui.colored_label(
-                    colors.ok,
-                    format!(
-                        "{} подключён. После обновления перезагрузите расширение.",
-                        app.label()
-                    ),
-                );
-            } else {
-                let page = setup_page(*app);
-                let what = if *app == PaidApp::Firefox {
-                    format!("На {page} нажмите «Загрузить временное дополнение» и выберите manifest.json. До подписания Mozilla подключение действует до перезапуска Firefox.")
-                } else {
-                    format!("На {page} включите «Режим разработчика». Нажмите «Загрузить распакованное расширение», вставьте путь и выберите папку.")
-                };
-                widgets::hint(ui, &what);
-            }
-            ui.horizontal_wrapped(|ui| {
                 widgets::hint(
                     ui,
-                    if *copied {
-                        "Путь скопирован"
+                    "На карточке AI Unlocker нажмите «Обновить» ↻, чтобы применить новую версию.",
+                );
+            } else {
+                widgets::hint(
+                    ui,
+                    "Включите «Режим разработчика» и нажмите «Загрузить распакованное расширение».",
+                );
+                let folder_copied = matches!(self.copied, Some((CopyTarget::Folder, _)));
+                widgets::hint(
+                    ui,
+                    if folder_copied {
+                        "Путь к папке скопирован. Вставьте его в окно выбора папки (Ctrl+V)."
                     } else {
-                        "Путь к расширению"
+                        "Нажмите на путь к папке ниже и вставьте его в окно выбора папки (Ctrl+V)."
                     },
                 );
-                if ui.small_button("Копировать путь").clicked() {
-                    ui.ctx().copy_text(target.display().to_string());
-                }
-                widgets::hint(ui, &target.display().to_string());
-            });
+            }
+            let folder = target.display().to_string();
+            for (kind, label, value, tip) in [
+                (
+                    CopyTarget::Settings,
+                    "Страница расширений",
+                    setup_page(*app),
+                    "Скопировать адрес страницы расширений",
+                ),
+                (
+                    CopyTarget::Folder,
+                    "Папка расширения",
+                    folder.as_str(),
+                    "Скопировать путь к папке расширения",
+                ),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    widgets::hint(ui, label);
+                    if copy_link(ui, value, tip).clicked() {
+                        self.copied = Some((kind, Instant::now()));
+                    }
+                    if self.copied.is_some_and(|(item, t)| {
+                        item == kind && t.elapsed() < Duration::from_secs(4)
+                    }) {
+                        ui.label(
+                            egui::RichText::new("Скопировано")
+                                .color(colors.ok)
+                                .size(12.0),
+                        );
+                    }
+                });
+            }
         }
         if let Some(error) = &self.error {
             ui.colored_label(colors.bad, error);
@@ -233,16 +258,126 @@ impl Panel {
 mod tests {
     use super::*;
 
+    fn click(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn each_position_selects_its_own_mode_and_disabled_switch_ignores_clicks() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut current = Mode::Off;
+        let frame = |current: &mut Mode, enabled, events| {
+            let mut centers = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_width(370.0);
+                            ui.label("Режим расширения");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if let Some(mode) = route_switch(ui, *current, enabled) {
+                                        *current = mode;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                },
+            );
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if ["Выкл.", "FREE", "PAID"].contains(&t.galley.text()) {
+                        centers.push(t.pos + t.galley.size() * 0.5);
+                    }
+                }
+            }
+            output.drop_without_applying_deltas();
+            centers
+        };
+        let centers = frame(&mut current, true, vec![]);
+        assert_eq!(centers.len(), 3);
+        assert!(centers[0].x < centers[1].x && centers[1].x < centers[2].x);
+        for (index, enabled, expected) in [
+            (1, true, Mode::Free),
+            (2, true, Mode::Paid),
+            (0, false, Mode::Paid),
+            (0, true, Mode::Off),
+        ] {
+            // egui hit-tests input against the previously painted frame.
+            frame(&mut current, enabled, vec![]);
+            for pressed in [true, false] {
+                frame(&mut current, enabled, click(centers[index], pressed));
+            }
+            assert_eq!(current, expected);
+        }
+    }
+
+    #[test]
+    fn left_click_copies_only_the_exact_internal_address_or_folder() {
+        for text in Browser::ALL
+            .map(setup_page)
+            .into_iter()
+            .chain([r"C:\User folder\AI Unlocker\chromium"])
+        {
+            let ctx = egui::Context::default();
+            let mut point = egui::Pos2::ZERO;
+            let mut copied = Vec::new();
+            for press in [None, Some(true), Some(false)] {
+                let events = press.map(|down| click(point, down)).unwrap_or_default();
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| {
+                            point = copy_link(ui, text, "Copy").rect.center();
+                        });
+                    },
+                );
+                for cmd in &output.platform_output.commands {
+                    match cmd {
+                        egui::OutputCommand::CopyText(value) => copied.push(value.clone()),
+                        egui::OutputCommand::OpenUrl(_) => panic!("A copy link must not navigate"),
+                        _ => {}
+                    }
+                }
+                output.drop_without_applying_deltas();
+            }
+            assert_eq!(copied, [text]);
+        }
+    }
+
     fn labels(legacy: bool) -> Vec<String> {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
-        let rows = browsers::BROWSERS.map(|app| PaidAppStatus {
+        use crate::paid::PaidApp;
+        let rows = crate::paid_windows::browsers::LEGACY.map(|app| PaidAppStatus {
             app,
             active: legacy && app == PaidApp::Chrome,
             found: true,
             path_hint: None,
         });
-        let mut panel = Panel::default();
+        let mut panel = Panel {
+            installed: Browser::ALL.to_vec(),
+            last_scan: Some(Instant::now()),
+            ..Default::default()
+        };
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -277,7 +412,7 @@ mod tests {
             "FREE",
             "PAID",
             "Подключить Chrome",
-            "Подключить Firefox",
+            "Подключить Яндекс Браузер",
             "Подключить Edge",
         ] {
             assert_eq!(

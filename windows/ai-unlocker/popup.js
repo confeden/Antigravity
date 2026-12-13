@@ -1,6 +1,6 @@
 "use strict";
 
-const api = typeof browser !== "undefined" && browser.proxy?.onRequest ? browser : chrome;
+const api = chrome;
 const port = api.runtime.connect({ name: "popup" });
 port.onMessage.addListener(state => {
   document.body.dataset.mode = state.mode;

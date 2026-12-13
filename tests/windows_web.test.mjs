@@ -30,7 +30,7 @@ function port(name, sender) {
   };
 }
 
-async function start({ firefox = false, foreign = system() } = {}) {
+async function start({ foreign = system() } = {}) {
   const settings = { onChange: event() };
   let layer, other = foreign, priority = false;
   const calls = [];
@@ -51,7 +51,7 @@ async function start({ firefox = false, foreign = system() } = {}) {
   };
   const n = port();
   const api = {
-    proxy: firefox ? { onRequest: event() } : { settings },
+    proxy: { settings },
     runtime: {
       id, getURL: name => "chrome-extension://" + id + "/" + name,
       getManifest: () => ({ content_scripts: [{ matches: sites.map(s => "https://" + s.hosts[0] + "/*") }] }),
@@ -67,7 +67,7 @@ async function start({ firefox = false, foreign = system() } = {}) {
   };
   const ctx = vm.createContext({
     URL, setTimeout, clearTimeout, console: { warn() {} },
-    chrome: api, browser: firefox ? api : undefined,
+    chrome: api,
     fetch: async url => {
       assert.equal(url, api.runtime.getURL("sites.json"));
       return { json: async () => sites };
@@ -116,21 +116,28 @@ test("unpacked Chromium public key and native origin have the same stable ID", (
   assert.ok(rust.includes('const CHROME_ID: &str = "' + actual + '"'));
 });
 
-test("toolbar labels keep separate glyphs and a clear margin at each display scale", async () => {
+test("all modes and warnings leave the toolbar at AI", async () => {
   const h = await start();
-  const draw = h.run("drawLabel");
-  for (const size of [16, 20, 24, 28, 32, 40, 48, 64]) {
-    for (const mode of ["AI", "FREE", "PAID"]) {
-      const columns = new Set();
-      draw({ fillRect(x, y, width, height) {
-        assert.ok([x, y, width, height].every(Number.isInteger));
-        assert.ok(x > 0 && y > 0 && width > 0 && height > 0);
-        assert.ok(x + width < size && y + height < size);
-        for (let col = x; col < x + width; col++) columns.add(col);
-      } }, mode, size);
-      assert.equal([...columns].filter(x => !columns.has(x - 1)).length, mode.length, mode + " " + size);
-    }
-  }
+  const updates = [];
+  h.api.action.setBadgeText = ({ text }) => updates.push(text);
+  h.api.action.setIcon = () => updates.push("redrawn");
+  assert.doesNotMatch(worker, /setIcon\(|setBadgeBackgroundColor\(/);
+  assert.equal((worker.match(/setBadgeText\(/g) || []).length, 1);
+  assert.match(worker, /setBadgeText\(\{ text: "" \}\)/);
+  for (const [mode, reason] of [["FREE", "ready"], ["PAID", "ready"], ["PAID", "system"],
+    ["FREE", "license"], ["OFF", "off"]]) await h.route(mode, reason);
+  assert.deepEqual(updates, []);
+});
+
+test("the desktop setup signal opens only the built-in extensions manager", async () => {
+  const h = await start();
+  const urls = [];
+  h.api.tabs = { create: async ({ url }) => { urls.push(url); } };
+  await h.route("OFF");
+  await h.send({ type: "settings", url: "https://example.org/" });
+  assert.deepEqual(urls, ["chrome://extensions/"]);
+  assert.equal(h.layer(), undefined);
+  assert.equal(h.run("state.mode"), "OFF");
 });
 
 test("Chromium routes only tier-eligible HTTPS/WSS hosts and never gives matched requests a direct fallback", async () => {
@@ -207,27 +214,6 @@ test("control lost mid-session clears only the hidden AI Unlocker layer", async 
   assert.equal(h.layer(), undefined);
 });
 
-test("Firefox installs only the eligible per-request listener and leaves private and unrelated traffic alone", async () => {
-  const h = await start({ firefox: true });
-  const request = h.api.proxy.onRequest;
-  const ask = (url, incognito = false) => request.fire({ url, incognito })[0];
-  await h.route("FREE");
-  assert.equal(request.handlers.size, 1);
-  assert.equal(ask("https://gemini.google.com/").host, "127.0.0.1");
-  assert.equal(ask("https://aistudio.google.com/").port, 48191);
-  for (const url of ["https://example.org/", "https://chatgpt.com/", "https://claude.ai/",
-                     "https://aistudio.google.com:8443/", "http://gemini.google.com/"]) assert.equal(ask(url), undefined);
-  assert.equal(ask("https://gemini.google.com/", true), undefined);
-  assert.ok([...request.handlers.values()][0].urls.every(h => !h.includes("chatgpt") && !h.includes("claude")));
-  await h.route("PAID", "ready", 51112);
-  assert.equal(request.handlers.size, 1);
-  assert.equal(ask("https://claude.ai/").port, 51112);
-  assert.equal(ask("wss://ws.chatgpt.com/").port, 51112);
-  await h.route("OFF");
-  assert.equal(request.handlers.size, 0);
-  assert.deepEqual(h.calls, []);
-});
-
 test("warnings are site- and tab-scoped; only a verified browser socket is called VPN", async () => {
   const h = await start();
   await h.route("FREE");
@@ -275,24 +261,45 @@ test("malformed states and stale VPN or gateway events do not change a new route
   assert.match(page.sent.at(-1).warning, /Нет связи/);
 });
 
-test("a verdict before document_start updates the badge on attach and clears it on tab close", async () => {
+test("a named VPN verdict stays with its tab and disappears when the tab closes", async () => {
   const h = await start();
-  let badge;
-  h.api.action.setBadgeText = ({ text }) => { badge = text; };
+  let title;
+  h.api.action.setTitle = data => { title = data.title; };
   await h.route("FREE");
-  const normal = badge; // The Node mock has no OffscreenCanvas and uses a short label.
-  assert.notEqual(normal, "!");
   const url = "https://gemini.google.com/app";
   h.api.webRequest.onResponseStarted.fire({ tabId: 9, url, ip: "192.0.2.1" });
   const request = h.native.sent.at(-1);
-  await h.send({ type: "evidence", id: request.id, site: "gemini", vpn: true });
+  await h.send({ type: "evidence", id: request.id, site: "gemini", vpn: true, product: "HAPP" });
   const page = h.page(url);
+  const studio = h.page("https://aistudio.google.com/", 14);
   await h.flush();
-  assert.match(page.sent.at(-1).warning, /идёт через ваш VPN/);
-  assert.equal(badge, "!");
+  assert.match(page.sent.at(-1).warning, /идёт через HAPP/);
+  assert.equal(studio.sent.at(-1).warning, "");
+  assert.match(title, /через HAPP/);
+  assert.match(h.run("popupState().text"), /через HAPP/);
   page.disconnect();
   await h.flush();
-  assert.equal(badge, normal);
+  assert.equal(title, "AI Unlocker");
+  assert.doesNotMatch(h.run("popupState().text"), /HAPP/);
+});
+
+test("only confirmed VPN traffic gets a product name and malformed labels stay private", async () => {
+  const h = await start();
+  await h.route("PAID", "system");
+  const url = "https://claude.ai/";
+  const page = h.page(url);
+  for (const [vpn, product] of [[false, "HAPP"], [true, "Adapter: local/path"], [true, "Tailscale"]]) {
+    h.api.webRequest.onResponseStarted.fire({ tabId: 9, url, ip: "192.0.2.6" });
+    const { id } = h.native.sent.at(-1);
+    await h.send({ type: "evidence", id, site: "claude", vpn, product });
+    const text = page.sent.at(-1).warning;
+    if (!vpn) assert.doesNotMatch(text, /HAPP|ваш VPN/);
+    else if (product === "Tailscale") assert.match(text, /через Tailscale, без AI Unlocker/);
+    else {
+      assert.match(text, /ваш VPN/);
+      assert.doesNotMatch(text, /Adapter|local/);
+    }
+  }
 });
 
 test("OFF stays quiet, reconnect restores the route, and a real VPN verdict refines a proxy conflict", async () => {

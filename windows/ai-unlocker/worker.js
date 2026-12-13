@@ -1,7 +1,6 @@
 "use strict";
 
-const firefox = typeof browser !== "undefined" && !!browser.proxy?.onRequest;
-const api = firefox ? browser : chrome;
+const api = chrome;
 const nativeName = "eu.nova_app.ai_unlocker.web";
 const scope = "regular_only";
 const reconnectAlarm = "aiu-reconnect";
@@ -33,10 +32,8 @@ let sites = [];
 let requested = { mode: "OFF", reason: "pending", port: 0 };
 let state = { ...requested };
 let pac = "";
-let firefoxHandler;
 let sequence = 0;
 let initialized = false;
-let iconLabel;
 
 function allowed(site, mode) {
   return mode === "PAID" || (mode === "FREE" && site.free);
@@ -73,14 +70,6 @@ function buildPac(groups, mode, port) {
     "return " + JSON.stringify(hosts) + ".indexOf(host)!==-1?'PROXY 127.0.0.1:" + port + "':'DIRECT';\n}";
 }
 
-function firefoxProxy(hosts, port, details) {
-  if (details.incognito) return undefined;
-  const url = new URL(details.url);
-  if (!["https:", "wss:"].includes(url.protocol) || url.port ||
-      !hosts.includes(url.hostname.replace(/\.$/, ""))) return undefined;
-  return { type: "http", host: "127.0.0.1", port };
-}
-
 function setting(method, details) {
   return new Promise((resolve, reject) => {
     api.proxy.settings[method](details, result => {
@@ -101,25 +90,13 @@ function available(value) {
 }
 
 async function release() {
-  if (firefox) {
-    if (firefoxHandler) api.proxy.onRequest.removeListener(firefoxHandler);
-    firefoxHandler = undefined;
-  } else {
-    // This removes only our regular-profile layer, including a dormant layer
-    // under a higher-priority policy. Never restore a snapshot over a user edit.
-    pac = "";
-    await setting("clear", { scope });
-  }
+  // Remove only this extension's regular-profile layer, including one hidden
+  // under a higher-priority policy. Never restore a snapshot over a user edit.
+  pac = "";
+  await setting("clear", { scope });
 }
 
 async function activate(next) {
-  if (firefox) {
-    const hosts = hostsFor(sites, next.mode);
-    const filter = hosts.flatMap(h => ["https://" + h + "/*", "wss://" + h + "/*"]);
-    firefoxHandler = details => firefoxProxy(hosts, next.port, details);
-    api.proxy.onRequest.addListener(firefoxHandler, { urls: filter });
-    return;
-  }
   const current = await setting("get", { incognito: false });
   if (!available(current)) return "conflict";
   const script = buildPac(sites, next.mode, next.port);
@@ -129,48 +106,6 @@ async function activate(next) {
     await release();
     return "conflict";
   }
-}
-
-// At 16px a font renderer may merge adjacent letters or drop horizontal
-// strokes entirely. Snap a small, fixed alphabet to the physical pixel grid.
-function drawLabel(ctx, label, size) {
-  const narrow = size === 16;
-  const glyphs = {
-    A: narrow ? ["010","101","101","111","101","101","101"] : ["0110","1001","1001","1111","1001","1001","1001"],
-    I: ["1","1","1","1","1","1","1"],
-    P: narrow ? ["110","101","101","110","100","100","100"] : ["1110","1001","1001","1110","1000","1000","1000"],
-    D: narrow ? ["110","101","101","101","101","101","110"] : ["1110","1001","1001","1001","1001","1001","1110"],
-    F: narrow ? ["11","10","10","11","10","10","10"] : ["111","100","100","111","100","100","100"],
-    R: narrow ? ["110","101","101","110","101","101","101"] : ["1110","1001","1001","1110","1010","1001","1001"],
-    E: narrow ? ["111","100","100","111","100","100","111"] : ["1111","1000","1000","1110","1000","1000","1111"]
-  };
-  const rows = glyphs.A.map((_, y) => [...label].map(ch => glyphs[ch][y]).join("0"));
-  const width = Math.min(size - 2, Math.round(size * (label === "AI" ? 0.62 : 0.90)));
-  const height = Math.round(size * (label === "AI" ? 0.64 : 0.45));
-  const left = col => Math.floor((size - width) / 2) + Math.round(col * width / rows[0].length);
-  const top = row => Math.floor((size - height) / 2) + Math.round(row * height / rows.length);
-  ctx.fillStyle = "#fff";
-  rows.forEach((row, y) => {
-    for (let x = 0; x < row.length; ++x) {
-      if (row[x] === "1") ctx.fillRect(left(x), top(y), left(x + 1) - left(x), top(y + 1) - top(y));
-    }
-  });
-}
-
-function toolbarIcon(mode) {
-  const label = mode === "OFF" ? "AI" : mode;
-  const color = { PAID: "#164bb5", FREE: "#00694a", AI: "#233654" }[label];
-  const images = {};
-  for (const size of [16, 20, 24, 28, 32, 40, 48, 64]) {
-    const ctx = new OffscreenCanvas(size, size).getContext("2d");
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.roundRect(0, 0, size, size, size / 5);
-    ctx.fill();
-    drawLabel(ctx, label, size);
-    images[size] = ctx.getImageData(0, 0, size, size);
-  }
-  return images;
 }
 
 function warning(reason) {
@@ -189,11 +124,20 @@ function pageReason(entry) {
   return failures.has(entry.site.key) ? "failed" : "";
 }
 
+function reasonText(reason, entry) {
+  const product = entry && evidence.get(entry.tab)?.product;
+  if (product && ["vpn", "vpnProxy"].includes(reason)) {
+    return messages[reason].replace("ваш VPN", product);
+  }
+  return messages[reason] || "";
+}
+
 function popupState() {
-  const problem = [...ports.values()].map(pageReason).find(r => ["vpn", "vpnProxy", "bypass"].includes(r));
-  const reason = problem || (state.reason === "ready" && failures.size ? "failed" : state.reason);
+  const affected = [...ports.values()].find(entry => ["vpn", "vpnProxy"].includes(pageReason(entry))) ||
+    [...ports.values()].find(entry => pageReason(entry) === "bypass");
+  const reason = affected ? pageReason(affected) : (state.reason === "ready" && failures.size ? "failed" : state.reason);
   return {
-    mode: state.mode, text: messages[reason], warning: warning(reason), unavailable: reason === "unavailable",
+    mode: state.mode, text: reasonText(reason, affected), warning: warning(reason), unavailable: reason === "unavailable",
     services: sites.map(site => ({
       name: site.name, url: site.url, paidOnly: !site.free && state.mode !== "PAID",
       enabled: state.reason === "ready" && allowed(site, state.mode)
@@ -205,7 +149,7 @@ function publish() {
   for (const [port, entry] of ports) {
     try {
       if (entry.popup) port.postMessage(popupState());
-      else port.postMessage({ warning: messages[pageReason(entry)] || "" });
+      else port.postMessage({ warning: reasonText(pageReason(entry), entry) });
     } catch {
       ports.delete(port); // Tab closed between the network event and delivery.
     }
@@ -215,22 +159,7 @@ function publish() {
 async function display() {
   publish();
   const view = popupState();
-  let badge = view.warning ? "!" : "";
-  const label = state.reason === "ready" ? state.mode : "OFF";
-  if (label !== iconLabel) {
-    try {
-      await api.action.setIcon({ imageData: toolbarIcon(label) });
-      iconLabel = label;
-    } catch {
-      console.warn("AI Unlocker: toolbar graphics unavailable, using a short label.");
-      if (!badge && label !== "OFF") badge = label[0];
-    }
-  }
-  await Promise.all([
-    api.action.setBadgeBackgroundColor({ color: view.warning ? "#ae3326" : "#164bb5" }),
-    api.action.setBadgeText({ text: badge }),
-    api.action.setTitle({ title: "AI Unlocker · " + (view.warning ? view.text : label) })
-  ]);
+  await api.action.setTitle({ title: view.warning ? "AI Unlocker · " + view.text : "AI Unlocker" });
 }
 
 function enqueue(task) {
@@ -239,7 +168,7 @@ function enqueue(task) {
     try { await release(); } catch { console.warn("AI Unlocker: could not clear the extension proxy."); }
     state = { ...requested, reason: "setup" };
     publish();
-    await api.action.setBadgeText({ text: "!" });
+    await api.action.setTitle({ title: "AI Unlocker · " + messages.setup });
   });
 }
 
@@ -274,6 +203,13 @@ function validState(msg) {
 }
 
 function onNative(msg) {
+  if (msg.type === "settings") {
+    // A user clicked Connect in the app. No URL from IPC and no tab access.
+    api.tabs.create({ url: "chrome://extensions/" }).catch(() => {
+      console.warn("AI Unlocker: open the extensions page using the address in the app.");
+    });
+    return;
+  }
   if (validState(msg)) return enqueue(() => apply(msg));
   if (msg.type === "failed" && msg.port === state.port && state.reason === "ready" &&
       sites.some(s => s.key === msg.site && allowed(s, state.mode))) {
@@ -284,7 +220,13 @@ function onNative(msg) {
     const pending = waiting.get(msg.id);
     waiting.delete(msg.id);
     if (!pending || pending.site !== msg.site || pending !== evidence.get(pending.tab)) return;
-    if (msg.vpn === true) pending.reason = "vpn";
+    if (msg.vpn === true) {
+      pending.reason = "vpn";
+      // Native messages contain an optional product name, never raw interface text.
+      if (typeof msg.product === "string" && /^[A-Za-z0-9][A-Za-z0-9 -]{0,30}$/.test(msg.product)) {
+        pending.product = msg.product;
+      }
+    }
     return enqueue(display);
   }
 }
@@ -372,25 +314,25 @@ api.webRequest.onErrorOccurred.addListener(details => {
   }
 }, pageFilter);
 
-if (!firefox) {
-  api.proxy.settings.onChange.addListener(() => enqueue(async () => {
-    if (requested.reason !== "ready") return;
-    const current = await setting("get", { incognito: false });
-    if (owns(current, pac)) return;
-    if (state.reason === "ready") {
-      await release();
-      state = { ...requested, reason: "conflict" };
-      return display();
-    }
-    if (state.reason === "conflict" && available(current)) await apply(requested);
-  }));
-}
+api.proxy.settings.onChange.addListener(() => enqueue(async () => {
+  if (requested.reason !== "ready") return;
+  const current = await setting("get", { incognito: false });
+  if (owns(current, pac)) return;
+  if (state.reason === "ready") {
+    await release();
+    state = { ...requested, reason: "conflict" };
+    return display();
+  }
+  if (state.reason === "conflict" && available(current)) await apply(requested);
+}));
 api.alarms.onAlarm.addListener(alarm => { if (alarm.name === reconnectAlarm) connect(); });
 api.runtime.onStartup.addListener(connect);
 api.runtime.onInstalled.addListener(connect);
 
 enqueue(async () => {
   await release();
+  // The manifest owns the static AI icon. Remove any label from older builds.
+  await api.action.setBadgeText({ text: "" });
   sites = await (await fetch(api.runtime.getURL("sites.json"))).json();
   for (const entry of ports.values()) {
     if (!entry.popup) entry.site = sites.find(s => s.hosts[0] === entry.host);

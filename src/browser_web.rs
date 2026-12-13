@@ -1,28 +1,31 @@
 //! Windows browser extension. The native host is this executable with browser-
 //! supplied arguments and framed stdio. The native protocol carries no licence,
 //! credentials, device identity, request URL or access to the general proxy.
+mod launch;
 mod network;
 mod setup;
 mod transport;
 
-use crate::paid::{Device, PaidApp};
+use crate::paid::Device;
+pub(crate) use crate::paid_windows::browsers::Browser;
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+pub(crate) use launch::{open_settings, setup_page};
 pub(crate) use setup::prepare;
 
 const HOST: &str = "eu.nova_app.ai_unlocker.web";
 const CHROME_ID: &str = "diceibfolnibbacmljalbdofmnagfcoo";
-const FIREFOX_ID: &str = "web@ai-unlocker.nova-app.eu";
 const SITES: &str = include_str!("../windows/ai-unlocker/sites.json");
 
-// A process-lifetime presence indicator, not an authorization decision. No
-// stale "connected" marker remains when the last profile disconnects.
-struct Presence(windows_sys::Win32::Foundation::HANDLE);
+// User-session events are only for UI signalling, never authorization. There
+// is no stale marker when the last profile disconnects. One auto-reset signal
+// opens one settings tab even when several profiles have the extension.
+struct WebEvent(windows_sys::Win32::Foundation::HANDLE);
 
-impl Drop for Presence {
+impl Drop for WebEvent {
     fn drop(&mut self) {
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.0);
@@ -30,32 +33,54 @@ impl Drop for Presence {
     }
 }
 
-fn presence(app: PaidApp, create: bool) -> Option<Presence> {
+fn web_event(app: Browser, settings: bool, create: bool) -> Option<WebEvent> {
     use std::ptr;
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE,
+        CreateEventW, OpenEventW, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
     };
-    let name: Vec<_> = format!(
-        r"Local\AIUnlocker.Web.{}.{}",
+    let name = format!(
+        r"Local\AIUnlocker.Web.{}.{}{}",
         crate::paid_firewall::current_sid().ok()?,
-        app.id()
-    )
-    .encode_utf16()
-    .chain(Some(0))
-    .collect();
+        app.id(),
+        if settings { ".Settings" } else { "" }
+    );
+    // Test signals must never reach an installed browser profile.
+    #[cfg(test)]
+    let name = format!("{name}.Test.{}", std::process::id());
+    let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: name is NUL terminated, process-owned handles are closed on drop.
     let handle = unsafe {
         if create {
-            CreateEventW(ptr::null(), 1, 0, name.as_ptr())
+            CreateEventW(ptr::null(), i32::from(!settings), 0, name.as_ptr())
         } else {
-            OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr())
+            let access = if settings {
+                EVENT_MODIFY_STATE
+            } else {
+                SYNCHRONIZATION_SYNCHRONIZE
+            };
+            OpenEventW(access, 0, name.as_ptr())
         }
     };
-    (!handle.is_null()).then(|| Presence(handle))
+    (!handle.is_null()).then(|| WebEvent(handle))
 }
 
-pub(crate) fn connected(app: PaidApp) -> bool {
-    presence(app, false).is_some()
+pub(crate) fn connected(app: Browser) -> bool {
+    web_event(app, false, false).is_some()
+}
+
+pub(crate) fn request_settings(app: Browser) -> bool {
+    // SAFETY: the WebEvent owns a handle opened with EVENT_MODIFY_STATE.
+    web_event(app, true, false).is_some_and(|event| unsafe {
+        windows_sys::Win32::System::Threading::SetEvent(event.0) != 0
+    })
+}
+
+impl WebEvent {
+    fn signalled(&self) -> bool {
+        // SAFETY: live event handle, zero timeout. Never block native messaging.
+        (unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.0, 0) })
+            == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+    }
 }
 
 #[derive(Deserialize)]
@@ -172,11 +197,11 @@ pub(crate) fn disable_paid() -> Result<(), String> {
     Ok(())
 }
 
-fn from_browser_arg(s: &str) -> Option<PaidApp> {
+fn from_browser_arg(s: &str) -> Option<Browser> {
     match s {
-        "chrome" => Some(PaidApp::Chrome),
-        "edge" => Some(PaidApp::Edge),
-        "firefox" => Some(PaidApp::Firefox),
+        "chrome" => Some(Browser::Chrome),
+        "edge" => Some(Browser::Edge),
+        "yandex" => Some(Browser::Yandex),
         _ => None,
     }
 }
@@ -193,7 +218,7 @@ fn invoke(args: &[String]) -> Result<String, String> {
             set_mode(requested)?;
             Ok(requested.label().into())
         }
-        _ => Err("AI Unlocker --browser-web --prepare chrome|edge|firefox | --off | --free | --paid | --status".into()),
+        _ => Err("AI Unlocker --browser-web --prepare chrome|edge|yandex | --off | --free | --paid | --status".into()),
     }
 }
 
@@ -215,24 +240,20 @@ pub(crate) fn dispatch() -> Option<i32> {
             }
         });
     }
-    let firefox =
-        first.ends_with("native-firefox.json") || args.get(1).is_some_and(|s| s == FIREFOX_ID);
-    if !firefox && !first.starts_with("chrome-extension://") {
+    // Fail closed on obsolete Firefox native invocations without starting the GUI.
+    if first.ends_with("native-firefox.json") {
+        return Some(1);
+    }
+    if !first.starts_with("chrome-extension://") {
         return None;
     }
-    let valid = if firefox {
-        args.len() == 2
-            && args[1] == FIREFOX_ID
-            && PathBuf::from(first) == root().join("native-firefox.json")
-    } else {
-        *first == format!("chrome-extension://{CHROME_ID}/")
-            && args.len() <= 2
-            && args.get(1).is_none_or(|arg| {
-                arg.strip_prefix("--parent-window=")
-                    .is_some_and(|hwnd| hwnd.parse::<u64>().is_ok())
-            })
-    };
-    Some(if valid && transport::watch(firefox).is_ok() {
+    let valid = *first == format!("chrome-extension://{CHROME_ID}/")
+        && args.len() <= 2
+        && args.get(1).is_none_or(|arg| {
+            arg.strip_prefix("--parent-window=")
+                .is_some_and(|hwnd| hwnd.parse::<u64>().is_ok())
+        });
+    Some(if valid && transport::watch().is_ok() {
         0
     } else {
         1
@@ -243,6 +264,34 @@ pub(crate) fn dispatch() -> Option<i32> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn setup_signal_reaches_one_profile_of_the_requested_browser_only() {
+        let browser = Browser::Yandex;
+        let presence = web_event(browser, false, true).unwrap();
+        assert!(connected(browser));
+        assert!(!request_settings(browser));
+        let first = web_event(browser, true, true).unwrap();
+        let second = web_event(browser, true, true).unwrap();
+        let chrome = web_event(Browser::Chrome, true, true).unwrap();
+        assert!(request_settings(browser));
+        assert!(!chrome.signalled());
+        assert!(first.signalled());
+        assert!(!second.signalled());
+        assert!(request_settings(browser));
+        assert!(second.signalled());
+        assert!(!first.signalled());
+        drop(presence);
+        assert!(!connected(browser));
+    }
+
+    #[test]
+    fn extension_setup_is_chromium_only() {
+        assert_eq!(from_browser_arg("chrome"), Some(Browser::Chrome));
+        assert_eq!(from_browser_arg("edge"), Some(Browser::Edge));
+        assert_eq!(from_browser_arg("yandex"), Some(Browser::Yandex));
+        assert_eq!(from_browser_arg("firefox"), None);
+    }
 
     #[test]
     fn exact_hosts_and_tier_are_enforced_by_the_native_host() {

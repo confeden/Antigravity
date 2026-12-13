@@ -11,7 +11,7 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCK
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Link {
     Physical,
-    Vpn,
+    Vpn(Option<&'static str>),
 }
 
 type Sources = Mutex<BTreeMap<IpAddr, usize>>;
@@ -54,33 +54,47 @@ fn wide(text: &[u16]) -> String {
     String::from_utf16_lossy(&text[..end])
 }
 
+// Never pass an adapter alias, server name or company network name to a page.
+// Prefer a recognisable product over a shared driver such as Wintun.
+fn vpn_product(names: &str) -> Option<&'static str> {
+    let names = names.to_ascii_lowercase();
+    let words: Vec<_> = names.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty()).collect();
+    let has = |s: &str| words.contains(&s);
+    let products = [
+        (has("happ"), "HAPP"),
+        (has("tailscale"), "Tailscale"),
+        (has("amnezia") || has("amneziavpn") || has("amneziawg"), "AmneziaVPN"),
+        (has("protonvpn") || has("proton") && has("vpn"), "Proton VPN"),
+        (has("nordvpn") || has("nordlynx"), "NordVPN"),
+        (has("mullvad"), "Mullvad VPN"),
+        (has("surfshark"), "Surfshark"),
+        (has("expressvpn"), "ExpressVPN"),
+        (has("windscribe"), "Windscribe"),
+        (has("cloudflare") && has("warp"), "Cloudflare WARP"),
+        (has("adguard") && has("vpn"), "AdGuard VPN"),
+    ];
+    let mut found = products.iter().filter(|(matched, _)| *matched);
+    let first = found.next()?.1;
+    found.next().is_none().then_some(first)
+}
+
 fn classify(kind: u32, hardware: bool, names: &str) -> Option<Link> {
     if kind == ip::IF_TYPE_SOFTWARE_LOOPBACK {
         return None;
     }
     if matches!(kind, ip::IF_TYPE_PPP | ip::IF_TYPE_TUNNEL) {
-        return Some(Link::Vpn);
+        return Some(Link::Vpn(vpn_product(names)));
     }
     if hardware {
         return Some(Link::Physical);
     }
     let names = names.to_ascii_lowercase();
-    let known = [
-        "wintun",
-        "wireguard",
-        "amnezia",
-        "happ",
-        "openvpn",
-        "tap-windows",
-        "tailscale",
-        "tun2proxy",
-        "sing-box",
-    ];
-    (known.iter().any(|tag| names.contains(tag))
-        || names
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|s| s == "vpn"))
-    .then_some(Link::Vpn)
+    let product = vpn_product(&names);
+    let known = ["wintun", "wireguard", "openvpn", "tap-windows", "tun2proxy", "sing-box"];
+    (product.is_some() || known.iter().any(|tag| names.contains(tag))
+        || names.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == "vpn"))
+        .then_some(Link::Vpn(product))
 }
 
 fn link(index: u32) -> Option<Link> {
@@ -133,7 +147,15 @@ fn verdict(sources: &[IpAddr], rows: &[(IpAddr, Option<Link>)]) -> Option<Link> 
             continue;
         }
         match first {
-            Some(Link::Vpn) => result = Some(Link::Vpn),
+            Some(Link::Vpn(name)) => {
+                // A mix of products or an unidentified tunnel cannot be given
+                // a single product name, even if a later row is recognisable.
+                result = Some(match result {
+                    None => Link::Vpn(name),
+                    Some(Link::Vpn(previous)) if name == previous => Link::Vpn(name),
+                    _ => Link::Vpn(None),
+                });
+            }
             Some(Link::Physical) => {}
             None => all_physical = false,
         }
@@ -202,13 +224,13 @@ mod tests {
         let lan: IpAddr = "192.0.2.1".parse().unwrap();
         let vpn: IpAddr = "2001:db8::1".parse().unwrap();
         let unknown: IpAddr = "192.0.2.2".parse().unwrap();
-        let rows = [(vpn, Some(Link::Vpn)), (lan, Some(Link::Physical))];
+        let rows = [(vpn, Some(Link::Vpn(None))), (lan, Some(Link::Physical))];
         assert_eq!(verdict(&[], &rows), None);
         assert_eq!(verdict(&[lan], &rows), Some(Link::Physical));
         assert_eq!(verdict(&[lan, unknown], &rows), None);
         assert_eq!(verdict(&[unknown], &rows), None);
-        assert_eq!(verdict(&[vpn], &rows), Some(Link::Vpn));
-        assert_eq!(verdict(&[lan, vpn], &rows), Some(Link::Vpn));
+        assert_eq!(verdict(&[vpn], &rows), Some(Link::Vpn(None)));
+        assert_eq!(verdict(&[lan, vpn], &rows), Some(Link::Vpn(None)));
         assert_eq!(verdict(&[vpn], &[rows[0], (vpn, None)]), None);
     }
 
@@ -216,13 +238,28 @@ mod tests {
     fn vpn_heuristics_do_not_count_vmware_or_renamed_ethernet() {
         assert_eq!(
             classify(53, false, "happ-xray Happ Tunnel"),
-            Some(Link::Vpn)
+            Some(Link::Vpn(Some("HAPP")))
         );
-        assert_eq!(classify(53, false, "Tailscale Tunnel"), Some(Link::Vpn));
+        assert_eq!(classify(53, false, "Tailscale Tunnel"), Some(Link::Vpn(Some("Tailscale"))));
         assert_eq!(classify(53, false, "VMware Virtual Ethernet Adapter"), None);
         assert_eq!(classify(6, true, "No VPN"), Some(Link::Physical));
-        assert_eq!(classify(131, false, "Tunnel"), Some(Link::Vpn));
+        assert_eq!(classify(131, false, "Tunnel"), Some(Link::Vpn(None)));
         assert_eq!(classify(24, false, "VPN"), None);
+    }
+
+    #[test]
+    fn only_a_single_verified_product_is_named() {
+        let a = "192.0.2.1".parse::<IpAddr>().unwrap();
+        let b = "192.0.2.2".parse::<IpAddr>().unwrap();
+        let known = Some(Link::Vpn(Some("HAPP")));
+        assert_eq!(verdict(&[a, b], &[(a, known), (b, known)]), known);
+        assert_eq!(verdict(&[a, b], &[(a, known), (b, Some(Link::Vpn(Some("Tailscale"))))]), Some(Link::Vpn(None)));
+        assert_eq!(verdict(&[a, b], &[(a, Some(Link::Vpn(None))), (b, known)]), Some(Link::Vpn(None)));
+        assert_eq!(classify(53, false, "Private Office Wintun"), Some(Link::Vpn(None)));
+        assert_eq!(classify(53, false, "Unhappy virtual adapter"), None);
+        assert_eq!(classify(6, true, "Happ Tunnel"), Some(Link::Physical));
+        assert_eq!(vpn_product("Tailscale Happ Tunnel"), None);
+        assert_eq!(vpn_product("ProtonVPN WireGuard Tunnel"), Some("Proton VPN"));
     }
 
     #[test]
@@ -233,7 +270,10 @@ mod tests {
         let physical = register(&ACTIVE, source("AIU_TEST_PHYSICAL_SOURCE")).unwrap();
         assert_eq!(sample(), Some(Link::Physical));
         let tunnel = register(&ACTIVE, source("AIU_TEST_TUNNEL_SOURCE")).unwrap();
-        assert_eq!(sample(), Some(Link::Vpn));
+        assert!(matches!(sample(), Some(Link::Vpn(_))));
+        if let Ok(name) = std::env::var("AIU_TEST_VPN_PRODUCT") {
+            assert!(matches!(sample(), Some(Link::Vpn(Some(actual))) if actual == name));
+        }
         drop(tunnel);
         assert_eq!(sample(), Some(Link::Physical));
         drop(physical);

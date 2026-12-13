@@ -794,9 +794,9 @@ impl PaidActivation {
         let enable_mode = transition.enable_mode;
         let dialog = egui::Modal::new(egui::Id::new("paid-routing-confirmation")).show(ctx, |ui| {
             ui.set_max_width(430.0);
-            let browser_running = crate::paid_windows::browsers::BROWSERS
+            let browser_running = crate::paid_windows::browsers::LEGACY
                 .iter().any(|app| names.contains(&app.label()));
-            let only_browsers = names.iter().all(|name| crate::paid_windows::browsers::BROWSERS
+            let only_browsers = names.iter().all(|name| crate::paid_windows::browsers::LEGACY
                 .iter().any(|app| app.label() == *name));
             ui.heading(if only_browsers {
                 "Маршрут браузеров"
@@ -821,7 +821,7 @@ impl PaidActivation {
                 ui.label(*name);
             }
             if browser_running {
-                ui.label("Вкладки останутся открыты. После снятия старых настроек перезапустите Firefox.");
+                ui.label("Вкладки останутся открыты. После снятия старых настроек перезапустите затронутые браузеры.");
             }
             if chatgpt_running && enable_mode {
                 ui.label("После включения откройте «ChatGPT (PAID)» из меню «Пуск».");

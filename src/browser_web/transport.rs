@@ -1,6 +1,6 @@
 //! One native port per extension profile. Each enabled generation owns a fresh
 //! loopback listener. OFF and route changes revoke existing tunnels as well.
-use super::{mode, network, sites, Mode, PaidApp, Site};
+use super::{mode, network, sites, Browser, Mode, Site};
 use crate::paid_windows::browsers;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -130,14 +130,14 @@ impl Drop for Route {
 
 fn serve(
     mut client: &TcpStream,
-    browser: PaidApp,
+    browser: Browser,
     mode: Mode,
     sockets: &Sockets,
     events: &mpsc::SyncSender<Event>,
     port: u16,
 ) -> io::Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(8)))?;
-    if !browsers::client(client).is_some_and(|peer| peer.app == browser) {
+    if browsers::client(client) != Some(browser) {
         return client.write_all(DENIED);
     }
     let Some((site, host)) = request(&mut client, mode) else {
@@ -162,7 +162,7 @@ fn serve(
 }
 
 impl Route {
-    fn start(browser: PaidApp, mode: Mode, events: mpsc::SyncSender<Event>) -> io::Result<Self> {
+    fn start(browser: Browser, mode: Mode, events: mpsc::SyncSender<Event>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let sockets = Arc::new(Sockets::default());
@@ -204,13 +204,14 @@ impl Route {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct State(Mode, &'static str, u16);
 
-pub(super) fn watch(firefox: bool) -> io::Result<()> {
-    let browser = network::browser_parent(firefox).ok_or(io::ErrorKind::PermissionDenied)?;
+pub(super) fn watch() -> io::Result<()> {
+    let browser = network::browser_parent().ok_or(io::ErrorKind::PermissionDenied)?;
     let mut input = io::stdin();
     if !matches!(receive(&mut input)?, Request::Watch { version: 1 }) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let _presence = super::presence(browser, true);
+    let _presence = super::web_event(browser, false, true);
+    let settings = super::web_event(browser, true, true);
     let mut output = io::stdout().lock();
     let (sender, events) = mpsc::sync_channel(64);
     let controls = sender.clone();
@@ -226,19 +227,17 @@ pub(super) fn watch(firefox: bool) -> io::Result<()> {
     // WPAD discovery may block. Do not let it delay OFF, pipe closure or a revoked licence.
     let (check, checks) = mpsc::sync_channel(1);
     let results = sender.clone();
-    if !firefox {
-        thread::spawn(move || {
-            let mut probe = network::ProxyCheck::default();
-            while let Ok(generation) = checks.recv() {
-                if results
-                    .send(Event::Proxy(generation, probe.read()))
-                    .is_err()
-                {
-                    break;
-                }
+    thread::spawn(move || {
+        let mut probe = network::ProxyCheck::default();
+        while let Ok(generation) = checks.recv() {
+            if results
+                .send(Event::Proxy(generation, probe.read()))
+                .is_err()
+            {
+                break;
             }
-        });
-    }
+        }
+    });
     let mut generation = 0u64;
     let mut selected = Mode::Off;
     let mut route: Option<Route> = None;
@@ -253,6 +252,9 @@ pub(super) fn watch(firefox: bool) -> io::Result<()> {
         if refresh || now >= read_at {
             refresh = false;
             read_at = now + Duration::from_millis(750);
+            if settings.as_ref().is_some_and(super::WebEvent::signalled) {
+                send(&mut output, json!({"type":"settings"}))?;
+            }
             let requested = mode();
             if requested != selected {
                 route = None;
@@ -267,8 +269,6 @@ pub(super) fn watch(firefox: bool) -> io::Result<()> {
                 "legacy"
             } else if !selected.available() {
                 "license"
-            } else if firefox {
-                "ready"
             } else {
                 if !probing && now >= probe_at {
                     check
@@ -315,10 +315,14 @@ pub(super) fn watch(firefox: bool) -> io::Result<()> {
             }
             Ok(Event::Frame(Request::Observe { id, site, ip })) => {
                 if sites().iter().any(|s| s.key == site && selected.allows(s)) {
-                    let vpn = network::browser_vpn(browser, ip);
+                    let link = network::browser_link(browser, ip);
+                    let (vpn, product) = match link {
+                        Some(crate::relay_traffic::Link::Vpn(product)) => (true, product),
+                        _ => (false, None),
+                    };
                     send(
                         &mut output,
-                        json!({"type":"evidence","id":id,"site":site,"vpn":vpn}),
+                        json!({"type":"evidence","id":id,"site":site,"vpn":vpn,"product":product}),
                     )?;
                 }
             }
@@ -413,7 +417,7 @@ mod tests {
         let (tx, _) = mpsc::sync_channel(1);
         serve(
             &peer,
-            PaidApp::Chrome,
+            Browser::Chrome,
             Mode::Free,
             &Sockets::default(),
             &tx,

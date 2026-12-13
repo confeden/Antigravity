@@ -1299,7 +1299,7 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
     }
     if f.relay_uses_vpn {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(status::VPN_TRAFFIC_NOTICE).color(theme::palette(ui).warn));
+        ui.label(egui::RichText::new(status::vpn_traffic_notice(&app.gate).as_ref()).color(theme::palette(ui).warn));
         vpn_exclusion_button(app, ui, &f);
     }
 }
