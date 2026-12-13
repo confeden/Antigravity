@@ -1,4 +1,4 @@
-//! PAID application discovery and launch settings for Antigravity on Linux.
+//! PAID discovery and launch settings for Linux applications.
 
 use crate::paid::{Device, PaidApp};
 use crate::patch_binary::{self, RepatchOutcome};
@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) const LAUNCH_FLAG: &str = "--paid-launch";
-pub(crate) const APPS: [PaidApp; 3] = [
+pub(crate) const APPS: [PaidApp; 4] = [
     PaidApp::AntigravityDesktop,
     PaidApp::AntigravityIde,
     PaidApp::AntigravityCli,
+    PaidApp::GeminiDesktop,
 ];
 
 pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
@@ -58,6 +59,9 @@ pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
     }
     match file.try_lock() {
         Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) if app == PaidApp::GeminiDesktop => {
+            Err("Сначала закройте окно Gemini (AI Unlocker).".into())
+        }
         Err(std::fs::TryLockError::WouldBlock) => {
             Err("Для этого приложения или общего сервера уже выполняется запуск через PAID.".into())
         }
@@ -66,6 +70,9 @@ pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
 }
 
 pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf> {
+    if app == PaidApp::GeminiDesktop {
+        return crate::gemini_linux::chrome();
+    }
     let name = match app {
         PaidApp::AntigravityDesktop => "antigravity",
         PaidApp::AntigravityIde => "antigravity-ide",
@@ -116,8 +123,7 @@ fn patch_backends(app: PaidApp, backends: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
-    let _launch_lock = lock_launch(app)?;
+pub(crate) fn require_paid() -> Result<(), String> {
     let license = Device::load()?.check().map_err(String::from)?;
     if !license.eligible {
         return Err(license
@@ -127,6 +133,18 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
             .into());
     }
 
+    Ok(())
+}
+
+fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
+    let _launch_lock = lock_launch(app)?;
+    require_paid()?;
+    if app == PaidApp::GeminiDesktop {
+        if !args.is_empty() {
+            return Err("Gemini запускается без дополнительных аргументов.".into());
+        }
+        return crate::gemini_linux::launch_paid();
+    }
     let rows = crate::ops::collect_install_rows_fast();
     let install = rows
         .iter()
@@ -169,7 +187,10 @@ pub(crate) fn command_in_sandbox(
     executable: OsString,
     proxy: &str,
     args: impl Iterator<Item = OsString>,
-) -> Command {
+) -> io::Result<Command> {
+    if app == PaidApp::GeminiDesktop {
+        return crate::gemini_linux::command(&executable, proxy);
+    }
     let mut command = Command::new(&executable);
     if app == PaidApp::AntigravityCli {
         command.arg0(Path::new(&executable).with_file_name("agy"));
@@ -198,7 +219,7 @@ pub(crate) fn command_in_sandbox(
         command.arg("--ozone-platform=wayland");
     }
     command.args(args);
-    command
+    Ok(command)
 }
 
 fn existing_shortcut_no_sandbox(app: PaidApp) -> bool {
@@ -230,7 +251,7 @@ pub(crate) fn run() -> i32 {
         let error = if requested == Some(PaidApp::AntigravityVscode) {
             "Antigravity для VS Code пока не поддерживает запуск через PAID на Linux."
         } else {
-            "Укажите приложение Antigravity для запуска через PAID."
+            "Укажите поддерживаемое приложение для запуска через PAID."
         };
         eprintln!("{error}");
         if gui {

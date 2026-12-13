@@ -672,7 +672,7 @@ fn is_antigravity_group_client(_client: &TcpStream) -> bool {
 /// cutting them at the handshake, which is exactly how the relay failed - is left
 /// to the probe, because "bytes moved" is not the same question as "it worked"
 /// and reading it that way once already let an outage run.
-fn try_own_proxy(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
+fn try_own_proxy(client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
     if port != 443
         || (!is_free_routed_host(host)
             && !is_antigravity_support_host(host)
@@ -682,6 +682,10 @@ fn try_own_proxy(mut client: TcpStream, host: &str, port: u16) -> Result<(), Tcp
     {
         return Err(client);
     }
+    open_own_proxy(client, host, port)
+}
+
+fn open_own_proxy(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
     let Some(up) = upstream::configured() else {
         return Err(client);
     };
@@ -965,11 +969,12 @@ pub(crate) fn probe_dns_endpoint(host: &str, ip: Ipv4Addr, pin: u32) -> crate::d
                 let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
                 let mut tls = ClientConnection::new(probe_config(), name).map_err(|e| e.to_string())?;
                 let mut stream = rustls::Stream::new(&mut tls, &mut sock);
-                if is_gemini_web_host(host) {
-                    write!(stream, "HEAD / HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+                if is_gemini_web_host(host) || host == "www.gstatic.com" {
+                    let path = if host == "www.gstatic.com" { "/generate_204" } else { "/" };
+                    write!(stream, "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
                         .map_err(dns_probe_io_error)?;
                     let response = read_head_probe(&mut stream)?;
-                    classify_head_probe(&response, started.elapsed())
+                    classify_head_probe(host, &response, started.elapsed())
                 } else {
                     write!(stream, "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{{}}")
                         .map_err(dns_probe_io_error)?;
@@ -1065,14 +1070,17 @@ fn read_head_probe(reader: &mut impl Read) -> Result<Vec<u8>, String> {
     }
 }
 
-fn classify_head_probe(response: &[u8], latency: Duration) -> Result<crate::dns_route::Probe, String> {
+fn classify_head_probe(host: &str, response: &[u8], latency: Duration) -> Result<crate::dns_route::Probe, String> {
     let text = String::from_utf8_lossy(response).to_ascii_lowercase();
     let status = text.lines().next().and_then(|line| {
         let mut parts = line.split_whitespace();
         parts.next().filter(|v| v.starts_with("http/"))?;
         parts.next()?.parse::<u16>().ok()
     }).ok_or("ответ не похож на HTTP")?;
-    if status < 500 {
+    // The CDN has an exact, public health response. A redirect or a captive
+    // portal page cannot establish that the edge can serve static resources.
+    let reachable = if host == "www.gstatic.com" { status == 204 } else { status < 500 };
+    if reachable {
         Ok(crate::dns_route::Probe::Reachable(latency))
     } else {
         Err(format!("Google HTTP {status}"))
@@ -1098,6 +1106,19 @@ fn classify_dns_probe(response: &[u8], latency: Duration) -> Result<crate::dns_r
 #[cfg(test)]
 mod dns_probe_tests {
     use super::*;
+
+    #[test]
+    fn static_cdn_needs_a_real_no_content_response() {
+        let probe = |host, status| classify_head_probe(
+            host, format!("HTTP/1.1 {status} test\r\n\r\n").as_bytes(), Duration::ZERO,
+        );
+        assert!(probe("www.gstatic.com", 204).is_ok());
+        for status in [200, 302, 403, 503] {
+            assert!(probe("www.gstatic.com", status).is_err());
+        }
+        assert!(probe("gemini.google.com", 302).is_ok());
+        assert!(probe("gemini.google.com", 503).is_err());
+    }
 
     #[test]
     fn reads_a_complete_reply_without_waiting_for_tls_shutdown() {
@@ -1634,6 +1655,91 @@ fn serve(mut client: TcpStream, _if_index: u32) {
         return;
     }
     serve_free_connect(client, &host, port);
+}
+
+/// The Linux web app owns this short-lived listener. Do not classify all Chrome
+/// processes as Gemini or change routing for clients of the normal FREE port.
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_gemini_free(mut client: TcpStream, session: &crate::gemini_linux::FreeSession) {
+    client.set_read_timeout(Some(REQUEST_IDLE)).ok();
+    let host = match read_request(&mut client, false) {
+        Request::Connect(host, 443) if gemini_origin(&host) => host.trim_end_matches('.').to_ascii_lowercase(),
+        Request::Gone => return,
+        _ => {
+            client.write_all(RESP_NOT_ALLOWED).ok();
+            return;
+        }
+    };
+    client.set_read_timeout(None).ok();
+    if let Some(bridge) = session.windows() {
+        // This is an explicit FREE route. Never silently use a different
+        // network when the user's Windows proxy or WSL interop is unavailable.
+        if bridge.forward(&client, &host).is_err() {
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+        return;
+    }
+    if upstream::available() {
+        client = match open_own_proxy(client, &host, 443) {
+            Ok(()) => return,
+            Err(client) => client,
+        };
+    }
+    if crate::settings::group_proxy_enabled() {
+        // A configured group must carry the session and its sign-in together.
+        if let Err(mut client) = crate::group::tunnel(client, &host, true) {
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+        return;
+    }
+    if is_gate_host(&host) {
+        // These three names may resolve to our own loopback listeners.
+        serve_free_connect(client, &host, 443);
+        return;
+    }
+    if host == crate::gemini_linux::STATIC_HOST {
+        while session.asset().is_none() && session.warming() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(ip) = session.asset() {
+            if let Ok(stream) = crate::net::connect((ip, 443).into(), DIRECT_OPEN_BUDGET, 0) {
+                if client.write_all(RESP_ESTABLISHED).is_ok() {
+                    splice(client, stream);
+                }
+                return;
+            }
+            session.asset_failed(ip);
+        }
+    } else if is_gemini_web_host(&host) {
+        while !direct_usable(&host) && session.warming() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if direct_usable(&host) {
+            client = match try_direct(client, &host, 443) {
+                Ok(()) => return,
+                Err(client) => client,
+            };
+        }
+    }
+    // A normal web origin can be reached over the user's network even if no
+    // DNS provider substitutes it. This is FREE only, never a PAID fallback.
+    tunnel(client, &host, 443);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn gemini_origin(host: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if h.len() > 253 || !h.split('.').all(|label| {
+        (1..=63).contains(&label.len()) && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    }) {
+        return false;
+    }
+    is_google_domain(&h)
+        || is_gemini_web_host(&h)
+        || ["recaptcha.net", "ytimg.com", "googlevideo.com", "youtube.com", "ggpht.com"]
+            .iter()
+            .any(|suffix| h == *suffix || h.ends_with(&format!(".{suffix}")))
 }
 
 fn serve_free_connect(mut client: TcpStream, host: &str, port: u16) {

@@ -1,4 +1,4 @@
-//! User-owned launch entries for switching Linux Antigravity between FREE and PAID.
+//! User-owned Linux application launchers and reversible FREE/PAID switching.
 
 use crate::paid::{PaidApp, PaidAppStatus};
 use crate::paid_linux::{APPS, LAUNCH_FLAG};
@@ -20,7 +20,7 @@ fn desktop_name(app: PaidApp) -> Option<&'static str> {
     }
 }
 
-fn desktop_path(name: &str) -> io::Result<PathBuf> {
+pub(super) fn desktop_path(name: &str) -> io::Result<PathBuf> {
     // Use the same XDG data root as the application installer and the relay.
     let data = crate::dns_forwarder::log_dir();
     let base = data
@@ -30,7 +30,7 @@ fn desktop_path(name: &str) -> io::Result<PathBuf> {
     Ok(base.join("applications").join(name))
 }
 
-fn read_user_entry(path: &Path) -> io::Result<Option<(String, u32)>> {
+pub(super) fn read_user_entry(path: &Path) -> io::Result<Option<(String, u32)>> {
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -123,6 +123,9 @@ pub(crate) fn native_cli(path: PathBuf) -> PathBuf {
 pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
     APPS.into_iter()
         .map(|app| {
+            if app == PaidApp::GeminiDesktop {
+                return crate::gemini_linux::status();
+            }
             let install = rows
                 .iter()
                 .find(|row| row.label == app.label())
@@ -151,6 +154,9 @@ pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
 }
 
 pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Result<()> {
+    if app == PaidApp::GeminiDesktop {
+        return crate::gemini_linux::set(paid);
+    }
     let launcher = fs::canonicalize(std::env::current_exe()?)?;
     if let Some(name) = desktop_name(app) {
         let path = desktop_path(name)?;
@@ -199,6 +205,9 @@ pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Resul
 
 pub(crate) fn restore(installs: &[PathBuf]) -> Vec<String> {
     let mut errors = Vec::new();
+    if let Err(error) = crate::gemini_linux::remove() {
+        errors.push(format!("Gemini: {error}"));
+    }
     for app in [PaidApp::AntigravityDesktop, PaidApp::AntigravityIde] {
         let managed = desktop_name(app)
             .and_then(|name| desktop_path(name).ok())
@@ -225,7 +234,7 @@ pub(crate) fn restore(installs: &[PathBuf]) -> Vec<String> {
     errors
 }
 
-fn desktop_arg(path: &Path) -> io::Result<String> {
+pub(super) fn desktop_arg(path: &Path) -> io::Result<String> {
     let path = path
         .to_str()
         .filter(|path| !path.contains(['\n', '\r']))
@@ -405,7 +414,7 @@ fn set_cli_in(
     Ok(())
 }
 
-fn atomic_entry(path: &Path, text: &str, mode: u32) -> io::Result<()> {
+pub(super) fn atomic_entry(path: &Path, text: &str, mode: u32) -> io::Result<()> {
     let temporary = path.with_extension(format!("aglaunch-{}", crate::paid::next_conn_id()));
     let mut file = OpenOptions::new()
         .write(true)

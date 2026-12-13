@@ -32,6 +32,8 @@ mod egress;
 mod elevate;
 mod endpoint;
 mod gate;
+#[cfg(target_os = "linux")]
+mod gemini_linux;
 pub mod group;
 mod group_key;
 mod gui;
@@ -669,6 +671,10 @@ pub fn install_label(install: &Path) -> &'static str {
 
 fn main() {
     #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).is_some_and(|arg| arg == gemini_linux::FLAG) {
+        std::process::exit(gemini_linux::run());
+    }
+    #[cfg(target_os = "linux")]
     if env::args_os().nth(1).is_some_and(|arg| arg == paid_linux_sandbox::INNER_FLAG) {
         std::process::exit(paid_linux_sandbox::run_inner());
     }
@@ -693,6 +699,11 @@ fn main() {
     unix_update::finish_if_requested();
     #[cfg(windows)]
     if let Some(mode) = env::args_os().nth(1) {
+        if mode == "--wsl-gemini-happ" || mode == "--wsl-gemini-free" {
+            use paid_wsl::gemini::Route;
+            let route = if mode == "--wsl-gemini-free" { Route::Group } else { Route::Happ };
+            std::process::exit(paid_wsl::gemini::run(route));
+        }
         if mode == paid_wsl::WSL_BRIDGE_FLAG {
             std::process::exit(paid_wsl::run_bridge());
         }

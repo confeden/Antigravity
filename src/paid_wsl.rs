@@ -1,4 +1,8 @@
-//! WSL2 integration for Antigravity CLI (`agy`) sharing the Windows PAID license.
+//! WSL interop. The CLI PAID route and optional Gemini FREE route share only framing.
+
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "gemini_wsl.rs"]
+pub(crate) mod gemini;
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -144,9 +148,19 @@ struct ConnHandle {
 
 /// Runs the binary mux bridge over `reader`/`writer`, forwarding connections to `target`.
 pub(crate) fn run_bridge_over<R: Read, W: Write + Send + 'static>(
-    mut reader: R,
+    reader: R,
     writer: W,
     target: SocketAddr,
+) -> io::Result<()> {
+    run_bridge_with(reader, writer, |_| {
+        TcpStream::connect_timeout(&target, Duration::from_secs(3))
+    })
+}
+
+fn run_bridge_with<R: Read, W: Write + Send + 'static>(
+    mut reader: R,
+    writer: W,
+    open: impl Fn(&[u8]) -> io::Result<TcpStream>,
 ) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(writer));
     let conns: Arc<Mutex<HashMap<u32, ConnHandle>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -154,7 +168,7 @@ pub(crate) fn run_bridge_over<R: Read, W: Write + Send + 'static>(
     while let Some((conn_id, kind, payload)) = read_frame(&mut reader)? {
         match kind {
             KIND_OPEN => {
-                let Ok(stream) = TcpStream::connect_timeout(&target, Duration::from_secs(3)) else {
+                let Ok(stream) = open(&payload) else {
                     let _ = write_frame(&writer, conn_id, KIND_CLOSE, &[]);
                     continue;
                 };

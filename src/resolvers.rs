@@ -2629,7 +2629,7 @@ fn describe_genuine_miss(rejected: &[Ipv4Addr], last_err: Option<&str>) -> Strin
 /// ranges a tunnel's "fake IP" DNS hands out (198.18.0.0/15) or anything
 /// private: connecting there hands the name back to whatever answered it, and
 /// that can resolve it through us again.
-fn is_public_v4(v4: Ipv4Addr) -> bool {
+pub(crate) fn is_public_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
     !(REFERENCE_STUBS.contains(&v4)
         || v4.is_private()

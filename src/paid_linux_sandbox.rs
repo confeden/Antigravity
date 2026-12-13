@@ -224,7 +224,7 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
         let display = std::env::var_os("WAYLAND_DISPLAY")
             .filter(|display| !display.is_empty())
             .ok_or_else(|| {
-                io::Error::other("Для запуска Antigravity через PAID нужна сессия Wayland.")
+                io::Error::other("Для запуска через PAID нужна сессия Wayland.")
             })?;
         let source = runtime.join(display);
         if !is_socket(&source) {
@@ -343,7 +343,7 @@ fn run_inside() -> io::Result<i32> {
         .next()
         .and_then(|id| PaidApp::from_id(id.to_str()?))
         .filter(|app| crate::paid_linux::APPS.contains(app))
-        .ok_or_else(|| io::Error::other("unknown Antigravity application"))?;
+        .ok_or_else(|| io::Error::other("unknown PAID application"))?;
     let executable = args
         .next()
         .ok_or_else(|| io::Error::other("executable is missing"))?;
@@ -354,7 +354,7 @@ fn run_inside() -> io::Result<i32> {
     let proxy = format!("http://{}", listener.local_addr()?);
     listener.set_nonblocking(true)?;
     restrict_socket_families()?;
-    let mut child = crate::paid_linux::command_in_sandbox(app, executable, &proxy, args).spawn()?;
+    let mut child = crate::paid_linux::command_in_sandbox(app, executable, &proxy, args)?.spawn()?;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status.code().unwrap_or(1));

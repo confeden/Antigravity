@@ -1902,14 +1902,29 @@ fn paid_group_section(
         }
         ui.push_id((title, index), |ui| {
             ui.horizontal(|ui| {
-                let label = ui.label(item.app.label());
+                let web = cfg!(target_os = "linux") && item.app == crate::paid::PaidApp::GeminiDesktop;
+                let label = ui.label(if web { "Gemini Web" } else { item.app.label() });
                 if let Some(hint) = &item.path_hint {
                     label.on_hover_text(hint);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut on = item.active;
                     let implemented = item.app.paid_implemented();
-                    let can_toggle = cfg!(windows)
+                    if web && !item.active && !item.found && item.path_hint.is_some() {
+                        widgets::hint(ui, "Проверьте ярлык и установку Chrome");
+                        return;
+                    }
+                    if web && !item.active && item.path_hint.is_none() {
+                        if item.found {
+                            if ui.add_enabled(idle, egui::Button::new("Добавить в меню")).clicked() {
+                                *toggle_app = Some((item.app, false));
+                            }
+                        } else {
+                            widgets::hint(ui, "Нужен Google Chrome Stable");
+                        }
+                        return;
+                    }
+                    let can_toggle = (cfg!(windows) || web)
                         && idle
                         && (item.found || on)
                         && implemented
@@ -1943,6 +1958,10 @@ fn paid_group_section(
             });
             if item.app == crate::paid::PaidApp::ChatGptDesktop && item.active {
                 widgets::hint(ui, "Запуск через меню «Пуск» → «ChatGPT (PAID)».");
+            }
+            #[cfg(target_os = "linux")]
+            if item.app == crate::paid::PaidApp::GeminiDesktop {
+                widgets::hint(ui, "«Gemini (AI Unlocker)» открывает сайт в отдельном профиле Chrome. Для PAID нужны Wayland и bubblewrap.");
             }
         });
     }

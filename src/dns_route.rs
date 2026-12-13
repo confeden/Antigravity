@@ -127,6 +127,20 @@ pub fn start() {
     });
 }
 
+/// A standalone Gemini launcher has no relay warm loop. Probe only its web
+/// origin, with the same substitution and reachability checks as the relay.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_gemini() {
+    std::thread::spawn(|| loop {
+        refresh_settings();
+        let Ok(generation) = state().lock().map(|s| s.generation) else {
+            return;
+        };
+        check_host("gemini.google.com", crate::net::pin_interface(), generation);
+        std::thread::sleep(CHECK_EVERY);
+    });
+}
+
 pub fn wake() {
     if let Some(tx) = WAKE.get() {
         let _ = tx.try_send(());

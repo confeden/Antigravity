@@ -1064,9 +1064,25 @@ fn enabled_for_host(host: &str) -> bool {
             .is_file()
 }
 
-pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Result<(), TcpStream> {
+pub fn tunnel(client: TcpStream, host: &str, same_gemini_exit: bool) -> Result<(), TcpStream> {
+    tunnel_when(client, host, same_gemini_exit, || enabled_for_host(host))
+}
+
+/// Only an explicit WSL Gemini FREE launch uses this path. Windows keeps the
+/// licence, PC identity and the normal node authentication on the host.
+#[cfg(windows)]
+pub(crate) fn tunnel_wsl_gemini(client: TcpStream, host: &str) -> Result<(), TcpStream> {
+    if crate::proxy::is_gate_host(host) || !crate::proxy::gemini_origin(host) {
+        return Err(client);
+    }
+    tunnel_when(client, host, true, crate::settings::wsl_gemini_group_enabled)
+}
+
+fn tunnel_when(
+    mut client: TcpStream, host: &str, same_gemini_exit: bool, enabled: impl Fn() -> bool,
+) -> Result<(), TcpStream> {
     let core = crate::proxy::is_gate_host(host);
-    if !enabled_for_host(host) || (core && !available()) {
+    if !enabled() || (core && !available()) {
         return Err(client);
     }
 
@@ -1081,7 +1097,7 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
         };
         let mut tried: Vec<String> = Vec::new();
         for _ in 0..attempts {
-            if !enabled_for_host(host) {
+            if !enabled() {
                 return Err(client);
             }
             let (idx, server) = if same_gemini_exit {
@@ -1104,7 +1120,7 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
             };
             match open_agu2(&key, &server, false, host) {
                 Ok((tls, sock, leftover)) => {
-                    if !enabled_for_host(host) {
+                    if !enabled() {
                         return Err(client);
                     }
                     let _active = ActiveGuard::new();
@@ -1128,7 +1144,7 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
                             return true;
                         }
                         check_at = now + Duration::from_millis(250);
-                        enabled_for_host(host)
+                        enabled()
                     });
                     return Ok(());
                 }

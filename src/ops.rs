@@ -718,7 +718,7 @@ fn run_worker(
             }
             #[cfg(target_os = "linux")]
             Cmd::SetLinuxPaidRoute(app, paid, install) => {
-                ctx.busy(Some("Меняю маршрут Antigravity"));
+                ctx.busy(Some("Меняю маршрут приложения"));
                 match crate::paid_linux_entries::set(app, install.as_deref(), paid) {
                     Ok(()) => ctx.log(Level::Ok, format!("{}: {} со следующего запуска.", app.label(), if paid { "PAID" } else { "FREE" })),
                     Err(error) => {

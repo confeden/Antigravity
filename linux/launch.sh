@@ -97,4 +97,14 @@ if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
     exit 1
 fi
 
+# On WSLg the wgpu Wayland backend can lose its display during startup.
+# Restrict the XWayland/software-GL choice to the menu's Unlocker window.
+# App launchers need their Wayland socket for the PAID network sandbox.
+if [ "$#" -eq 0 ] && [ -n "${WSL_DISTRO_NAME:-}" ] && [ -d /mnt/wslg ] \
+    && [ -n "${DISPLAY:-}" ] && [ -z "${AG_UNLOCKER_RENDERER:-}" ] \
+    && [ -r /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 ]; then
+    unset WAYLAND_DISPLAY WAYLAND_SOCKET
+    export AG_UNLOCKER_RENDERER=gl LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+fi
+
 exec "$BIN" "$@"

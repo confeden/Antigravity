@@ -483,6 +483,13 @@ pub fn group_proxy_enabled() -> bool {
     !crate::paid::antigravity_enabled() && cached().group_proxy_wanted()
 }
 
+/// WSL Gemini has an independent FREE/PAID choice. A PAID Antigravity
+/// selection must not turn off an explicitly enabled FREE licence for it.
+#[cfg(windows)]
+pub(crate) fn wsl_gemini_group_enabled() -> bool {
+    cached().group_proxy_wanted()
+}
+
 pub(crate) fn free_bypass_wanted() -> bool {
     let c = cached();
     c.dns || c.local_proxy || c.group_proxy_wanted()
