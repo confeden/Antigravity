@@ -1,5 +1,5 @@
-//! Google ships the Gemini website on Linux. Use a separate Chrome app window
-//! so an existing Chrome process cannot silently absorb the proxy arguments.
+//! The Gemini Web launcher keeps its own Chrome profile and route. An optional
+//! native messaging host serves a normal tab in an existing Linux profile.
 
 use crate::paid::{PaidApp, PaidAppStatus};
 use crate::paid_linux_entries::{atomic_entry, desktop_arg, desktop_path, read_user_entry};
@@ -14,6 +14,9 @@ use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "gemini_tab.rs"]
+pub(crate) mod tab;
 
 pub(crate) const FLAG: &str = "--gemini-web";
 const APP: PaidApp = PaidApp::GeminiDesktop;
@@ -174,11 +177,13 @@ fn configure(route: Option<bool>, free: FreeChoice<'_>) -> io::Result<()> {
 
 pub(crate) fn remove() -> io::Result<()> {
     let path = desktop_path(ENTRY)?;
-    if !path.try_exists()? {
+    if !path.try_exists()? && !tab::installed() {
         return Ok(());
     }
     let _lock = crate::paid_linux::lock_launch(APP).map_err(io::Error::other)?;
-    if read_entry(&path)?.is_some() {
+    let has_entry = read_entry(&path)?.is_some();
+    tab::remove_locked()?;
+    if has_entry {
         fs::remove_file(path)?;
     }
     Ok(())
@@ -421,6 +426,15 @@ pub(crate) fn run() -> i32 {
         configure(None, FreeChoice::Local)
             .map(|()| 0)
             .map_err(|e| e.to_string())
+    } else if args == ["--install-tab"] {
+        tab::install()
+            .map(|dir| {
+                println!("{}", dir.display());
+                0
+            })
+            .map_err(|e| e.to_string())
+    } else if args == ["--remove-tab"] {
+        tab::remove().map(|()| 0).map_err(|e| e.to_string())
     } else if args == ["--remove"] {
         remove().map(|()| 0).map_err(|e| e.to_string())
     } else if launch_args.is_empty() {
@@ -436,7 +450,7 @@ pub(crate) fn run() -> i32 {
         launch(Some((Path::new(&launch_args[1]), route)))
     } else {
         Err(format!(
-            "Использование: {FLAG} [--install [--wsl-free ПУТЬ | --local-free] | --set-free | --set-paid | --remove | [--gui] [--wsl-free ПУТЬ | --wsl-happ ПУТЬ]]"
+            "Использование: {FLAG} [--install [--wsl-free ПУТЬ | --local-free] | --set-free | --set-paid | --install-tab | --remove-tab | --remove | [--gui] [--wsl-free ПУТЬ | --wsl-happ ПУТЬ]]"
         ))
     };
     let error = match result {
@@ -458,10 +472,10 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::fs::symlink;
 
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path =
                 std::env::temp_dir().join(format!("aiu-web-{}", crate::paid::next_conn_id()));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();

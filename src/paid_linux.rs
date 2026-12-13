@@ -60,7 +60,7 @@ pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) if app == PaidApp::GeminiDesktop => {
-            Err("Сначала закройте окно Gemini (AI Unlocker).".into())
+            Err("Сначала закройте окно Gemini (AI Unlocker) или вкладки, открытые через расширение.".into())
         }
         Err(std::fs::TryLockError::WouldBlock) => {
             Err("Для этого приложения или общего сервера уже выполняется запуск через PAID.".into())

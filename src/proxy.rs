@@ -1672,6 +1672,45 @@ pub(crate) fn serve_gemini_free(mut client: TcpStream, session: &crate::gemini_l
             return;
         }
     };
+    serve_gemini_free_host(client, host, session);
+}
+
+/// A regular Chrome profile shares its network stack with unrelated tabs.
+/// Enforce the PAC's narrower host list independently at the loopback listener.
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_gemini_tab(
+    mut client: TcpStream,
+    free: Option<&crate::gemini_linux::FreeSession>,
+) -> io::Result<()> {
+    client.set_read_timeout(Some(REQUEST_IDLE))?;
+    client.set_write_timeout(Some(REQUEST_IDLE))?;
+    let host = match read_request(&mut client, false) {
+        Request::Connect(host, 443) => crate::gemini_linux::tab::destination(&host),
+        Request::Gone => return Ok(()),
+        _ => None,
+    };
+    let Some(host) = host else {
+        return client.write_all(RESP_NOT_ALLOWED);
+    };
+    client.set_read_timeout(None)?;
+    client.set_write_timeout(None)?;
+    match free {
+        Some(session) => serve_gemini_free_host(client, host.to_string(), session),
+        None => {
+            if crate::paid::serve(client.try_clone()?, host, 443, None, || true).is_err() {
+                client.write_all(RESP_BAD_GATEWAY)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn serve_gemini_free_host(
+    mut client: TcpStream,
+    host: String,
+    session: &crate::gemini_linux::FreeSession,
+) {
     client.set_read_timeout(None).ok();
     if let Some(bridge) = session.windows() {
         // This is an explicit FREE route. Never silently use a different

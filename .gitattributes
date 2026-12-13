@@ -4,3 +4,4 @@
 *.sh text eol=lf
 *.desktop text eol=lf
 linux/README.md text eol=lf
+linux/gemini-tab/* text eol=lf

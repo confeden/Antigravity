@@ -673,6 +673,13 @@ pub fn install_label(install: &Path) -> &'static str {
 
 fn main() {
     #[cfg(target_os = "linux")]
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"chrome-extension://"))
+    {
+        std::process::exit(gemini_linux::tab::native_main());
+    }
+    #[cfg(target_os = "linux")]
     if env::args_os().nth(1).is_some_and(|arg| arg == gemini_linux::FLAG) {
         std::process::exit(gemini_linux::run());
     }

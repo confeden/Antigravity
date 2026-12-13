@@ -75,6 +75,8 @@ pub(super) struct ViewState {
     free_manual_activate: bool,
     free_last_auto_key: Option<String>,
     free_clipboard_checked_at: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    gemini_tab_message: Option<String>,
     relay_path_copied: Option<Instant>,
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
@@ -1961,10 +1963,48 @@ fn paid_group_section(
             }
             #[cfg(target_os = "linux")]
             if item.app == crate::paid::PaidApp::GeminiDesktop {
-                widgets::hint(ui, "«Gemini (AI Unlocker)» открывает сайт в отдельном профиле Chrome. Для PAID нужны Wayland и bubblewrap.");
+                widgets::hint(ui, "Ярлык «Gemini (AI Unlocker)» открывает отдельное окно Chrome со своим профилем. Для изоляции PAID нужны Wayland и bubblewrap.");
+                if item.found && item.path_hint.is_some() {
+                    gemini_tab_options(state, ui, idle);
+                }
             }
         });
     }
+}
+
+#[cfg(target_os = "linux")]
+fn gemini_tab_options(state: &mut ViewState, ui: &mut egui::Ui, idle: bool) {
+    use crate::gemini_linux::tab;
+    ui.collapsing("Обычная вкладка Chrome", |ui| {
+        widgets::hint(ui, "Вкладка использует текущий аккаунт Chrome. Пока она открыта, выбранный маршрут действует для адресов Gemini во всём профиле. Строгая сетевая изоляция PAID доступна только в отдельном окне.");
+        let installed = tab::installed();
+        let label = if installed {
+            "Обновить и скопировать путь"
+        } else {
+            "Подготовить и скопировать путь"
+        };
+        if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+            state.gemini_tab_message = Some(match tab::install() {
+                Ok(dir) => {
+                    let path = dir.display().to_string();
+                    ui.ctx().copy_text(path.clone());
+                    format!("Путь к папке скопирован\n{path}")
+                }
+                Err(e) => format!("Не удалось подготовить расширение. {e}"),
+            });
+        }
+        if let Some(message) = &state.gemini_tab_message {
+            widgets::hint(ui, message);
+        }
+        widgets::hint(ui, "В Chrome для Linux откройте chrome://extensions, включите режим разработчика и выберите «Загрузить распакованное расширение». Нажмите Ctrl+L и вставьте путь к папке. После обновления перезагрузите расширение.");
+        widgets::hint(ui, "Нажмите значок «Gemini · AI Unlocker» в Chrome. Чтобы сменить режим, закройте все открытые через него вкладки.");
+        if installed && ui.add_enabled(idle, egui::Button::new("Убрать подключение к Chrome")).clicked() {
+            state.gemini_tab_message = Some(match tab::remove() {
+                Ok(()) => "Связь с Chrome отключена. Удалите расширение на странице chrome://extensions.".into(),
+                Err(e) => format!("Не удалось убрать подключение. {e}"),
+            });
+        }
+    });
 }
 
 /// Debug builds can unfold network diagnostics on start.
