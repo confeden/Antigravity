@@ -62,6 +62,7 @@ impl Server {
     }
 }
 
+#[derive(Default)]
 struct GroupState {
     key_string: String,
     parsed: Option<GroupKey>,
@@ -77,15 +78,7 @@ struct GroupState {
 
 fn group_state() -> &'static Mutex<GroupState> {
     static STATE: OnceLock<Mutex<GroupState>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        Mutex::new(GroupState {
-            key_string: String::new(),
-            parsed: None,
-            servers: Vec::new(),
-            current: None,
-            refusals: 0,
-        })
-    })
+    STATE.get_or_init(Default::default)
 }
 
 /// Refusals in a row, with no acceptance between, after which the key counts as
@@ -97,20 +90,20 @@ const REJECT_AFTER: u32 = 2;
 /// replaced by a newer one (one PC per user), or this PC's code changed.
 pub const KEY_DEAD_NOTE: &str = "код перестал работать — получите новый в группе и вставьте его";
 
-/// A server answered this key with a refusal.
-fn note_refused(key: &GroupKey) {
-    let mut state = group_state().lock().unwrap();
-    if state.parsed.as_ref().map(key_id) == Some(key_id(key)) {
-        state.refusals = state.refusals.saturating_add(1);
+impl GroupState {
+    /// A server answered this key with a refusal.
+    fn note_refused(&mut self, key: &GroupKey) {
+        if self.parsed.as_ref().map(key_id) == Some(key_id(key)) {
+            self.refusals = self.refusals.saturating_add(1);
+        }
     }
-}
 
-/// A server accepted this key (a signed status answer, or a CONNECT that
-/// opened): whatever refusals came before were not about the key.
-fn note_accepted(key: &GroupKey) {
-    let mut state = group_state().lock().unwrap();
-    if state.parsed.as_ref().map(key_id) == Some(key_id(key)) {
-        state.refusals = 0;
+    /// A server accepted this key (a signed status answer, or a CONNECT that
+    /// opened): whatever refusals came before were not about the key.
+    fn note_accepted(&mut self, key: &GroupKey) {
+        if self.parsed.as_ref().map(key_id) == Some(key_id(key)) {
+            self.refusals = 0;
+        }
     }
 }
 
@@ -316,7 +309,15 @@ fn ensure_pool(key: &GroupKey) {
 /// (its identity — indices shift when the key and so the pool changes).
 fn pick_server(key: &GroupKey, skip: &[String]) -> Option<(usize, String)> {
     ensure_pool(key);
-    let mut state = group_state().lock().unwrap();
+    pick_server_from(group_state(), key, skip)
+}
+
+fn pick_server_from(
+    pool: &Mutex<GroupState>,
+    key: &GroupKey,
+    skip: &[String],
+) -> Option<(usize, String)> {
+    let mut state = pool.lock().unwrap();
     if state.servers.is_empty() {
         let bootstrap = format!("{}:{}", key.host, key.port);
         return (!skip.iter().any(|s| s == &bootstrap)).then_some((0, bootstrap));
@@ -649,11 +650,11 @@ fn open_agu2(
         // Additional hosts can be denied by the server's destination policy.
         // Only replies on core hosts are evidence that the key was refused.
         if status.starts_with("HTTP/") && crate::proxy::is_gate_host(target_host) {
-            note_refused(key);
+            group_state().lock().unwrap().note_refused(key);
         }
         return Err(format!("сервер группы отказал: {}", status));
     }
-    note_accepted(key);
+    group_state().lock().unwrap().note_accepted(key);
 
     STAGES.with(|c| {
         let mut v = c.get();
@@ -1246,7 +1247,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     let head = String::from_utf8_lossy(&raw[..end]).into_owned();
     let body = &raw[end + 4..];
     if !head.lines().next().unwrap_or("").contains(" 200") {
-        note_refused(key);
+        group_state().lock().unwrap().note_refused(key);
         return Err("сервер отказал".to_string());
     }
     let sig = head
@@ -1261,7 +1262,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     if !crate::group_key::ct_eq(want.as_bytes(), sig.as_bytes()) {
         return Err("подпись не сходится".to_string());
     }
-    note_accepted(key);
+    group_state().lock().unwrap().note_accepted(key);
     let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     Ok(Status {
         cpu: v["cpu"].as_i64().unwrap_or(-1),
@@ -1555,21 +1556,19 @@ mod tests {
             user_key: [0; 32],
         };
         let other = GroupKey { issued: 2, ..key.clone() };
-        {
-            let mut st = group_state().lock().unwrap();
-            st.parsed = Some(key.clone());
-            st.refusals = 0;
-        }
-        note_refused(&key);
-        note_refused(&other); // another key's refusal is not this key's
-        assert_eq!(group_state().lock().unwrap().refusals, 1);
-        note_refused(&key);
-        assert!(group_state().lock().unwrap().refusals >= REJECT_AFTER);
-        note_accepted(&other); // nor does another key's acceptance clear it
-        assert!(group_state().lock().unwrap().refusals >= REJECT_AFTER);
-        note_accepted(&key);
-        assert_eq!(group_state().lock().unwrap().refusals, 0);
-        group_state().lock().unwrap().parsed = None;
+        let mut state = GroupState {
+            parsed: Some(key.clone()),
+            ..Default::default()
+        };
+        state.note_refused(&key);
+        state.note_refused(&other); // another key's refusal is not this key's
+        assert_eq!(state.refusals, 1);
+        state.note_refused(&key);
+        assert!(state.refusals >= REJECT_AFTER);
+        state.note_accepted(&other); // nor does another key's acceptance clear it
+        assert!(state.refusals >= REJECT_AFTER);
+        state.note_accepted(&key);
+        assert_eq!(state.refusals, 0);
     }
 
     #[test]
@@ -1775,19 +1774,18 @@ mod tests {
             issued: 0,
             user_key: [0u8; 32],
         };
-        {
-            let mut state = group_state().lock().unwrap();
-            state.parsed = Some(key.clone());
-            state.current = None;
-            let mut s1 = Server::new("ag1.example.com".into(), 443);
-            s1.cpu = Some(10);
-            let mut s2 = Server::new("ag2.example.com".into(), 443);
-            s2.cpu = Some(20);
-            state.servers = vec![s1, s2];
-        }
-        let first = pick_server(&key, &[]).unwrap();
-        let second = pick_server(&key, &[first.1.clone()]).unwrap();
+        let mut s1 = Server::new("ag1.example.com".into(), 443);
+        s1.cpu = Some(10);
+        let mut s2 = Server::new("ag2.example.com".into(), 443);
+        s2.cpu = Some(20);
+        let pool = Mutex::new(GroupState {
+            parsed: Some(key.clone()),
+            servers: vec![s1, s2],
+            ..Default::default()
+        });
+        let first = pick_server_from(&pool, &key, &[]).unwrap();
+        let second = pick_server_from(&pool, &key, std::slice::from_ref(&first.1)).unwrap();
         assert_ne!(first.1, second.1);
-        assert!(pick_server(&key, &[first.1, second.1]).is_none());
+        assert!(pick_server_from(&pool, &key, &[first.1, second.1]).is_none());
     }
 }
