@@ -43,7 +43,7 @@ const ROUTE_RESOLVERS: [crate::doh::Endpoint; 2] = [
     },
 ];
 const PORTS: [u16; 2] = [443, 8443];
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 // The gateway can retry Store calls (2 * 4 s + 250 ms) plus semaphore wait.
 const API_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1838,9 +1838,7 @@ fn build_route_plan_with_relays(
             }
             for port in PORTS {
                 hops.push(RouteHop::direct(p, port));
-            }
-            for other in &others {
-                for port in PORTS {
+                for other in &others {
                     hops.push(RouteHop::direct(other, port));
                 }
             }
@@ -1853,12 +1851,12 @@ fn build_route_plan_with_relays(
             }
             return hops;
         }
-        for port in PORTS {
+    }
+    for port in PORTS {
+        if let Some(p) = pinned_host {
             hops.push(RouteHop::direct(p, port));
         }
-    }
-    for other in &others {
-        for port in PORTS {
+        for other in &others {
             hops.push(RouteHop::direct(other, port));
         }
     }
@@ -2036,15 +2034,31 @@ fn first_reachable_hops(
 fn execute_gateway_hops<T>(
     hops: &[RouteHop],
     reply_timeout: Duration,
-    mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
+    attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
     status_of: impl Fn(&T) -> u16,
 ) -> Result<(usize, T), String> {
+    let (idx, reply, _) = execute_gateway_hops_tracked(hops, reply_timeout, attempt, status_of)?;
+    Ok((idx, reply))
+}
+
+fn execute_gateway_hops_tracked<T>(
+    hops: &[RouteHop],
+    reply_timeout: Duration,
+    mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
+    status_of: impl Fn(&T) -> u16,
+) -> Result<(usize, T, Vec<String>), String> {
     let mut failover_started: Option<Instant> = None;
     let mut errors = Vec::new();
+    let mut degraded_hosts: Vec<String> = Vec::new();
     let mut last_429: Option<(usize, T)> = None;
     let mut last_502: Option<(usize, T)> = None;
     let mut skipped_nodes: Vec<String> = Vec::new();
     let mut bad_upstream_count: usize = 0;
+    let mut record_degraded = |host: &str| {
+        if !degraded_hosts.iter().any(|h| h == host) {
+            degraded_hosts.push(host.to_string());
+        }
+    };
     for (idx, hop) in hops.iter().enumerate() {
         // A 502 or 429 came from the exit node itself; retrying another port or
         // the relay leg to that exact same exit node hits the same degraded node.
@@ -2071,11 +2085,13 @@ fn execute_gateway_hops<T>(
             Ok(reply) => match status_of(&reply) {
                 429 => {
                     skipped_nodes.push(hop.tls_sni.clone());
+                    record_degraded(&hop.tls_sni);
                     last_429 = Some((idx, reply));
                     errors.push(format!("{} — 429", hop.label()));
                 }
                 502 => {
                     skipped_nodes.push(hop.tls_sni.clone());
+                    record_degraded(&hop.tls_sni);
                     bad_upstream_count += 1;
                     if failover_started.is_none() {
                         failover_started = Some(Instant::now());
@@ -2085,20 +2101,39 @@ fn execute_gateway_hops<T>(
                     }
                     errors.push(format!("{} — 502", hop.label()));
                 }
-                _ => return Ok((idx, reply)),
+                _ => return Ok((idx, reply, degraded_hosts)),
             },
-            Err(error) => errors.push(format!("{} — {error}", hop.label())),
+            Err(error) => {
+                if !hop.via_relay {
+                    record_degraded(&hop.tls_sni);
+                }
+                errors.push(format!("{} — {error}", hop.label()));
+            }
         }
     }
-    if let Some(hit) = last_502.or(last_429) {
-        return Ok(hit);
+    if let Some((idx, hit)) = last_502.or(last_429) {
+        return Ok((idx, hit, degraded_hosts));
     }
     Err(format!("Нет связи с сервером PAID: {}", errors.join(", ")))
 }
 
+fn apply_gateway_outcome(plan: &[RouteHop], idx: usize, status: u16, degraded_hosts: &[String]) {
+    let winner = &plan[idx];
+    for host in degraded_hosts {
+        if host != &winner.tls_sni {
+            note_route_cooldown(host);
+        }
+    }
+    if status == 200 {
+        record_route_success(winner);
+    } else if matches!(status, 429 | 502) {
+        note_route_cooldown(&winner.tls_sni);
+    }
+}
+
 fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
     let plan = current_route_plan();
-    let (idx, reply) = execute_gateway_hops(
+    let (idx, reply, degraded_hosts) = execute_gateway_hops_tracked(
         &plan,
         reply_timeout,
         |hop, hop_timeout| {
@@ -2127,11 +2162,7 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
         },
         |reply| reply.status,
     )?;
-    if reply.status == 200 {
-        record_route_success(&plan[idx]);
-    } else if matches!(reply.status, 429 | 502) {
-        note_route_cooldown(&plan[idx].tls_sni);
-    }
+    apply_gateway_outcome(&plan, idx, reply.status, &degraded_hosts);
     Ok(reply)
 }
 
@@ -2763,6 +2794,42 @@ mod tests {
     }
 
     #[test]
+    fn degraded_nodes_get_cooled_even_when_failover_succeeds() {
+        let ordered = vec![
+            "eu6-aiu.nova-app.eu".to_string(),
+            "eu7-aiu.nova-app.eu".to_string(),
+            "eu2-aiu.nova-app.eu".to_string(),
+        ];
+        let plan = build_route_plan(Some("eu6-aiu.nova-app.eu"), false, false, &ordered);
+        let (idx, status, degraded) = execute_gateway_hops_tracked(
+            &plan,
+            TUNNEL_REPLY_TIMEOUT,
+            |hop, _| match hop.tls_sni.as_str() {
+                "eu6-aiu.nova-app.eu" => Err(io::Error::new(io::ErrorKind::TimedOut, "timeout")),
+                "eu7-aiu.nova-app.eu" => Ok(429u16),
+                _ => Ok(200u16),
+            },
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(plan[idx].tls_sni, "eu2-aiu.nova-app.eu");
+        assert_eq!(
+            degraded,
+            vec![
+                "eu6-aiu.nova-app.eu".to_string(),
+                "eu7-aiu.nova-app.eu".to_string(),
+            ]
+        );
+        apply_gateway_outcome(&plan, idx, status, &degraded);
+        let state = route_state().lock().unwrap();
+        assert!(state.cooldowns.contains_key("eu6-aiu.nova-app.eu"));
+        assert!(state.cooldowns.contains_key("eu7-aiu.nova-app.eu"));
+        assert!(!state.cooldowns.contains_key("eu2-aiu.nova-app.eu"));
+        assert_eq!(state.pinned.as_deref(), Some("eu2-aiu.nova-app.eu"));
+    }
+
+    #[test]
     fn deprioritize_nodes_moves_cooled_nodes_to_end_until_expired() {
         let now = Instant::now();
         let nodes = vec![
@@ -2793,22 +2860,23 @@ mod tests {
             "eu1-aiu.nova-app.eu".to_string(),
         ];
 
-        // Pinned directly to eu3: stays on eu3 even though eu2 is ranked first by RU1.
+        // Pinned directly to eu3: stays on eu3:443 first, then other direct nodes on :443,
+        // then direct :8443 across nodes, before ever falling back to RU1 relay.
         let plan_direct = build_route_plan(Some("eu3-aiu.nova-app.eu"), false, false, &ordered);
         assert_eq!(
-            plan_direct[0..2]
+            plan_direct[0..6]
                 .iter()
                 .map(|h| (h.connect_host.as_str(), h.tls_sni.as_str(), h.port, h.via_relay))
                 .collect::<Vec<_>>(),
             vec![
                 ("eu3-aiu.nova-app.eu", "eu3-aiu.nova-app.eu", 443, false),
+                ("eu2-aiu.nova-app.eu", "eu2-aiu.nova-app.eu", 443, false),
+                ("eu1-aiu.nova-app.eu", "eu1-aiu.nova-app.eu", 443, false),
                 ("eu3-aiu.nova-app.eu", "eu3-aiu.nova-app.eu", 8443, false),
+                ("eu2-aiu.nova-app.eu", "eu2-aiu.nova-app.eu", 8443, false),
+                ("eu1-aiu.nova-app.eu", "eu1-aiu.nova-app.eu", 8443, false),
             ]
         );
-        // Next tries other direct EU nodes before ever falling back to RU1 relay.
-        assert!(!plan_direct[2].via_relay);
-        assert_eq!(plan_direct[2].connect_host, "eu2-aiu.nova-app.eu");
-        assert!(!plan_direct[5].via_relay);
         assert!(plan_direct[6].via_relay);
         assert_eq!(plan_direct[6].connect_host, RELAY);
         assert_eq!(plan_direct[6].tls_sni, "eu3-aiu.nova-app.eu");
