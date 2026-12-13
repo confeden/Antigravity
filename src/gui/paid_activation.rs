@@ -708,7 +708,7 @@ impl PaidActivation {
                     .clicked()
             {
                 if found_paid_apps.is_empty() {
-                    self.note = Some("Поддерживаемые IDE для PAID не найдены.".into());
+                    self.note = Some("Приложения для общей активации не найдены. Браузеры можно выбрать на вкладке «Интеграция».".into());
                 } else {
                     self.request_apps(found_paid_apps.to_vec(), ui.ctx());
                 }
@@ -776,29 +776,42 @@ impl PaidActivation {
         let enable_mode = *enable_mode;
         let dialog = egui::Modal::new(egui::Id::new("paid-routing-confirmation")).show(ctx, |ui| {
             ui.set_max_width(430.0);
-            ui.heading(if enable_mode {
+            let browser_running = crate::paid_windows::browsers::BROWSERS
+                .iter().any(|app| names.contains(&app.label()));
+            let only_browsers = names.iter().all(|name| crate::paid_windows::browsers::BROWSERS
+                .iter().any(|app| app.label() == *name));
+            ui.heading(if only_browsers {
+                "Маршрут браузеров"
+            } else if enable_mode {
                 "Активировать лицензию PAID"
             } else {
                 "Отключить маршрутизацию PAID"
             });
             let chatgpt_running = names.contains(&PaidApp::ChatGptDesktop.label());
-            ui.label(if chatgpt_running {
+            ui.label(if only_browsers && enable_mode {
+                "PAID будет передавать HTTP и HTTPS через свой сервер во всех профилях выбранного браузера. Браузер может показать, что им управляет организация."
+            } else if only_browsers {
+                "Настройки прокси AI Unlocker будут сняты. Браузер вернётся к обычному маршруту."
+            } else if chatgpt_running {
                 "Для переключения маршрута полностью закройте ChatGPT Desktop и Codex Desktop, включая значок в трее."
             } else if enable_mode {
                 "Рекомендуется вручную закрыть следующие программы перед активацией:"
             } else if names.contains(&PaidApp::ClaudeDesktop.label()) {
                 "Перед отключением PAID выйдите из Claude Desktop через значок в трее."
             } else {
-                "Следующие IDE перестанут использовать серверы PAID. Закрывать их не нужно."
+                "Следующие приложения перестанут использовать серверы PAID."
             });
             for name in names {
                 ui.label(*name);
+            }
+            if browser_running {
+                ui.label("Вкладки не закроются. Перезапустите Firefox после переключения. Для Chrome и Edge перезапуск нужен, если старые соединения остались открыты или сайты не загружаются.");
             }
             if chatgpt_running && enable_mode {
                 ui.label("После включения откройте «ChatGPT (PAID)» из меню «Пуск».");
             } else if chatgpt_running && names.contains(&PaidApp::ClaudeDesktop.label()) {
                 ui.label("Перед отключением PAID также выйдите из Claude Desktop через значок в трее.");
-            } else if enable_mode {
+            } else if enable_mode && !only_browsers {
                 ui.label(if names.contains(&PaidApp::ClaudeDesktop.label()) {
                     "Выйдите из Claude через трей и снова откройте его из меню «Пуск»."
                 } else {

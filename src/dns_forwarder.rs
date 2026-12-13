@@ -190,7 +190,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 74 = Deliver blocked-launch notice via WTSSendMessageW and Cockpit relaunches via Interactive user session from S4U Session 0.
 /// 75 = Defer Antigravity shortcut launches until PAID transition & stale processes exit, and inject fresh proxy env.
 /// 76 = Detect Google safety/unsafe blocks in Antigravity status and eliminate hot-loop PROCESS_VM_READ in ChatGPT launch guard.
-pub const RELAY_VERSION: u32 = 76;
+/// 77 = Reserve the separate Windows browser listener for opted-in PAID applications.
+pub const RELAY_VERSION: u32 = 77;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

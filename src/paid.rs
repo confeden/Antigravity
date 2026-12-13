@@ -853,6 +853,7 @@ pub enum PaidGroup {
     Claude,
     Codex,
     Gemini,
+    Browsers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -867,10 +868,13 @@ pub enum PaidApp {
     CodexCli,
     ChatGptDesktop,
     GeminiDesktop,
+    Chrome,
+    Firefox,
+    Edge,
 }
 
 impl PaidApp {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::AntigravityDesktop,
         Self::AntigravityIde,
         Self::AntigravityCli,
@@ -881,6 +885,9 @@ impl PaidApp {
         Self::CodexCli,
         Self::ChatGptDesktop,
         Self::GeminiDesktop,
+        Self::Chrome,
+        Self::Firefox,
+        Self::Edge,
     ];
 
     pub fn id(self) -> &'static str {
@@ -895,6 +902,9 @@ impl PaidApp {
             Self::CodexCli => "codex-cli",
             Self::ChatGptDesktop => "chatgpt-desktop",
             Self::GeminiDesktop => "gemini-desktop",
+            Self::Chrome => "google-chrome",
+            Self::Firefox => "mozilla-firefox",
+            Self::Edge => "microsoft-edge",
         }
     }
 
@@ -910,6 +920,9 @@ impl PaidApp {
             "codex-cli" => Some(Self::CodexCli),
             "chatgpt-desktop" => Some(Self::ChatGptDesktop),
             "gemini-desktop" => Some(Self::GeminiDesktop),
+            "google-chrome" => Some(Self::Chrome),
+            "mozilla-firefox" => Some(Self::Firefox),
+            "microsoft-edge" => Some(Self::Edge),
             _ => None,
         }
     }
@@ -926,6 +939,9 @@ impl PaidApp {
             Self::CodexCli => "Codex CLI",
             Self::ChatGptDesktop => "ChatGPT Desktop",
             Self::GeminiDesktop => "Gemini",
+            Self::Chrome => "Google Chrome",
+            Self::Firefox => "Mozilla Firefox",
+            Self::Edge => "Microsoft Edge",
         }
     }
 
@@ -939,11 +955,21 @@ impl PaidApp {
             Self::ClaudeCode | Self::ClaudeDesktop => PaidGroup::Claude,
             Self::CodexCli | Self::ChatGptDesktop => PaidGroup::Codex,
             Self::GeminiDesktop => PaidGroup::Gemini,
+            Self::Chrome | Self::Firefox | Self::Edge => PaidGroup::Browsers,
         }
     }
 
     pub fn is_antigravity(self) -> bool {
         self.group() == PaidGroup::Antigravity
+    }
+
+    pub fn is_browser(self) -> bool {
+        self.group() == PaidGroup::Browsers
+    }
+
+    // The global PAID shortcut must never reroute ordinary browsing implicitly.
+    pub fn include_in_bulk(self) -> bool {
+        self.paid_implemented() && !self.is_browser()
     }
 
     pub fn supports_free(self) -> bool {
@@ -952,7 +978,7 @@ impl PaidApp {
 
     pub fn paid_implemented(self) -> bool {
         match self {
-            Self::AntigravityCliWsl => cfg!(windows),
+            Self::AntigravityCliWsl | Self::Chrome | Self::Firefox | Self::Edge => cfg!(windows),
             Self::AntigravityDesktop
             | Self::AntigravityIde
             | Self::AntigravityCli
@@ -2298,6 +2324,44 @@ fn log_and_record_paid_error(log_line: &str, failure: crate::gate::PaidFailure, 
     }
 }
 
+fn tunnel_request(
+    device: &Device, host: &str, port: u16, conn_id: &str,
+) -> Result<Reply, String> {
+    let request = format!(
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\
+        X-AIU-Conn-Id: {conn_id}\r\n\
+        Proxy-Authorization: Device {}.{}\r\n\r\n",
+        device.code, device.proof
+    );
+    let reply = request_gateway(request.as_bytes(), TUNNEL_REPLY_TIMEOUT)?;
+    crate::net::note_reached();
+    Ok(reply)
+}
+
+/// Browser destinations belong only in the gateway request. Keep them out of
+/// the on-disk diagnostics, model-route state and error strings.
+#[cfg(windows)]
+pub(crate) fn serve_browser(
+    client: impl crate::group::TunnelClient,
+    host: &str,
+    port: u16,
+    http: Option<&[u8]>,
+    mut keep_open: impl FnMut() -> bool,
+) -> Result<(), &'static str> {
+    if is_blocked_telemetry_host(host) || !keep_open() {
+        return Err("denied");
+    }
+    let conn_id = next_conn_id();
+    let device = Device::load().map_err(|_| "device")?;
+    let reply = tunnel_request(&device, host, port, &conn_id).map_err(|_| "gateway")?;
+    if !keep_open() {
+        return Err("disabled");
+    }
+    serve_with_reply_impl(
+        client, "browser", port, http, keep_open, &conn_id, reply, |_| {}, |_, _, _| {},
+    ).map_err(|_| "tunnel")
+}
+
 pub fn serve(
     client: impl crate::group::TunnelClient,
     host: &str,
@@ -2312,17 +2376,8 @@ pub fn serve(
     }
     let conn_id = next_conn_id();
     let device = Device::load()?;
-    let request = format!(
-        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\
-        X-AIU-Conn-Id: {conn_id}\r\n\
-        Proxy-Authorization: Device {}.{}\r\n\r\n",
-        device.code, device.proof
-    );
-    let reply = match request_gateway(request.as_bytes(), TUNNEL_REPLY_TIMEOUT) {
-        Ok(reply) => {
-            crate::net::note_reached();
-            reply
-        }
+    let reply = match tunnel_request(&device, host, port, &conn_id) {
+        Ok(reply) => reply,
         Err(msg) => {
             let log_line = format!(
                 "PAID отказ [conn={conn_id}] host={host}:{port} stage=connect status=0 reason=gateway_unreachable — {msg}"
@@ -2957,6 +3012,14 @@ mod tests {
         assert!(PaidApp::ChatGptDesktop.paid_implemented());
         assert!(!PaidApp::ChatGptDesktop.supports_free());
         assert!(PaidApp::CodexCli.paid_implemented());
+        for app in [PaidApp::Chrome, PaidApp::Firefox, PaidApp::Edge] {
+            assert!(app.is_browser());
+            assert_eq!(app.paid_implemented(), cfg!(windows));
+            assert!(!app.supports_free());
+            assert!(!app.include_in_bulk());
+            assert_eq!(parse_marker(&format_marker(&[app]).unwrap()), [app]);
+        }
+        assert!(PaidApp::GeminiDesktop.include_in_bulk());
     }
 
     #[test]

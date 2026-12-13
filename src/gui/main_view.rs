@@ -591,7 +591,7 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
             status
                 .paid_apps
                 .iter()
-                .filter(|row| row.found && row.app.paid_implemented())
+                .filter(|row| row.found && row.app.include_in_bulk())
                 .map(|row| row.app)
                 .collect()
         })
@@ -1447,7 +1447,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             if paid_protected {
                 ui.colored_label(
                     colors.ok,
-                    "Режим PAID защищает трафик от утечек.",
+                    "Для выбранных приложений настроена защита PAID.",
                 );
             } else if paid_active {
                 ui.colored_label(colors.muted, "Защита PAID ещё не подтверждена. Подробности в журнале.");
@@ -1456,12 +1456,12 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             } else if paid_eligible {
                 ui.colored_label(
                     colors.ok,
-                    "Лицензия PAID готова — выберите нужные IDE переключателями ниже.",
+                    "Лицензия PAID готова. Выберите приложения ниже.",
                 );
             } else {
                 widgets::hint(
                     ui,
-                    "FREE поддерживается для Antigravity и Gemini. Для остальных IDE и маршрута PAID активируйте PAID на вкладке «Обзор».",
+                    "FREE доступен для Antigravity и Gemini. Подключить PAID можно на вкладке «Обзор».",
                 );
             }
             #[cfg(windows)]
@@ -1518,6 +1518,38 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     );
 
     #[cfg(windows)]
+    {
+        ui.add_space(12.0);
+        paid_group_section(
+            &mut app.main_view,
+            ui,
+            "Браузеры",
+            crate::paid::PaidGroup::Browsers,
+            &paid_apps,
+            idle,
+            paid_eligible,
+            &mut toggle_app,
+        );
+        let browsers = || paid_apps.iter().filter(|row| row.app.is_browser());
+        let found = browsers().filter(|row| row.found).count();
+        let selected = browsers().filter(|row| row.active).count();
+        if found > 1 || selected > 0 {
+            ui.horizontal_wrapped(|ui| {
+                let can_add = paid_eligible && browsers().any(|row| row.found && !row.active);
+                let enable = ui.add_enabled(
+                    idle && can_add, egui::Button::new("Включить все найденные браузеры"),
+                ).clicked();
+                let remove = ui.add_enabled(
+                    idle && selected > 0, egui::Button::new("Отключить браузеры"),
+                ).clicked();
+                if enable || remove {
+                    let next = next_browser_apps(&crate::paid::active_apps(), &paid_apps, enable);
+                    app.paid_activation.request_apps(next, ui.ctx());
+                }
+            });
+        }
+    }
+    #[cfg(windows)]
     if let Some((toggled, turn_on)) = toggle_app {
         let next = next_paid_apps_after_toggle(
             &crate::paid::active_apps(),
@@ -1537,6 +1569,19 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = toggle_app;
+}
+
+#[cfg(any(windows, test))]
+fn next_browser_apps(
+    active: &[crate::paid::PaidApp],
+    rows: &[crate::paid::PaidAppStatus],
+    enable: bool,
+) -> Vec<crate::paid::PaidApp> {
+    let mut next: Vec<_> = active.iter().copied().filter(|app| !app.is_browser()).collect();
+    if enable {
+        next.extend(rows.iter().filter(|row| row.app.is_browser() && row.found).map(|row| row.app));
+    }
+    next
 }
 
 #[cfg(any(windows, test))]
@@ -1847,6 +1892,10 @@ fn paid_group_section(
         });
     });
     ui.separator();
+    if group == crate::paid::PaidGroup::Browsers {
+        widgets::hint(ui, "Отдельно от общей активации. HTTP и HTTPS во всех профилях выбранного браузера пойдут через PAID. Локальные адреса остаются доступны. Браузер может показать «Управляется вашей организацией».");
+        widgets::hint(ui, "После переключения перезапустите Firefox. Если сайты в Chrome или Edge не открываются, перезапустите и их. При недоступности PAID прямой выход в интернет блокируется.");
+    }
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
             ui.separator();
@@ -4177,6 +4226,18 @@ mod panel_tests {
         output.drop_without_applying_deltas();
         assert!(texts.iter().any(|t| t.contains("Патч применён")), "{texts:?}");
         assert!(!texts.iter().any(|t| t == "Отключить"), "{texts:?}");
+    }
+
+    #[test]
+    fn browser_group_changes_only_installed_browsers_and_preserves_other_routes() {
+        use crate::paid::{PaidApp::*, PaidAppStatus};
+        let active = [CodexCli, Chrome, Edge];
+        let rows = [Chrome, Firefox, Edge, ClaudeDesktop].map(|app| PaidAppStatus {
+            app, active: active.contains(&app), found: app != Edge, path_hint: None,
+        });
+        assert_eq!(next_browser_apps(&active, &rows, true), [CodexCli, Chrome, Firefox]);
+        assert_eq!(next_browser_apps(&active, &rows, false), [CodexCli]);
+        assert_eq!(next_paid_apps_after_toggle(&active, &rows, Chrome, false), [CodexCli]);
     }
 
     #[test]

@@ -166,6 +166,11 @@ fn tcp_listener_pid(addr: SocketAddr) -> Option<u32> {
 /// Resolve the client side of a connected loopback socket to its process image.
 #[cfg(windows)]
 pub fn client_image(stream: &std::net::TcpStream) -> Option<std::path::PathBuf> {
+    process_image(client_pid(stream)?)
+}
+
+#[cfg(windows)]
+pub(crate) fn client_pid(stream: &std::net::TcpStream) -> Option<u32> {
     let SocketAddr::V4(peer) = stream.peer_addr().ok()? else {
         return None;
     };
@@ -174,14 +179,13 @@ pub fn client_image(stream: &std::net::TcpStream) -> Option<std::path::PathBuf> 
     };
     const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
     const MIB_TCP_STATE_ESTAB: u32 = 5;
-    let pid = tcp_owner_pid(TCP_TABLE_OWNER_PID_CONNECTIONS, |row| {
+    tcp_owner_pid(TCP_TABLE_OWNER_PID_CONNECTIONS, |row| {
         row[0] == MIB_TCP_STATE_ESTAB
             && Ipv4Addr::from(row[1].to_ne_bytes()) == *peer.ip()
             && tcp_port(row[2]) == peer.port()
             && Ipv4Addr::from(row[3].to_ne_bytes()) == *listener.ip()
             && tcp_port(row[4]) == listener.port()
-    })?;
-    process_image(pid)
+    })
 }
 
 #[cfg(windows)]
@@ -310,7 +314,7 @@ fn udp_listener_pid(addr: SocketAddr) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn process_image(pid: u32) -> Option<std::path::PathBuf> {
+pub(crate) fn process_image(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{

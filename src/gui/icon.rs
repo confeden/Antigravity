@@ -27,8 +27,30 @@ pub(super) fn product_image(group: crate::paid::PaidGroup) -> egui::ColorImage {
         PaidGroup::Claude => include_bytes!("../../assets/claude_48.rgba"),
         PaidGroup::Codex => include_bytes!("../../assets/chatgpt_48.rgba"),
         PaidGroup::Gemini => include_bytes!("../../assets/gemini_48.rgba"),
+        PaidGroup::Browsers => return globe(),
     };
     egui::ColorImage::from_rgba_unmultiplied([PRODUCT_SIZE, PRODUCT_SIZE], pixels)
+}
+
+// A neutral globe for the whole group, cached just like the product textures.
+fn globe() -> egui::ColorImage {
+    let mut pixels = Vec::with_capacity(PRODUCT_SIZE * PRODUCT_SIZE * 4);
+    let radius = PRODUCT_SIZE as f32 * 0.46;
+    for i in 0..PRODUCT_SIZE * PRODUCT_SIZE {
+        let x = (i % PRODUCT_SIZE) as f32 + 0.5 - PRODUCT_SIZE as f32 / 2.0;
+        let y = (i / PRODUCT_SIZE) as f32 + 0.5 - PRODUCT_SIZE as f32 / 2.0;
+        let edge = radius - x.hypot(y);
+        let meridian = ((x * 2.1).hypot(y) - radius).abs() * 0.55;
+        let parallel = (y.abs() - 7.0).abs();
+        let grid = (2.0 - meridian.min(parallel)).clamp(0.0, 1.0);
+        pixels.extend([
+            (35.0 + 220.0 * grid) as u8,
+            (135.0 + 120.0 * grid) as u8,
+            (218.0 + 37.0 * grid) as u8,
+            (255.0 * (edge + 0.5).clamp(0.0, 1.0)) as u8,
+        ]);
+    }
+    egui::ColorImage::from_rgba_unmultiplied([PRODUCT_SIZE; 2], &pixels)
 }
 
 pub fn window_icon_for_theme(dark: bool) -> Option<egui::IconData> {
@@ -81,8 +103,10 @@ mod tests {
             PaidGroup::Claude,
             PaidGroup::Codex,
             PaidGroup::Gemini,
+            PaidGroup::Browsers,
         ] {
             let image = product_image(group);
+            assert_eq!(image.size, [PRODUCT_SIZE; 2]);
             assert!(image.pixels.iter().any(|pixel| pixel.a() != 0), "{group:?}");
         }
     }

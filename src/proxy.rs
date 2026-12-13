@@ -1189,10 +1189,14 @@ fn read_connect(sock: &mut TcpStream) -> Request {
 }
 
 fn read_request(sock: &mut impl Read, paid: bool) -> Request {
+    read_request_limited(sock, paid, 8 * 1024)
+}
+
+fn read_request_limited(sock: &mut impl Read, paid: bool, limit: usize) -> Request {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if head.len() > 8 * 1024 {
+        if head.len() >= limit {
             return Request::Malformed;
         }
         match sock.read(&mut byte) {
@@ -1239,7 +1243,13 @@ fn parse_connect(head: &str) -> Option<(String, u16)> {
     let target = parts.next()?;
     let (host, port) = target.rsplit_once(':')?;
     // An IPv6 literal is bracketed; strip them so the name is usable as an SNI.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = if host.starts_with('[') || host.ends_with(']') {
+        let literal = host.strip_prefix('[')?.strip_suffix(']')?;
+        literal.parse::<std::net::Ipv6Addr>().ok()?;
+        literal
+    } else {
+        host
+    };
     if host.is_empty() {
         return None;
     }
@@ -1497,7 +1507,9 @@ fn detect_paid_app(
         AntigravityCli, AntigravityDesktop, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli,
     };
     crate::portcheck::client_image(client).and_then(|image| {
-        if is_desktop_proxy_client(&image) {
+        if let Some(browser) = crate::paid_windows::browsers::by_name(&image) {
+            Some(browser)
+        } else if is_desktop_proxy_client(&image) {
             Some(AntigravityDesktop)
         } else if is_antigravity_cli_client(&image) {
             Some(AntigravityCli)
@@ -1531,7 +1543,7 @@ fn should_route_free_port_to_paid(
     app: Option<crate::paid::PaidApp>,
     active: &[crate::paid::PaidApp],
 ) -> Option<crate::paid::PaidApp> {
-    app.filter(|a| active.contains(a))
+    app.filter(|a| !a.is_browser() && active.contains(a))
 }
 
 fn parse_private_ipv4_host(host: &str) -> Option<std::net::Ipv4Addr> {
@@ -1612,9 +1624,12 @@ fn serve(mut client: TcpStream, _if_index: u32) {
         Request::Gone => return,
     };
     let active = crate::paid::active_apps();
-    if let Some(paid_app) =
-        should_route_free_port_to_paid(detect_paid_app(&client, &active), &active)
-    {
+    let app = detect_paid_app(&client, &active);
+    if app.is_some_and(|app| app.is_browser() && active.contains(&app)) {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    if let Some(paid_app) = should_route_free_port_to_paid(app, &active) {
         forward_paid(client, &host, port, None, Some(paid_app), &active);
         return;
     }
@@ -2125,6 +2140,8 @@ pub fn run_paid() -> Result<(), String> {
             }
         }
     };
+    #[cfg(windows)]
+    thread::spawn(move || run_browser_listener(paid_port()));
     PAID_BOUND.store(true, std::sync::atomic::Ordering::Relaxed);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -2167,6 +2184,77 @@ pub(crate) fn is_desktop_proxy_client(image: &std::path::Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
 }
 
+#[cfg(windows)]
+fn run_browser_listener(port: u16) {
+    let address = crate::paid_windows::browsers::address(port);
+    let mut warned = false;
+    loop {
+        match TcpListener::bind(address) {
+            Ok(listener) => {
+                for stream in listener.incoming() {
+                    match stream {
+                        Ok(stream) => {
+                            thread::spawn(move || {
+                                serve_browser_with(stream, |peer, _, _| peer.authorized());
+                            });
+                        }
+                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            crate::dns_forwarder::log_proxy(&format!("PAID браузеры: {error}"));
+                            break;
+                        }
+                    }
+                }
+                warned = false;
+            }
+            Err(error) if !warned => {
+                crate::dns_forwarder::log_proxy(&format!("PAID браузеры: не удалось занять {address}: {error}"));
+                warned = true;
+            }
+            Err(_) => {}
+        }
+        thread::sleep(Duration::from_secs(3));
+    }
+}
+
+#[cfg(windows)]
+fn browser_request(req: Request) -> Option<(String, u16, Option<Vec<u8>>)> {
+    let (host, port, http) = match req {
+        Request::Connect(host, 443) => (host, 443, None),
+        Request::Http(host, 80, head) => (host, 80, Some(head)),
+        _ => return None,
+    };
+    crate::paid_windows::browsers::public_web_host(&host)
+        .then(|| (host.trim_end_matches('.').to_ascii_lowercase(), port, http))
+}
+
+#[cfg(windows)]
+fn serve_browser_with(
+    mut client: TcpStream,
+    mut authorized: impl FnMut(&crate::paid_windows::browsers::Peer, &str, u16) -> bool,
+) {
+    client.set_read_timeout(Some(REQUEST_IDLE)).ok();
+    let request = read_request_limited(&mut client, true, 64 * 1024);
+    if request == Request::Gone {
+        return;
+    }
+    let Some((host, port, http)) = browser_request(request) else {
+        client.write_all(RESP_NOT_ALLOWED).ok();
+        return;
+    };
+    let Some(browser) = crate::paid_windows::browsers::client(&client) else {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    };
+    client.set_read_timeout(None).ok();
+    if let Ok(peer) = client.try_clone() {
+        if crate::paid::serve_browser(peer, &host, port, http.as_deref(), || authorized(&browser, &host, port)).is_ok() {
+            return;
+        }
+    }
+    client.write_all(RESP_BAD_GATEWAY).ok();
+}
+
 #[cfg(not(target_os = "linux"))]
 fn serve_paid(mut client: TcpStream) {
     client.set_read_timeout(Some(REQUEST_IDLE)).ok();
@@ -2191,7 +2279,7 @@ fn serve_paid(mut client: TcpStream) {
         Some(client @ (ClaudeCode | ClaudeDesktop | CodexCli | ChatGptDesktop))
             if !active.contains(&client)
     );
-    if active.is_empty() || disabled_non_ag_client {
+    if active.iter().all(|a| a.is_browser()) || app.is_some_and(|a| a.is_browser()) || disabled_non_ag_client {
         client.write_all(RESP_BAD_GATEWAY).ok();
         return;
     }
@@ -2208,9 +2296,57 @@ fn serve_paid(mut client: TcpStream) {
     client.write_all(RESP_BAD_GATEWAY).ok();
 }
 
+#[cfg(all(windows, test))]
+#[path = "paid_browser_live_test.rs"]
+mod browser_live;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn browser_requests_require_public_names_and_standard_ports() {
+        for line in [
+            "CONNECT localhost:443 HTTP/1.1",
+            "CONNECT [example.org]:443 HTTP/1.1",
+            "CONNECT [example.org:443 HTTP/1.1",
+            "CONNECT 127.0X1:443 HTTP/1.1",
+            "CONNECT example.org:22 HTTP/1.1",
+            "CONNECT 10.1.1.1:443 HTTP/1.1",
+            "CONNECT example.org:80 HTTP/1.1",
+            "GET http://example.org:8080/a HTTP/1.1",
+            "GET https://example.org/a HTTP/1.1",
+        ] {
+            let head = format!("{line}\r\n\r\n");
+            assert!(browser_request(read_request(&mut head.as_bytes(), true)).is_none(), "{line}");
+        }
+        let head = b"CONNECT EXAMPLE.org.:443 HTTP/1.1\r\n\r\n";
+        assert_eq!(browser_request(read_request(&mut &head[..], true)), Some(("example.org".into(), 443, None)));
+        let headers = format!("GET http://example.org/a HTTP/1.1\r\nCookie: {}\r\nProxy-Authorization: unused\r\n\r\n", "a".repeat(9000));
+        let request = read_request_limited(&mut headers.as_bytes(), true, 64 * 1024);
+        let (_, port, Some(bytes)) = browser_request(request).unwrap() else { panic!("HTTP request expected") };
+        assert_eq!(port, 80);
+        let header = String::from_utf8(bytes).unwrap();
+        assert!(header.starts_with("GET /a HTTP/1.1\r\nHost: example.org\r\n"));
+        assert!(!header.contains("Proxy-Authorization"));
+        assert_eq!(read_request(&mut headers.as_bytes(), true), Request::Malformed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_browser_clients_cannot_use_the_browser_listener() {
+        let listener = TcpListener::bind(crate::paid_windows::browsers::address(0)).unwrap();
+        let mut local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        assert_eq!(crate::portcheck::client_pid(&peer), Some(std::process::id()));
+        assert_eq!(crate::paid_firewall::process_sid(std::process::id()).unwrap(), crate::paid_firewall::current_sid().unwrap());
+        local.write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n").unwrap();
+        serve_browser_with(peer, |_, _, _| panic!("unidentified client reached activation check"));
+        let mut response = Vec::new();
+        local.read_to_end(&mut response).unwrap();
+        assert_eq!(response, RESP_BAD_GATEWAY);
+    }
 
     #[test]
     fn parse_private_ipv4_host_matches_only_rfc1918() {

@@ -10,6 +10,8 @@ use crate::paid::{PaidApp, PaidAppStatus};
 
 #[path = "paid_chatgpt.rs"]
 mod chatgpt_desktop;
+#[path = "paid_browsers.rs"]
+pub(crate) mod browsers;
 
 pub const CHATGPT_LAUNCH_FLAG: &str = chatgpt_desktop::LAUNCH_FLAG;
 pub const CHATGPT_COCKPIT_RELAUNCH_FLAG: &str = chatgpt_desktop::COCKPIT_RELAUNCH_FLAG;
@@ -69,6 +71,12 @@ fn clean_ps_error(stderr: &str, status: std::process::ExitStatus) -> String {
     }
     if msg.contains("Claude Desktop already has a managed") {
         return "В Claude Desktop уже задан управляемый прокси или PAC. AI Unlocker сохранил эту настройку.".into();
+    }
+    if msg.contains("Browser proxy policy already exists") {
+        return "В браузере уже настроена другая политика прокси или PAC. AI Unlocker сохранил эту настройку.".into();
+    }
+    if msg.contains("Browser proxy verification failed") {
+        return "Windows не подтвердила настройку прокси браузера.".into();
     }
     if msg.contains("Claude Desktop PAID policy failed verification.") {
         return "Windows не подтвердила сохранение настройки PAID для Claude Desktop.".into();
@@ -283,6 +291,10 @@ pub fn discover_apps(installs: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> 
                     Some(path) => (true, Some(path.display().to_string())),
                     None => (false, None),
                 },
+                PaidApp::Chrome | PaidApp::Firefox | PaidApp::Edge => {
+                    let path = browsers::installations(app).into_iter().next();
+                    (path.is_some(), path.map(|p| p.display().to_string()))
+                }
             };
             PaidAppStatus {
                 app,
@@ -1299,6 +1311,9 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
                 push_name("codex.exe");
             }
             PaidApp::GeminiDesktop => push_name("Gemini.exe"),
+            PaidApp::Chrome => push_name("chrome.exe"),
+            PaidApp::Firefox => push_name("firefox.exe"),
+            PaidApp::Edge => push_name("msedge.exe"),
         }
     }
     let filter = names
@@ -1355,6 +1370,10 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
                 format!(
                     "if ($procs | Where-Object {{ $_.Name -ieq 'Gemini.exe' }}) {{ Write-Output {id} }}"
                 )
+            }
+            PaidApp::Chrome | PaidApp::Firefox | PaidApp::Edge => {
+                let name = quote(browsers::image_name(app));
+                format!("if ($procs | Where-Object {{ $_.Name -ieq {name} }}) {{ Write-Output {id} }}")
             }
             PaidApp::AntigravityCliWsl => continue,
         };
@@ -2137,7 +2156,7 @@ fn lock_transition() -> Result<fs::File, String> {
     Ok(file)
 }
 
-const POLICY_SCHEMA: u32 = 4;
+const POLICY_SCHEMA: u32 = 5;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PolicyState {
@@ -2154,6 +2173,8 @@ struct PolicyState {
     chatgpt_receipt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     claude_deployments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    browser_programs: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     allow_plugin_direct: bool,
 }
@@ -2184,6 +2205,8 @@ impl PolicyState {
         (3..=POLICY_SCHEMA).contains(&self.schema)
             && !self.allow_plugin_direct
             && crate::proxy::is_paid_port(self.port)
+            && (!apps.iter().any(|a| a.is_browser())
+                || (self.schema >= 5 && !self.browser_programs.is_empty()))
             && (!apps.contains(&PaidApp::ChatGptDesktop)
                 || (!self.chatgpt_packages.is_empty() && !self.chatgpt_receipt.is_empty()))
             && self.apps.len() == apps.len()
@@ -2216,6 +2239,17 @@ impl PolicyState {
         if apps.contains(&PaidApp::ClaudeDesktop) && self.claude_deployments != claude_now() {
             return Err("Установки Claude Desktop изменились. Обновите защиту PAID.".into());
         }
+        self.verify_browser_programs(apps)
+    }
+
+    fn verify_browser_programs(&self, apps: &[PaidApp]) -> Result<(), String> {
+        if apps.iter().any(|a| a.is_browser()) {
+            let paths: Vec<_> = apps.iter().copied().filter(|a| a.is_browser())
+                .flat_map(browsers::installations).collect();
+            if self.browser_programs != browsers::program_keys(&paths) {
+                return Err("Установки браузеров изменились. Обновите защиту PAID.".into());
+            }
+        }
         Ok(())
     }
 
@@ -2245,9 +2279,9 @@ pub fn kill_switch_configured(apps: &[PaidApp]) -> bool {
 }
 
 pub(crate) fn verify_kill_switch(apps: &[PaidApp]) -> Result<(), String> {
-    PolicyState::current()
-        .ok_or("Не удалось прочитать состояние защиты PAID.")?
-        .verify(apps)
+    let state = PolicyState::current().ok_or("Не удалось прочитать состояние защиты PAID.")?;
+    state.verify(apps)?;
+    browsers::verify(apps, state.port)
 }
 
 struct CheckedReceipt {
@@ -2261,12 +2295,16 @@ pub(crate) fn kill_switch_status(apps: &[PaidApp]) -> bool {
     let Some(policy) = PolicyState::current().filter(|policy| policy.matches_route(apps)) else {
         return false;
     };
-    if !apps.contains(&PaidApp::ChatGptDesktop) {
+    let chatgpt = apps.contains(&PaidApp::ChatGptDesktop);
+    let browsers = apps.iter().any(|a| a.is_browser());
+    if !chatgpt && !browsers {
         return true;
     }
+    let selection = apps.to_vec();
+    let receipt = format!("{}|{}|{:?}|{:?}", policy.chatgpt_receipt, policy.port, policy.apps, policy.browser_programs);
     static LAST: std::sync::Mutex<Option<CheckedReceipt>> = std::sync::Mutex::new(None);
     let Ok(mut last) = LAST.lock() else { return false };
-    if let Some(entry) = last.as_ref().filter(|entry| entry.receipt == policy.chatgpt_receipt) {
+    if let Some(entry) = last.as_ref().filter(|entry| entry.receipt == receipt) {
         match entry.result {
             None => return false,
             Some((at, ok)) if at.elapsed() < Duration::from_secs(30) => return ok,
@@ -2274,15 +2312,17 @@ pub(crate) fn kill_switch_status(apps: &[PaidApp]) -> bool {
         }
     }
     *last = Some(CheckedReceipt {
-        receipt: policy.chatgpt_receipt.clone(),
+        receipt: receipt.clone(),
         result: None,
     });
     let checker = std::thread::Builder::new()
         .name("paid-filter-check".into())
         .spawn(move || {
-            let valid = policy.verified_chatgpt_packages().is_ok();
+            let valid = (!chatgpt || policy.verified_chatgpt_packages().is_ok())
+                && (!browsers || (policy.verify_browser_programs(&selection).is_ok()
+                    && browsers::verify(&selection, policy.port).is_ok()));
             if let Ok(mut last) = LAST.lock() {
-                if let Some(entry) = last.as_mut().filter(|entry| entry.receipt == policy.chatgpt_receipt) {
+                if let Some(entry) = last.as_mut().filter(|entry| entry.receipt == receipt) {
                     entry.result = Some((std::time::Instant::now(), valid));
                 }
             }
@@ -2297,6 +2337,7 @@ pub(crate) fn kill_switch_status(apps: &[PaidApp]) -> bool {
 
 struct StrictTargets {
     programs: Vec<PathBuf>,
+    browser_programs: Vec<PathBuf>,
     desktop_programs: Vec<PathBuf>,
     loopback_programs: Vec<PathBuf>,
     packages: Vec<&'static str>,
@@ -2312,6 +2353,7 @@ impl StrictTargets {
     fn find(apps: &[PaidApp]) -> Result<Self, String> {
         let mut targets = Self {
             programs: Vec::new(),
+            browser_programs: Vec::new(),
             desktop_programs: Vec::new(),
             loopback_programs: Vec::new(),
             packages: Vec::new(),
@@ -2444,6 +2486,13 @@ impl StrictTargets {
             let root = exe.parent().ok_or("Не найден каталог Gemini")?;
             collect_programs(root, &mut targets.programs).map_err(|error| error.to_string())?;
         }
+        for &app in apps.iter().filter(|app| app.is_browser()) {
+            let programs = browsers::installations(app);
+            if programs.is_empty() {
+                return Err(format!("Стандартная установка {} не найдена.", app.label()));
+            }
+            targets.browser_programs.extend(programs);
+        }
         targets.programs = dedup_paths_canonical(targets.programs);
         targets.desktop_programs = dedup_paths_canonical(targets.desktop_programs);
         targets.loopback_programs = dedup_paths_canonical(targets.loopback_programs);
@@ -2451,6 +2500,8 @@ impl StrictTargets {
     }
 
     fn merge(&mut self, other: Self) {
+        self.browser_programs.extend(other.browser_programs);
+        self.browser_programs = dedup_paths_canonical(std::mem::take(&mut self.browser_programs));
         self.programs.extend(other.programs);
         self.programs = dedup_paths_canonical(std::mem::take(&mut self.programs));
         self.desktop_programs.extend(other.desktop_programs);
@@ -2490,6 +2541,7 @@ impl StrictTargets {
     ) -> (Self, Vec<PaidApp>) {
         let mut combined = Self {
             programs: Vec::new(),
+            browser_programs: Vec::new(),
             desktop_programs: Vec::new(),
             loopback_programs: Vec::new(),
             packages: Vec::new(),
@@ -2533,7 +2585,16 @@ impl StrictTargets {
     }
 
     fn install(&self, apps: &[PaidApp], port: u16) -> Result<(), String> {
+        self.install_before_proxies(apps, port, None)
+    }
+
+    fn install_before_proxies(
+        &self, apps: &[PaidApp], port: u16, restore_apps: Option<&[PaidApp]>,
+    ) -> Result<(), String> {
         verify_paid_listener(port)?;
+        if !self.browser_programs.is_empty() {
+            browsers::verify_listener(port)?;
+        }
         let ipc = if let Some(hub) = &self.hub {
             hub.verify(port)?;
             Some(crate::paid_firewall::IdeIpc {
@@ -2568,6 +2629,7 @@ impl StrictTargets {
         crate::patch_ide::write_atomic(&marker, "pending").map_err(|error| error.to_string())?;
         let chatgpt_receipt = match crate::paid_firewall::install(
             &self.programs,
+            &self.browser_programs,
             &self.packages,
             &crate::background::installed_exe(),
             port,
@@ -2589,7 +2651,30 @@ impl StrictTargets {
                 };
             }
         };
+        // WFP has committed, but no proxy setting has changed yet. A failed
+        // listener recheck or receipt write must not strand a newly added
+        // browser behind a persistent block. Never republish an old receipt
+        // without actually restoring the filters it describes.
+        let result = self.publish_state(apps, port, chatgpt_receipt);
+        let (Err(error), Some(previous)) = (&result, restore_apps) else {
+            return result;
+        };
+        let restored = if previous.is_empty() {
+            clear_kill_switch()
+        } else {
+            StrictTargets::find(previous).and_then(|targets| targets.install(previous, port))
+        };
+        match restored {
+            Ok(()) => result,
+            Err(reason) => Err(format!("{error}. Восстановление защиты PAID: {reason}")),
+        }
+    }
+
+    fn publish_state(&self, apps: &[PaidApp], port: u16, chatgpt_receipt: String) -> Result<(), String> {
         verify_paid_listener(port)?;
+        if !self.browser_programs.is_empty() {
+            browsers::verify_listener(port)?;
+        }
         let claude_deployments = if apps.contains(&PaidApp::ClaudeDesktop) {
             current_claude_deployments()
         } else {
@@ -2604,11 +2689,12 @@ impl StrictTargets {
             chatgpt_packages: self.chatgpt_packages.clone(),
             chatgpt_receipt,
             claude_deployments,
+            browser_programs: browsers::program_keys(&self.browser_programs),
             allow_plugin_direct: false,
         };
         state.verify(apps)?;
         let state = serde_json::to_string(&state).map_err(|error| error.to_string())?;
-        crate::patch_ide::write_atomic(&marker, &state).map_err(|error| error.to_string())
+        crate::patch_ide::write_atomic(&policy_file(), &state).map_err(|error| error.to_string())
     }
 }
 
@@ -2652,8 +2738,14 @@ fn antigravity_proxy_scope(apps: &[PaidApp]) -> (bool, bool) {
 }
 
 fn configure_app_proxies(
-    previous: &[PaidApp], apps: &[PaidApp], paid_url: &str, refresh: bool,
+    previous: &[PaidApp], apps: &[PaidApp], port: u16, refresh: bool,
 ) -> Result<(), String> {
+    let paid_url = &crate::proxy::url_at(port);
+    browsers::configure(previous, apps, port, refresh)?;
+    if browser_only_transition(previous, apps, refresh) {
+        // A browser-only change must not reconfigure FREE Gemini or NRPT.
+        return Ok(());
+    }
     let (ag, ag_env) = antigravity_proxy_scope(apps);
     if antigravity_proxy_scope(previous) != (ag, ag_env) || (refresh && ag) {
         if ag {
@@ -2844,6 +2936,14 @@ fn check_chatgpt_transition(
     Ok(())
 }
 
+fn browser_only_transition(previous: &[PaidApp], desired: &[PaidApp], refresh: bool) -> bool {
+    let before = previous.iter().filter(|a| !a.is_browser());
+    let after = desired.iter().filter(|a| !a.is_browser());
+    let browsers_only = before.clone().next().is_none() && after.clone().next().is_none();
+    (previous.iter().any(|a| a.is_browser()) || desired.iter().any(|a| a.is_browser()))
+        && (browsers_only || (!refresh && before.eq(after)))
+}
+
 pub(crate) fn check_paid_cleanup() -> Result<(), String> {
     check_chatgpt_transition(&crate::paid::active_apps(), &[], false, running_for)
 }
@@ -2877,6 +2977,9 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
             .as_ref()
             .is_none_or(|state| !state.matches_route(&previous) || state.verified_chatgpt_packages().is_err());
     let reapply = refresh || (!previous.is_empty() && desired == previous);
+    let browser_change = browser_only_transition(&previous, &desired, reapply);
+    let original_port = crate::proxy::paid_port();
+    browsers::preflight(&previous, &desired, original_port, reapply)?;
     let require_closed_chatgpt =
         || check_chatgpt_transition(&previous, &desired, chatgpt_refresh, running_for);
     require_closed_chatgpt()?;
@@ -2933,16 +3036,21 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     } else {
         crate::proxy::paid_port()
     };
-    ensure_antigravity_patched(&desired)?;
-    if let Some((scope, apps)) = &hold {
-        scope.install(apps, port)?;
-    } else if let Some(scope) = next.as_ref().filter(|_| !removes) {
-        scope.install(&desired, port)?;
+    if original_port != port {
+        browsers::preflight(&previous, &desired, port, true)?;
     }
-    let paid_url = crate::proxy::url_at(port);
-
+    if !browser_change {
+        ensure_antigravity_patched(&desired)?;
+    }
+    let restore_apps = desired.iter().any(|a| a.is_browser() && !previous.contains(a))
+        .then_some(previous.as_slice());
+    if let Some((scope, apps)) = &hold {
+        scope.install_before_proxies(apps, port, restore_apps)?;
+    } else if let Some(scope) = next.as_ref().filter(|_| !removes) {
+        scope.install_before_proxies(&desired, port, restore_apps)?;
+    }
     let result = (|| {
-        if let Some(targets) = &next {
+        if let Some(targets) = next.as_ref().filter(|_| !browser_change) {
             if let Some(hub) = targets.hub.as_ref().filter(|hub| {
                 !had_ide || reapply || !hub.configured
                     || policy.as_ref().and_then(|state| state.ide_port) != Some(hub.port)
@@ -2956,7 +3064,7 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
                     .map_err(|error| error.to_string())?;
             }
         }
-        if want_ag && (!was_ag || reapply) {
+        if !browser_change && want_ag && (!was_ag || reapply) {
             let mut settings = crate::settings::Settings::load();
             settings.dns = false;
             settings.local_proxy = false;
@@ -2968,7 +3076,7 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
             crate::dns::invalidate_cache();
             crate::dns::flush_client_cache();
         }
-        configure_app_proxies(&previous, &desired, &paid_url, reapply)?;
+        configure_app_proxies(&previous, &desired, port, reapply)?;
         if had_ide && !desired.contains(&PaidApp::AntigravityIde) {
             crate::paid_ide_hub::restore()?;
             remove_file_if_exists(&crate::paid::ide_marker())?;
@@ -2980,7 +3088,7 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     })();
     if let Err(error) = result {
         // Keep the kernel blocks until the previous proxy settings are restored.
-        let restore = configure_app_proxies(&desired, &previous, &paid_url, reapply)
+        let restore = configure_app_proxies(&desired, &previous, port, reapply)
             .and_then(|()| {
                 if previous.is_empty() && !desired.is_empty() {
                     if desired.contains(&PaidApp::AntigravityIde) {
@@ -3010,7 +3118,7 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     } else if next.is_none() {
         clear_kill_switch()?;
     }
-    if reapply && (!previous.is_empty() || !desired.is_empty()) {
+    if !browser_change && reapply && (!previous.is_empty() || !desired.is_empty()) {
         remove_firewall_rules()?;
     }
     Ok(())
@@ -3027,9 +3135,11 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
 pub fn start() -> Result<(), String> {
     require_admin()?;
     let installs = crate::ops::collect_install_rows_fast();
+    let active = crate::paid::active_apps();
     let found: Vec<PaidApp> = discover_apps(&installs)
         .into_iter()
-        .filter(|row| row.found && row.app.paid_implemented())
+        .filter(|row| row.found && (row.app.include_in_bulk()
+            || (row.app.is_browser() && active.contains(&row.app))))
         .map(|row| row.app)
         .collect();
     if found.is_empty() {
@@ -3045,6 +3155,7 @@ pub fn disable() -> Result<(), String> {
 pub fn clean() -> Result<(), String> {
     let _transition = lock_transition()?;
     check_paid_cleanup()?;
+    browsers::configure(&[], &[], crate::proxy::paid_port(), false)?;
     if crate::paid::is_app_active(PaidApp::CodexCli) {
         configure_codex_cli(false)?;
     }
@@ -3441,6 +3552,36 @@ mod tests {
             panic!("an unchanged protected ChatGPT installation need not exit")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn browser_only_switches_never_change_free_gemini_or_unrelated_proxy_settings() {
+        use PaidApp::*;
+        assert!(browser_only_transition(&[], &[Chrome], true));
+        assert!(browser_only_transition(&[Chrome], &[Chrome], true));
+        assert!(browser_only_transition(&[Chrome], &[], true));
+        assert!(browser_only_transition(&[CodexCli], &[CodexCli, Chrome], false));
+        assert!(!browser_only_transition(&[CodexCli], &[CodexCli, Chrome], true));
+        assert!(!browser_only_transition(&[GeminiDesktop], &[Chrome], false));
+        assert!(!browser_only_transition(&[ClaudeDesktop], &[], false));
+        assert!(!browser_only_transition(&[], &[], false));
+    }
+
+    #[test]
+    fn browser_receipt_needs_the_new_schema_and_installed_programs() {
+        let apps = [PaidApp::Chrome];
+        let mut policy: PolicyState = serde_json::from_value(serde_json::json!({
+            "schema": 4, "apps": ["google-chrome"], "port": crate::proxy::DEFAULT_PAID_PORT
+        })).unwrap();
+        assert!(!policy.covers(&apps));
+        policy.schema = POLICY_SCHEMA;
+        assert!(!policy.covers(&apps));
+        policy.browser_programs.push("browser.exe".into());
+        assert!(policy.covers(&apps));
+        assert!(!policy.covers(&[PaidApp::Firefox]));
+        assert!(policy.verify_browser_programs(&apps).is_err());
+        assert!(policy.verify_browser_programs(&[PaidApp::CodexCli]).is_ok());
+        assert!(policy.verify_with_claude(&apps, Vec::new).is_err());
     }
 
     #[test]
@@ -3992,6 +4133,7 @@ public static class Program {{
             chatgpt_packages: Vec::new(),
             chatgpt_receipt: String::new(),
             claude_deployments: Vec::new(),
+            browser_programs: Vec::new(),
             allow_plugin_direct: false,
         };
         assert!(!legacy_policy.covers(&[PaidApp::CodexCli]));
@@ -4469,6 +4611,7 @@ public static class Program {{
                 }
                 PaidApp::CodexCli => Ok(StrictTargets {
                     programs: vec![PathBuf::from(r"C:\Apps\codex.exe")],
+                    browser_programs: Vec::new(),
                     desktop_programs: Vec::new(),
                     loopback_programs: Vec::new(),
                     packages: Vec::new(),

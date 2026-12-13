@@ -23,7 +23,9 @@ use windows_sys::Win32::Security::{
     FreeSid, GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Rpc::{UuidCreate, RPC_C_AUTHN_WINNT};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const SUBLAYER: GUID = GUID::from_u128(0xb6a70f2c_6585_47d5_96cd_eae6d3941303);
 const LOOPBACK: u32 = u32::from_be_bytes([127, 0, 0, 1]);
@@ -73,8 +75,21 @@ fn sddl(descriptor: &str) -> Result<(LocalAllocation, u32), String> {
 }
 
 pub(super) fn current_sid() -> Result<String, String> {
+    sid_for_handle(unsafe { GetCurrentProcess() })
+}
+
+pub(super) fn process_sid(pid: u32) -> Result<String, String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    sid_for_handle(process.as_raw_handle())
+}
+
+fn sid_for_handle(process: HANDLE) -> Result<String, String> {
     let mut handle = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
         return Err(io::Error::last_os_error().to_string());
     }
     let token = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -436,6 +451,41 @@ impl Engine {
                 )?;
             }
             self.block(layer, &mut [local_port])?;
+        }
+        Ok(())
+    }
+
+    /// Browsers keep local development servers and private TCP destinations.
+    /// A soft permit here cannot override a VPN block in another sublayer.
+    /// Do not affect other users of a system-wide browser installation.
+    fn allow_browser(&self, image: &AppId, sid: &str) -> Result<(), String> {
+        let (sd, size) = sddl(&format!("O:SYG:SYD:(A;;0x{FWP_ACTRL_MATCH_FILTER:x};;;{sid})"))?;
+        let mut blob = FWP_BYTE_BLOB { size, data: sd.0.cast() };
+        let user = condition(
+            FWPM_CONDITION_ALE_USER_ID, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE,
+            FWP_CONDITION_VALUE0_0 { sd: &mut blob },
+        );
+        let app = image.condition(FWP_MATCH_EQUAL);
+        let tcp = condition(
+            FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL, FWP_UINT8,
+            FWP_CONDITION_VALUE0_0 { uint8: 6 },
+        );
+        for (addr, mask) in PRIVATE_IPV4_SUBNETS.into_iter().chain([(0x7f00_0000, 0xff00_0000)]) {
+            let mut network = FWP_V4_ADDR_AND_MASK { addr, mask };
+            let local = condition(
+                FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_V4_ADDR_MASK,
+                FWP_CONDITION_VALUE0_0 { v4AddrMask: &mut network },
+            );
+            self.filter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, &mut [app, user, tcp, local], FWP_ACTION_PERMIT)?;
+        }
+        let mut v6 = FWP_BYTE_ARRAY16 { byteArray16: std::net::Ipv6Addr::LOCALHOST.octets() };
+        let localhost = condition(
+            FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_BYTE_ARRAY16_TYPE,
+            FWP_CONDITION_VALUE0_0 { byteArray16: &mut v6 },
+        );
+        self.filter(FWPM_LAYER_ALE_AUTH_CONNECT_V6, &mut [app, user, tcp, localhost], FWP_ACTION_PERMIT)?;
+        for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
+            self.block(layer, &mut [app, user])?;
         }
         Ok(())
     }
@@ -1143,6 +1193,7 @@ pub(super) fn verify_app_ids(programs: &[PathBuf]) -> Result<(), String> {
 
 pub(super) fn install(
     programs: &[PathBuf],
+    browsers: &[PathBuf],
     packages: &[&str],
     relay: &Path,
     port: u16,
@@ -1169,7 +1220,8 @@ pub(super) fn install(
         })
         .collect::<Result<_, String>>()?;
     let engine = Engine::open(SUBLAYER, true)?;
-    let guard = engine.chatgpt_layer(&current_sid()?, chatgpt.is_some())?;
+    let sid = current_sid()?;
+    let guard = engine.chatgpt_layer(&sid, chatgpt.is_some())?;
     let verified = chatgpt
         .as_ref()
         .map(|targets| select_family_filter(&guard, targets.packages, port))
@@ -1213,6 +1265,9 @@ pub(super) fn install(
         }
         engine.add_sublayer()?;
         engine.clear_filters()?;
+        for path in browsers {
+            engine.allow_browser(&AppId::from_path(path)?, &sid)?;
+        }
         for (program, second_port, allow_loopback) in &programs {
             engine.allow_only_proxy(
                 program.condition(FWP_MATCH_EQUAL),
@@ -1312,6 +1367,58 @@ mod tests {
     }
 
     struct Fixture(GUID);
+
+    #[test]
+    #[ignore = "requires administrator rights, applies dynamic filters to this test binary only"]
+    fn browser_guard_keeps_local_tcp_and_stops_direct_connections() {
+        let exe = std::env::current_exe().unwrap();
+        let own = AppId::from_path(&exe).unwrap();
+        let user = current_sid().unwrap();
+        assert_eq!(process_sid(std::process::id()).unwrap(), user);
+        let listener = TcpListener::bind(("127.0.0.2", 0)).unwrap();
+        let v6 = TcpListener::bind(("::1", 0)).unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(650))).unwrap();
+        let datagram = |byte: u8| -> io::Result<bool> {
+            // Winsock can queue a datagram even when WFP drops it. Observe
+            // delivery on the receiving socket and consume each control byte.
+            let sender = UdpSocket::bind("127.0.0.1:0")?;
+            if let Err(error) = sender.send_to(&[byte], udp.local_addr()?) {
+                if error.raw_os_error() == Some(10013) { return Ok(false); }
+                return Err(error);
+            }
+            let mut data = [0; 2];
+            match udp.recv_from(&mut data) {
+                Ok((1, peer)) if peer == sender.local_addr()? && data[0] == byte => Ok(true),
+                Ok(_) => Err(io::Error::other("unexpected UDP datagram")),
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        let connect = || {
+            // TEST-NET-1 is documentation space. A local policy rejection is
+            // distinguishable from a timeout, unreachable route or reset.
+            TcpStream::connect_timeout(&([192, 0, 2, 1], 443).into(), Duration::from_millis(500))
+                .err().and_then(|e| e.raw_os_error())
+        };
+        assert_ne!(connect(), Some(10013), "a pre-existing filter blocks the control");
+        assert!(datagram(1).expect("control UDP"));
+        let mut layer = GUID::default();
+        check(unsafe { UuidCreate(&mut layer) } as u32, "UuidCreate").unwrap();
+        let engine = Engine::open(layer, false).unwrap();
+        engine.transaction(|| {
+            engine.add_sublayer()?;
+            engine.allow_browser(&own, &user)
+        }).unwrap();
+        for socket in [listener.local_addr().unwrap(), v6.local_addr().unwrap()] {
+            TcpStream::connect_timeout(&socket, Duration::from_secs(2)).expect("local TCP");
+        }
+        assert_eq!(connect(), Some(10013), "public TCP must be rejected by WFP");
+        assert!(!datagram(2).unwrap(), "UDP reached its destination");
+        drop(engine); // dynamic sublayer and filters disappear even on panic
+        assert_ne!(connect(), Some(10013), "public TCP remained blocked");
+        assert!(datagram(3).expect("UDP restored after closing dynamic session"));
+    }
 
     #[test]
     fn family_conditions_cover_family_name_and_ale_user_id_fallback() {
