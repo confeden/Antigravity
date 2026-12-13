@@ -1470,6 +1470,80 @@ fn probe_via(key: &GroupKey, server: &str, force_refresh: bool) -> Result<(), St
 mod tests {
     use super::*;
 
+    /// Opt-in smoke test for a single operator-selected member. Credentials
+    /// never leave the normal client protocol. Never print a pool address.
+    #[test]
+    #[ignore = "requires a configured FREE client and AIU_TEST_FREE_NODE in the signed pool"]
+    fn signed_member_serves_google_font() {
+        let member = std::env::var("AIU_TEST_FREE_NODE").expect("FREE_NODE_REQUIRED");
+        let settings = crate::settings::Settings::load();
+        // The explicit probe must not require changing the desktop route.
+        assert!(settings.group_proxy_configured(), "FREE_CONFIGURATION");
+        let key = crate::group_key::parse_key(&settings.group_key)
+            .ok()
+            .expect("FREE_CONFIGURATION");
+        ensure_pool(&key);
+        let bootstrap = Server::new(key.host.clone(), key.port).name();
+        let status = fetch_status(&key, &bootstrap).ok().expect("FREE_STATUS");
+        assert!(
+            valid_server_name(&member).is_some() && status.servers.contains(&member),
+            "FREE_MEMBERSHIP"
+        );
+        let target = "fonts.gstatic.com";
+        let (outer, sock, leftover) = open_agu2(&key, &member, true, target)
+            .map_err(|e| {
+                if e.contains(" 404") {
+                    "FREE_DENIED"
+                } else {
+                    "FREE_CONNECT"
+                }
+            })
+            .expect("FREE_TUNNEL");
+        assert!(leftover.is_empty(), "FREE_UNEXPECTED_DATA");
+        let budget = Some(Duration::from_secs(8));
+        sock.set_read_timeout(budget).unwrap();
+        sock.set_write_timeout(budget).unwrap();
+        let mut tunnel = rustls::StreamOwned::new(outer, sock);
+        let mut tls = ClientConnection::new(
+            crate::proxy::probe_config(),
+            ServerName::try_from(target).unwrap(),
+        )
+        .unwrap();
+        let mut stream = rustls::Stream::new(&mut tls, &mut tunnel);
+        stream
+            .write_all(
+                concat!(
+                    "GET /s/materialicons/v145/flUhRq6tzZclQEJ-Vdg-IuiaDsNZ.ttf HTTP/1.1\r\n",
+                    "Host: fonts.gstatic.com\r\nRange: bytes=0-63\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("FREE_FONT_TLS");
+        let mut response = Vec::new();
+        let mut buf = [0; 1024];
+        loop {
+            let n = stream.read(&mut buf).expect("FREE_FONT_READ");
+            assert!(n > 0 && response.len() < 16384, "FREE_FONT_INCOMPLETE");
+            response.extend_from_slice(&buf[..n]);
+            if let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                if response.len() >= end + 8 {
+                    assert!(
+                        response.starts_with(b"HTTP/1.1 200 ")
+                            || response.starts_with(b"HTTP/1.1 206 "),
+                        "FREE_FONT_HTTP"
+                    );
+                    assert_eq!(
+                        &response[end + 4..end + 8],
+                        b"\0\x01\0\0",
+                        "FREE_FONT_MAGIC"
+                    );
+                    println!("FREE_FONT_OK");
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn refusals_count_until_a_server_accepts_the_key() {
         let key = GroupKey {
