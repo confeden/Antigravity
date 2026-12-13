@@ -760,6 +760,8 @@ pub(crate) fn tls_pump_report(
     leftover: Vec<u8>,
     mut keep_open: impl FnMut() -> bool,
 ) -> PumpOutcome {
+    #[cfg(windows)]
+    let _forwarded = crate::relay_traffic::track(&upstream_sock);
     client.set_nonblocking(true).ok();
     upstream_sock.set_nonblocking(true).ok();
     conn.set_buffer_limit(Some(256 * 1024));

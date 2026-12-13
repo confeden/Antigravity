@@ -2055,16 +2055,18 @@ fn network_facts(app: &App, ui: &mut egui::Ui, relay_uses_vpn: bool) {
     };
     let vpn = if !r.tunnel {
         "VPN не обнаружен.".to_string()
+    } else if r.physical_traffic {
+        "VPN включён. Активные соединения приложений через службу используют физический сетевой адаптер.".to_string()
     } else if r.vpn_exit.is_empty() {
-        "VPN включён — соединения службы с сервисами разблокировки идут мимо него.".to_string()
+        "VPN включён. Маршрут запросов приложений пока не определён.".to_string()
     } else if crate::upstream::region_is_blocked(&r.vpn_exit) {
         format!(
-            "VPN включён, выход: {} — там ошибка 400, поэтому соединения идут мимо него.",
+            "VPN включён, выход: {}. Для этого выхода обнаружена ошибка 400.",
             r.vpn_exit
         )
     } else {
         format!(
-            "VPN включён, выход: {} — используется как один из путей.",
+            "VPN включён, выход: {}. Это один из доступных маршрутов.",
             r.vpn_exit
         )
     };

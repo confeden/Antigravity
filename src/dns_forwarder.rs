@@ -191,7 +191,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 75 = Defer Antigravity shortcut launches until PAID transition & stale processes exit, and inject fresh proxy env.
 /// 76 = Detect Google safety/unsafe blocks in Antigravity status and eliminate hot-loop PROCESS_VM_READ in ChatGPT launch guard.
 /// 77 = Reserve the separate Windows browser listener for opted-in PAID applications.
-pub const RELAY_VERSION: u32 = 77;
+/// 78 = Report the source interfaces of forwarded application connections on Windows.
+pub const RELAY_VERSION: u32 = 78;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

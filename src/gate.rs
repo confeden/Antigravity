@@ -78,8 +78,10 @@ pub struct Report {
     /// code, empty until measured).
     pub tunnel: bool,
     pub vpn_exit: String,
-    /// At least one open gate connection uses a VPN source interface.
+    /// At least one forwarded connection uses a VPN source interface.
     pub vpn_traffic: bool,
+    /// The relay mapped every active upstream source to a physical adapter.
+    pub physical_traffic: bool,
     /// The route table, best first, for the report the window copies out.
     pub routes: Vec<crate::routes::Row>,
     /// The relay generation that wrote this.
@@ -220,6 +222,7 @@ impl Report {
             && self.tunnel == other.tunnel
             && self.vpn_exit == other.vpn_exit
             && self.vpn_traffic == other.vpn_traffic
+            && self.physical_traffic == other.physical_traffic
             && self.blockers == other.blockers
             && self.reached_at == other.reached_at
             && self.started_at == other.started_at
@@ -313,6 +316,8 @@ pub struct Now<'a> {
 
 /// Called once per warm pass with what the relay is doing now.
 pub fn publish(now: Now<'_>) {
+    #[cfg(windows)]
+    let forwarded = crate::relay_traffic::sample();
     update(|r| {
         if let Some(route) = now.route {
             r.route = route.to_string();
@@ -322,6 +327,11 @@ pub fn publish(now: Now<'_>) {
         r.loopback = now.loopback;
         r.tunnel = now.tunnel;
         r.vpn_exit = now.vpn_exit.to_string();
+        #[cfg(windows)]
+        {
+            r.vpn_traffic = forwarded == Some(crate::relay_traffic::Link::Vpn);
+            r.physical_traffic = forwarded == Some(crate::relay_traffic::Link::Physical);
+        }
         #[cfg(not(target_os = "windows"))]
         {
             r.vpn_traffic = crate::netif::sources_use_vpn(&crate::routes::open_upstream_sources());

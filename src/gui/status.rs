@@ -22,8 +22,8 @@ use std::time::Duration;
 use crate::gate::View;
 use crate::ops::{Cap, Status};
 
-pub const VPN_TRAFFIC_NOTICE: &str = "Трафик анлокера идёт через VPN.\n\
-    Если возникают ошибки, добавьте анлокер в исключения приложения VPN.";
+pub const VPN_TRAFFIC_NOTICE: &str = "Служба передаёт запросы приложений через интерфейс VPN.\n\
+    Если возникают ошибки, проверьте маршрут службы в настройках VPN.";
 pub const GOOGLE_ONE_LABEL: &str = "one.google.com";
 pub const GOOGLE_ONE_URL: &str = "https://one.google.com/";
 
@@ -259,12 +259,9 @@ impl Facts {
             patch_on: s.client_patch.is_on(),
             bypass_on: paid_antigravity || s.bypass_on(),
             relay_running: s.relay_running,
-            relay_uses_vpn: s.relay_running
-                && (relay.is_some_and(|r| r.vpn_traffic)
-                    || matches!(
-                        s.relay_egress,
-                        Some(crate::egress::ClientEgress::Tunnel | crate::egress::ClientEgress::Mixed)
-                    )),
+            // The process-wide sample also includes probes and background checks.
+            // Only a live relay can attest that it is forwarding application data.
+            relay_uses_vpn: relay.is_some_and(|r| r.vpn_traffic),
             relay_outdated: s.relay_outdated,
             // Rules are only owed while the DNS switch is on: a route running alone
             // (own proxy, group, exits) has none by design.
@@ -1579,8 +1576,7 @@ mod tests {
         assert_eq!(headline(&recovered).tone, Tone::Ok);
     }
 
-    #[test]
-    fn facts_read_requires_relay_last_ok_proof_for_route_badge() {
+    fn status_with_live_relay() -> Status {
         let mut s = Status {
             admin: true,
             installs: Vec::new(),
@@ -1611,6 +1607,30 @@ mod tests {
             patched: Some(true),
             manual: false,
         });
+        s
+    }
+
+    #[test]
+    fn vpn_notice_requires_confirmed_forwarding_by_a_live_relay() {
+        use crate::egress::ClientEgress;
+        let mut s = status_with_live_relay();
+        let mut view = View::default();
+        for sample in [ClientEgress::Mixed, ClientEgress::Tunnel] {
+            s.relay_egress = Some(sample);
+            assert!(!Facts::read(&s, &view, Duration::ZERO).relay_uses_vpn);
+            view.relay = Some(crate::gate::Report::default());
+            assert!(!Facts::read(&s, &view, Duration::ZERO).relay_uses_vpn);
+        }
+        s.relay_egress = None;
+        view.relay.as_mut().unwrap().vpn_traffic = true;
+        assert!(Facts::read(&s, &view, Duration::ZERO).relay_uses_vpn);
+        s.relay_running = false;
+        assert!(!Facts::read(&s, &view, Duration::ZERO).relay_uses_vpn);
+    }
+
+    #[test]
+    fn facts_read_requires_relay_last_ok_proof_for_route_badge() {
+        let s = status_with_live_relay();
         let now = crate::gate::now_unix();
         let no_proof_view = View {
             answered: Some(crate::ls_log::Sighting {

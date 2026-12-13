@@ -70,6 +70,8 @@ mod patch_ide;
 mod portable_log;
 mod portcheck;
 mod proxy;
+#[cfg(windows)]
+mod relay_traffic;
 mod resolvers;
 mod routes;
 mod settings;

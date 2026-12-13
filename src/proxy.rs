@@ -1371,6 +1371,8 @@ pub(crate) fn splice(mut client: TcpStream, mut upstream: TcpStream) {
     // closing only the client side left the other direction in a blocking read
     // on an idle Google connection until Google closed it, minutes later (G52).
     routes::attach_upstream(&upstream);
+    #[cfg(windows)]
+    let _forwarded = crate::relay_traffic::track(&upstream);
     // What the tunnel is carrying, and when it last carried anything. The route
     // table reads it to tell an answer still streaming from a pooled connection
     // the client keeps feeding refused requests (D32). `None` for every tunnel

@@ -233,7 +233,7 @@ fn status_part(out: &mut String, s: &Status) {
         let _ = writeln!(out, "VPN (по сокетам Antigravity): {:?}", vpn);
     }
     if let Some(eg) = s.relay_egress {
-        let _ = writeln!(out, "Сокеты службы: {:?}", eg);
+        let _ = writeln!(out, "Все соединения службы, включая проверки: {:?}", eg);
     }
     if let Some(distro) = &s.desktop_wsl_distro {
         let _ = writeln!(
