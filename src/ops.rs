@@ -499,6 +499,7 @@ fn run_worker(
     } else {
         push_status(&mut ctx, Scan::System);
     }
+    ctx.busy(None);
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
