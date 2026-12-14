@@ -106,6 +106,22 @@ fn valid_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_forbidden_custom_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == "xbox-dns.ru" || h.ends_with(".xbox-dns.ru")
+}
+
+fn is_forbidden_custom_ip(ip: Ipv4Addr) -> bool {
+    matches!(
+        ip.octets(),
+        [111, 88, 96, 50]
+            | [111, 88, 96, 51]
+            | [111, 88, 96, 56]
+            | [111, 88, 96, 57]
+            | [176, 99, 11, 77]
+    )
+}
+
 /// One word of the field. The reason is Russian and complete: it is shown to the
 /// user as it is.
 pub fn parse_custom_server(token: &str) -> Result<CustomServer, String> {
@@ -128,6 +144,11 @@ pub fn parse_custom_server(token: &str) -> Result<CustomServer, String> {
         };
         let host = host.to_ascii_lowercase();
         valid_host(&host)?;
+        if is_forbidden_custom_host(&host)
+            || host.parse::<Ipv4Addr>().is_ok_and(is_forbidden_custom_ip)
+        {
+            return Err(format!("{}: этот DNS-сервер не поддерживается", token));
+        }
         if path.len() > 200
             || path
                 .chars()
@@ -156,6 +177,11 @@ pub fn parse_custom_server(token: &str) -> Result<CustomServer, String> {
             None => (rest, 853),
         };
         valid_host(host)?;
+        if is_forbidden_custom_host(host)
+            || host.parse::<Ipv4Addr>().is_ok_and(is_forbidden_custom_ip)
+        {
+            return Err(format!("{}: этот DNS-сервер не поддерживается", token));
+        }
         return Ok(CustomServer::Dot {
             host: host.to_string(),
             port,
@@ -175,6 +201,8 @@ pub fn parse_custom_server(token: &str) -> Result<CustomServer, String> {
             if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
                 // The relay itself listens on 127.0.0.53: pointing it at itself loops.
                 Err(format!("{} не подходит: это не внешний сервер", token))
+            } else if is_forbidden_custom_ip(ip) {
+                Err(format!("{}: этот DNS-сервер не поддерживается", token))
             } else {
                 Ok(CustomServer::Udp(ip))
             }
@@ -1052,10 +1080,10 @@ const LIVENESS_BUDGET_WARM: Duration = Duration::from_millis(2500);
 /// is exactly the 20 s stall this whole probe exists to prevent (`State refresh
 /// took 17697ms` in the language server's log). Short enough now that the warm
 /// loop re-probes on almost every pass.
-const LIVENESS_TTL_ALIVE: Duration = Duration::from_secs(20);
-/// Short, so an address that comes back is used again within a minute or two
+const LIVENESS_TTL_ALIVE: Duration = Duration::from_secs(120);
+/// Short, so an address that comes back is used again within a couple minutes
 /// rather than being written off for the rest of the session.
-const LIVENESS_TTL_DEAD: Duration = Duration::from_secs(60);
+const LIVENESS_TTL_DEAD: Duration = Duration::from_secs(120);
 
 static LIVENESS: Mutex<Option<HashMap<IpAddr, (bool, Instant)>>> = Mutex::new(None);
 
@@ -2121,7 +2149,7 @@ fn resolve_upstream(
     if let Some((idx, verdict)) = cached_choice(&key) {
         let budget = one_shot_floor(&PROVIDERS[idx], one_shot);
         if let Some(reply) = ask_provider(&PROVIDERS[idx], query, if_index, budget) {
-            let reply = vet(reply, verdict, !from_client, Some(key.0.as_str()));
+            let reply = vet(reply, verdict, false, Some(key.0.as_str()));
             remember_answer(query, &reply, PROVIDERS[idx].name, verdict, from_client);
             return prefer_substituted(query, from_client, (reply, PROVIDERS[idx].name, verdict));
         }
@@ -2320,7 +2348,7 @@ fn resolve_upstream(
     // the client's path and is precisely the work this module exists to do.
     forget_choice(&key);
     let (idx, reply) = replies.swap_remove(best);
-    let reply = vet(reply, verdict, !from_client, Some(key.0.as_str()));
+    let reply = vet(reply, verdict, false, Some(key.0.as_str()));
     remember_answer(query, &reply, PROVIDERS[idx].name, verdict, from_client);
     prefer_substituted(query, from_client, (reply, PROVIDERS[idx].name, verdict))
 }
@@ -2818,6 +2846,32 @@ mod tests {
         }
         // One bad word spoils the whole line: nothing half-saved.
         assert!(parse_custom_dns("77.88.8.8 junk").is_err());
+    }
+
+    #[test]
+    fn custom_dns_refuses_xbox_dns_addresses_and_hosts() {
+        for forbidden in [
+            "xbox-dns.ru",
+            "https://xbox-dns.ru/dns-query",
+            "https://xbox-dns.ru.",
+            "tls://dns.xbox-dns.ru",
+            "tls://176.99.11.77",
+            "https://111.88.96.50/dns-query",
+            "111.88.96.50",
+            "111.88.96.51",
+            "111.88.96.56",
+            "111.88.96.57",
+            "176.99.11.77",
+        ] {
+            assert!(
+                parse_custom_server(forbidden).is_err(),
+                "{} must be refused",
+                forbidden
+            );
+        }
+        assert!(parse_custom_server("https://dns.google/dns-query").is_ok());
+        assert!(parse_custom_server("tls://dns.quad9.net").is_ok());
+        assert!(parse_custom_server("1.1.1.1").is_ok());
     }
 
     /// Live: each kind of custom server answers a real question.
@@ -3551,10 +3605,11 @@ mod tests {
     }
 
     /// Believing "alive" for longer than the providers keep an address alive is
-    /// the whole bug; the warm loop has to get at least one pass inside it.
+    /// the whole bug; keep it bounded while avoiding 15s TLS handshake churn.
     #[test]
     fn a_live_verdict_expires_faster_than_the_addresses_rotate() {
-        assert!(LIVENESS_TTL_ALIVE <= Duration::from_secs(30));
+        assert!(LIVENESS_TTL_ALIVE <= Duration::from_secs(120));
+        assert!(LIVENESS_TTL_ALIVE >= Duration::from_secs(60));
     }
 
     /// The outage this exists to stop: comss answers `daily-cloudcode-pa` with

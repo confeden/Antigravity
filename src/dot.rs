@@ -12,11 +12,13 @@
 //! other resolver query (`net::connect`, P13): a provider that substitutes only
 //! for Russian addresses must see the query arrive from one.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use rustls::client::Resumption;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 
@@ -27,9 +29,15 @@ const PER_ADDR_BUDGET: Duration = Duration::from_millis(2500);
 /// length, and anything over a few KiB from a resolver here is not a reply.
 const MAX_MESSAGE: usize = 16 * 1024;
 
-fn tls_config() -> Arc<ClientConfig> {
-    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CFG.get_or_init(|| {
+/// Idle DoT connection lifetime before retiring it locally.
+const IDLE_LIMIT: Duration = Duration::from_secs(20);
+
+/// Maximum queries carried on one pooled DoT connection before refreshing it.
+const MAX_REQUESTS: u32 = 500;
+
+fn tls_config(ip: IpAddr) -> Arc<ClientConfig> {
+    static PER_ADDR: OnceLock<Mutex<HashMap<IpAddr, Arc<ClientConfig>>>> = OnceLock::new();
+    let fresh = || {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
@@ -39,9 +47,77 @@ fn tls_config() -> Arc<ClientConfig> {
         // RFC 7858 §3.1: DoT needs no ALPN, and a server that insists on one
         // would not be speaking DoT.
         cfg.alpn_protocols = Vec::new();
+        cfg.resumption = Resumption::in_memory_sessions(32);
         Arc::new(cfg)
-    })
-    .clone()
+    };
+    let map = PER_ADDR.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return fresh();
+    };
+    guard.entry(ip).or_insert_with(fresh).clone()
+}
+
+struct KeptDot {
+    sock: TcpStream,
+    conn: ClientConnection,
+    last_used: Instant,
+    served: u32,
+}
+
+impl KeptDot {
+    fn close(mut self) {
+        self.conn.send_close_notify();
+        self.conn.write_tls(&mut self.sock).ok();
+    }
+}
+
+fn dot_pool() -> &'static Mutex<HashMap<(String, IpAddr, u16), KeptDot>> {
+    static POOL: OnceLock<Mutex<HashMap<(String, IpAddr, u16), KeptDot>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_dot(key: &(String, IpAddr, u16)) -> Option<KeptDot> {
+    let now = Instant::now();
+    let (found, stale) = {
+        let Ok(mut guard) = dot_pool().lock() else {
+            return None;
+        };
+        let mut stale = Vec::new();
+        let expired_keys: Vec<(String, IpAddr, u16)> = guard
+            .iter()
+            .filter(|(_, k)| {
+                k.served >= MAX_REQUESTS || now.saturating_duration_since(k.last_used) >= IDLE_LIMIT
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired_keys {
+            if let Some(entry) = guard.remove(&k) {
+                stale.push(entry);
+            }
+        }
+        (guard.remove(key), stale)
+    };
+    for entry in stale {
+        entry.close();
+    }
+    found
+}
+
+fn put_dot(key: (String, IpAddr, u16), entry: KeptDot) {
+    if entry.served >= MAX_REQUESTS {
+        entry.close();
+        return;
+    }
+    let replaced = match dot_pool().lock() {
+        Ok(mut guard) => guard.insert(key, entry),
+        Err(_) => {
+            entry.close();
+            return;
+        }
+    };
+    if let Some(old) = replaced {
+        old.close();
+    }
 }
 
 /// A DNS message framed for TCP: its length, big-endian, then the message.
@@ -81,15 +157,13 @@ pub fn query(
     Err(last)
 }
 
-fn query_one(
+fn open_dot(
     host: &str,
     port: u16,
     ip: IpAddr,
-    wire: &[u8],
     deadline: Instant,
-) -> Result<Vec<u8>, String> {
+) -> Result<KeptDot, String> {
     let left = |d: Instant| d.saturating_duration_since(Instant::now());
-    let request = framed(wire).ok_or("запрос слишком длинный")?;
     if left(deadline).is_zero() {
         return Err(format!("{}: бюджет истёк до соединения", ip));
     }
@@ -103,8 +177,8 @@ fn query_one(
 
     let name = ServerName::try_from(host.to_string())
         .map_err(|_| "неверное имя DoT-сервера".to_string())?;
-    let mut conn =
-        ClientConnection::new(tls_config(), name).map_err(|e| format!("TLS не настроен: {}", e))?;
+    let mut conn = ClientConnection::new(tls_config(ip), name)
+        .map_err(|e| format!("TLS не настроен: {}", e))?;
 
     // Driven by hand so the budget covers the whole exchange, not each syscall.
     while conn.is_handshaking() {
@@ -130,14 +204,28 @@ fn query_one(
         }
     }
 
-    let mut tls = rustls::Stream::new(&mut conn, &mut sock);
-    let t = left(deadline);
+    Ok(KeptDot {
+        sock,
+        conn,
+        last_used: Instant::now(),
+        served: 0,
+    })
+}
+
+fn exchange_dot(
+    entry: &mut KeptDot,
+    ip: IpAddr,
+    request: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    let t = deadline.saturating_duration_since(Instant::now());
     if t.is_zero() {
         return Err(format!("{}: бюджет истёк", ip));
     }
+    let mut tls = rustls::Stream::new(&mut entry.conn, &mut entry.sock);
     tls.sock.set_read_timeout(Some(t)).ok();
     tls.sock.set_write_timeout(Some(t)).ok();
-    tls.write_all(&request)
+    tls.write_all(request)
         .map_err(|_| format!("{}: запрос не ушёл", ip))?;
     tls.flush().ok();
 
@@ -149,10 +237,41 @@ fn query_one(
     }
     let mut reply = vec![0u8; n];
     read_exact_by(&mut tls, &mut reply, deadline).map_err(|_| format!("{}: ответ оборван", ip))?;
-    // Politely, and best-effort: the answer is already in hand.
-    conn.send_close_notify();
-    conn.write_tls(&mut sock).ok();
+    entry.served += 1;
+    entry.last_used = Instant::now();
     Ok(reply)
+}
+
+fn query_one(
+    host: &str,
+    port: u16,
+    ip: IpAddr,
+    wire: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    let request = framed(wire).ok_or("запрос слишком длинный")?;
+    let key = (host.to_string(), ip, port);
+    let mut kept = take_dot(&key);
+    loop {
+        let reused = kept.is_some();
+        let mut entry = match kept.take() {
+            Some(entry) => entry,
+            None => open_dot(host, port, ip, deadline)?,
+        };
+        match exchange_dot(&mut entry, ip, &request, deadline) {
+            Ok(reply) => {
+                put_dot(key, entry);
+                return Ok(reply);
+            }
+            Err(e) => {
+                entry.close();
+                if reused && deadline.saturating_duration_since(Instant::now()) > Duration::ZERO {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
 }
 
 /// `read_exact` that re-derives the socket timeout from the deadline before each

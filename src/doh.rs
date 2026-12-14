@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::client::Resumption;
 use rustls::pki_types::ServerName;
@@ -100,8 +100,8 @@ const IDLE_LIMIT: Duration = Duration::from_secs(20);
 
 /// Requests one connection carries before it is retired. Not a protocol limit:
 /// a bound on how long one TLS session, one HPACK context and one stream-id
-/// counter live, and a cheap one - a handshake per 500 queries.
-const MAX_REQUESTS: u32 = 500;
+/// counter live, and a cheap one - a handshake per 2000 queries.
+const MAX_REQUESTS: u32 = 2000;
 
 /// Idle connections kept per address. More than one thread asks at once (the
 /// provider race, the warm loop, the client's own A and AAAA), so one would
@@ -259,7 +259,24 @@ fn window_update(stream: u32, increment: u32) -> Vec<u8> {
 /// Where the next `query` begins its walk. One counter for the whole process:
 /// it only decides an offset, so a second endpoint would still be walked
 /// correctly, just phase-shifted.
-static NEXT_ADDR: AtomicUsize = AtomicUsize::new(0);
+/// Chosen once per process so each client stays pinned to one peer node (keeping
+/// one warm H2/TLS connection) while users distribute evenly across nodes.
+fn sticky_start() -> usize {
+    static START: OnceLock<usize> = OnceLock::new();
+    *START.get_or_init(|| {
+        let pid = std::process::id() as u64;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let mut x = pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        (x ^ (x >> 31)) as usize
+    })
+}
 
 /// The order `query` walks `n` addresses in, for a call that drew `start`.
 ///
@@ -275,21 +292,9 @@ fn walk(n: usize, start: usize) -> impl Iterator<Item = usize> {
 ///
 /// Every address is tried, within the budget, and the first that answers speaks
 /// for the endpoint — exactly as `ask_provider` treats a UDP provider's address
-/// list. What differs is WHERE the walk starts: each call begins one further
-/// along, round-robin.
-///
-/// That rotation is not load-balancing politeness, it is a correctness fix for
-/// an assumption this function used to make. An `Endpoint`'s addresses are
-/// **peer machines of one service**, not a primary and a backup. Walking them
-/// from index 0 every time means the first one that works takes 100 % of the
-/// queries and the rest are touched only when it breaks — which is what
-/// happened: measured 2026-09-12, this tool was the entire reason one of
-/// dns-ai.ru's two nodes ran at 48 % of a core while the other sat at 15 %
-/// (G43). A counter costs nothing, spreads exactly, needs no RNG or new crate,
-/// and keeps the fall-through: a dead address still only costs its own slice.
-///
-/// The rotation and the kept connections do not fight: each address has its
-/// own, so alternating between them costs no handshake.
+/// list. Each process picks its starting node once (`sticky_start`) so one client
+/// keeps a single warm HTTP/2+TLS connection instead of opening pools to every
+/// peer node, while different users and restarts distribute across all nodes.
 pub fn query(ep: &Endpoint, wire: &[u8], budget: Duration) -> Result<Vec<u8>, String> {
     let answer = query_via(&POOL, ep, wire, budget);
     if answer.is_ok() {
@@ -333,7 +338,7 @@ fn query_ips(
     if ips.is_empty() {
         return Err(last);
     }
-    let start = NEXT_ADDR.fetch_add(1, Ordering::Relaxed);
+    let start = sticky_start();
     for ip in plan(ips, start, Instant::now()) {
         let now = Instant::now();
         if now >= deadline {
