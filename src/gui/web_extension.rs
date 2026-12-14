@@ -133,7 +133,7 @@ impl Panel {
                 widgets::hint(ui, "Инструкция: откройте в браузере страницу расширений");
                 self.copy_target(ui, CopyTarget::Settings, setup_page(app));
             });
-            widgets::hint(ui, "и активируйте переключатель «Стать разработчиком». Затем загрузите распакованное расширение,");
+            widgets::hint(ui, "и активируйте переключатель «Режим разработчика». Затем загрузите распакованное расширение,");
             ui.horizontal_wrapped(|ui| {
                 widgets::hint(ui, "указав путь к папке:");
                 self.copy_target(ui, CopyTarget::Folder, folder);
