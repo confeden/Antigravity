@@ -269,7 +269,8 @@ fn page_content(app: &mut App, ui: &mut egui::Ui) {
         }
         Page::Tariffs => {
             title(app, ui, Page::Tariffs.label());
-            tariffs_page(ui, &mut app.main_view.page);
+            let mv = &mut app.main_view;
+            tariffs_page(ui, &mut mv.page, &mut mv.product_icons);
         }
         Page::Settings => {
             title(app, ui, Page::Settings.label());
@@ -290,12 +291,26 @@ struct TariffLink {
 }
 
 #[derive(serde::Deserialize)]
+struct TariffChip {
+    label: String,
+    icon: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TariffChipGroup {
+    heading: String,
+    items: Vec<TariffChip>,
+}
+
+#[derive(serde::Deserialize)]
 struct TariffSection {
     title: String,
     #[serde(default)]
     badge: Option<String>,
     subtitle: String,
     points: Vec<String>,
+    #[serde(default)]
+    app_groups: Vec<TariffChipGroup>,
     #[serde(default)]
     support_note: Option<TariffLink>,
     #[serde(default)]
@@ -461,7 +476,25 @@ fn render_inline_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Col
     });
 }
 
-fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool, page: &mut Page) {
+fn tariff_chip_group(icon: &str) -> Option<crate::paid::PaidGroup> {
+    use crate::paid::PaidGroup;
+    match icon {
+        "antigravity" => Some(PaidGroup::Antigravity),
+        "claude" => Some(PaidGroup::Claude),
+        "codex" => Some(PaidGroup::Codex),
+        "gemini" => Some(PaidGroup::Gemini),
+        "browsers" => Some(PaidGroup::Browsers),
+        _ => None,
+    }
+}
+
+fn tariff_card(
+    ui: &mut egui::Ui,
+    section: &TariffSection,
+    highlight: bool,
+    page: &mut Page,
+    icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
+) {
     let colors = theme::palette(ui);
     let fill = if highlight { colors.soft } else { colors.card };
     let title_color = if highlight { colors.accent_text } else { colors.text };
@@ -521,6 +554,45 @@ fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool, page
                     render_inline_text(ui, &bullet, 13.5, colors.text);
                     ui.add_space(6.0);
                 }
+                for group in &section.app_groups {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&group.heading)
+                                .size(12.5)
+                                .strong()
+                                .color(colors.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(3.0);
+                    let chip_fill = if highlight { colors.card } else { colors.chrome };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        for chip in &group.items {
+                            egui::Frame::new()
+                                .fill(chip_fill)
+                                .stroke(egui::Stroke::new(1.0, colors.line))
+                                .corner_radius(egui::CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if let Some(paid_group) = tariff_chip_group(&chip.icon) {
+                                            product_icon_sized(icons, ui, paid_group, 14.0);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(&chip.label)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(colors.text),
+                                        );
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 if let Some(note) = &section.support_note {
                     ui.add_space(4.0);
                     let combined = format!(
@@ -551,15 +623,19 @@ fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool, page
         });
 }
 
-fn tariffs_page(ui: &mut egui::Ui, page: &mut Page) {
+fn tariffs_page(
+    ui: &mut egui::Ui,
+    page: &mut Page,
+    icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
+) {
     let doc = tariffs_doc();
     let colors = theme::palette(ui);
     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
         ui.add(egui::Label::new(egui::RichText::new(&doc.intro).size(13.5).color(colors.text)).wrap());
         ui.add_space(12.0);
         ui.columns(2, |cols| {
-            tariff_card(&mut cols[0], &doc.free, false, page);
-            tariff_card(&mut cols[1], &doc.paid, true, page);
+            tariff_card(&mut cols[0], &doc.free, false, page, icons);
+            tariff_card(&mut cols[1], &doc.paid, true, page, icons);
         });
         ui.add_space(12.0);
         ui.add(egui::Label::new(egui::RichText::new(&doc.outro).size(13.5).color(colors.muted)).wrap());
@@ -1813,14 +1889,23 @@ fn integration_row(
 }
 
 fn product_icon(state: &mut ViewState, ui: &mut egui::Ui, group: crate::paid::PaidGroup) {
-    let texture = state.product_icons.entry(group).or_insert_with(|| {
+    product_icon_sized(&mut state.product_icons, ui, group, 20.0);
+}
+
+fn product_icon_sized(
+    icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
+    ui: &mut egui::Ui,
+    group: crate::paid::PaidGroup,
+    size: f32,
+) {
+    let texture = icons.entry(group).or_insert_with(|| {
         ui.ctx().load_texture(
             format!("{group:?}-group-icon"),
             super::icon::product_image(group),
             egui::TextureOptions::LINEAR,
         )
     });
-    let mut icon = egui::Image::new((texture.id(), egui::vec2(20.0, 20.0)));
+    let mut icon = egui::Image::new((texture.id(), egui::vec2(size, size)));
     if group == crate::paid::PaidGroup::Codex {
         icon = icon.tint(theme::palette(ui).text);
     }
@@ -4331,6 +4416,7 @@ mod panel_tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut page = Page::Tariffs;
+        let mut icons = std::collections::HashMap::new();
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -4345,7 +4431,7 @@ mod panel_tests {
                         .id_salt(("main-page", page))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            tariffs_page(ui, &mut page);
+                            tariffs_page(ui, &mut page, &mut icons);
                         });
                 });
             },
@@ -4361,5 +4447,7 @@ mod panel_tests {
         output.drop_without_applying_deltas();
         assert!(texts.iter().any(|t| t.contains("выделенные европейские серверы")));
         assert!(texts.iter().any(|t| t.contains("Полный доступ")));
+        assert!(texts.iter().any(|t| t.contains("Antigravity IDE")));
+        assert!(texts.iter().any(|t| t.contains("ChatGPT Desktop")));
     }
 }
