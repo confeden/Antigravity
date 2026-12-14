@@ -333,6 +333,59 @@ pub(crate) fn process_image(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
+/// Process creation timestamp (100-ns FILETIME ticks) for PID-reuse detection.
+#[cfg(windows)]
+pub(crate) fn process_creation_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut created = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut dummy = created;
+        let ok = GetProcessTimes(h, &mut created, &mut dummy, &mut dummy, &mut dummy) != 0;
+        CloseHandle(h);
+        ok.then(|| ((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64))
+    }
+}
+
+/// Snapshot mapping each running PID to its parent PID.
+#[cfg(windows)]
+pub(crate) fn parent_pid_map() -> std::collections::HashMap<u32, u32> {
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut map = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return map;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                map.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
 /// The image name of `pid`, with a tasklist fallback for inaccessible processes.
 #[cfg(windows)]
 fn process_name(pid: u32) -> Option<String> {

@@ -1519,36 +1519,152 @@ fn try_builtin_exit(client: TcpStream, _host: &str, _port: u16) -> Result<(), Tc
 }
 
 #[cfg(windows)]
+fn normalize_windows_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn is_gemini_desktop_image(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("Gemini.exe") {
+        return true;
+    }
+    if !name.to_ascii_lowercase().ends_with(".exe") {
+        return false;
+    }
+    std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
+        let root = PathBuf::from(local).join(r"Google\Gemini");
+        let prefix = format!("{}\\", normalize_windows_path(&root).trim_end_matches('\\'));
+        normalize_windows_path(image).starts_with(&prefix)
+    })
+}
+
+#[cfg(windows)]
+fn is_antigravity_ide_image(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "antigravity ide.exe"
+        || (lower == "antigravity.exe" && !is_desktop_proxy_client(image))
+        || (!is_desktop_proxy_client(image)
+            && lower.starts_with("language_server")
+            && lower.ends_with(".exe")
+            && image.components().any(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("antigravity"))
+            }))
+}
+
+#[cfg(windows)]
+fn is_vscode_ide_image(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == "code.exe" || lower == "code - insiders.exe" {
+        return true;
+    }
+    if lower.starts_with("language_server") && lower.ends_with(".exe") {
+        let norm = normalize_windows_path(image);
+        return norm.contains("\\.vscode\\") || norm.contains("\\google.antigravity");
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_shared_gemini_agy_image(image: &std::path::Path) -> bool {
+    image
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("agy.exe"))
+        && normalize_windows_path(image).contains("\\.gemini\\bin\\")
+}
+
+#[cfg(windows)]
+fn is_wsl_bridge_image(image: &std::path::Path) -> bool {
+    let norm = normalize_windows_path(image);
+    if std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| normalize_windows_path(&exe) == norm)
+    {
+        return true;
+    }
+    std::env::var_os("ProgramData").is_some_and(|pd| {
+        let expected = PathBuf::from(pd).join(r"AntigravityUnlocker\ag_unlocker.exe");
+        normalize_windows_path(&expected) == norm
+    })
+}
+
+#[cfg(windows)]
+fn classify_paid_image(
+    image: &std::path::Path,
+    active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
+    use crate::paid::PaidApp::{
+        AntigravityCli, AntigravityCliWsl, AntigravityDesktop, AntigravityIde, AntigravityVscode,
+        ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, GeminiDesktop,
+    };
+    if let Some(browser) = crate::paid_windows::browsers::by_name(image) {
+        Some(browser)
+    } else if is_desktop_proxy_client(image) {
+        Some(AntigravityDesktop)
+    } else if is_antigravity_cli_client(image) {
+        Some(AntigravityCli)
+    } else if is_shared_gemini_agy_image(image) {
+        if active.contains(&AntigravityVscode) {
+            Some(AntigravityVscode)
+        } else if active.contains(&AntigravityIde) {
+            Some(AntigravityIde)
+        } else {
+            Some(AntigravityVscode)
+        }
+    } else if is_antigravity_ide_image(image) {
+        Some(AntigravityIde)
+    } else if active.contains(&AntigravityVscode) && is_vscode_ide_image(image) {
+        Some(AntigravityVscode)
+    } else if active.contains(&AntigravityCliWsl) && is_wsl_bridge_image(image) {
+        Some(AntigravityCliWsl)
+    } else if crate::paid_windows::is_chatgpt_desktop_image(image)
+        || (active.contains(&ChatGptDesktop)
+            && !active.contains(&CodexCli)
+            && crate::paid_windows::is_chatgpt_shared_daemon_image(image))
+    {
+        Some(ChatGptDesktop)
+    } else if crate::paid_windows::is_codex_cli_image(image) {
+        Some(CodexCli)
+    } else if crate::paid_windows::is_claude_desktop_image(image) {
+        Some(ClaudeDesktop)
+    } else if crate::paid_windows::is_claude_code_image(image)
+        || (active.contains(&ClaudeCode)
+            && image
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("node.exe")))
+    {
+        Some(ClaudeCode)
+    } else if is_gemini_desktop_image(image) {
+        Some(GeminiDesktop)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn detect_paid_app(
     client: &TcpStream,
     active: &[crate::paid::PaidApp],
 ) -> Option<crate::paid::PaidApp> {
-    use crate::paid::PaidApp::{
-        AntigravityCli, AntigravityDesktop, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli,
-    };
-    crate::portcheck::client_image(client).and_then(|image| {
-        if let Some(browser) = crate::paid_windows::browsers::by_name(&image) {
-            Some(browser)
-        } else if is_desktop_proxy_client(&image) {
-            Some(AntigravityDesktop)
-        } else if is_antigravity_cli_client(&image) {
-            Some(AntigravityCli)
-        } else if crate::paid_windows::is_chatgpt_desktop_image(&image)
-            || (active.contains(&ChatGptDesktop)
-                && !active.contains(&CodexCli)
-                && crate::paid_windows::is_chatgpt_shared_daemon_image(&image))
-        {
-            Some(ChatGptDesktop)
-        } else if crate::paid_windows::is_codex_cli_image(&image) {
-            Some(CodexCli)
-        } else if crate::paid_windows::is_claude_desktop_image(&image) {
-            Some(ClaudeDesktop)
-        } else if crate::paid_windows::is_claude_code_image(&image) {
-            Some(ClaudeCode)
-        } else {
-            None
-        }
-    })
+    crate::portcheck::client_image(client).and_then(|image| classify_paid_image(&image, active))
 }
 
 #[cfg(not(windows))]
@@ -2326,7 +2442,195 @@ pub(crate) fn is_desktop_proxy_client(image: &std::path::Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaidClientDecision {
+    Allow(crate::paid::PaidApp),
+    FreeFallback,
+    Deny,
+}
+
+#[cfg(windows)]
+fn authorize_paid_pid_with<F>(
+    pid: u32,
+    active: &[crate::paid::PaidApp],
+    mut lookup: F,
+) -> PaidClientDecision
+where
+    F: FnMut(u32) -> Option<(PathBuf, Option<u32>, Option<u64>)>,
+{
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop};
+    if active.iter().all(|a| a.is_browser()) {
+        return PaidClientDecision::Deny;
+    }
+    let Some((image, parent_pid, created)) = lookup(pid) else {
+        return PaidClientDecision::Deny;
+    };
+    match classify_paid_image(&image, active) {
+        Some(app) if app.is_browser() => return PaidClientDecision::Deny,
+        Some(app) if active.contains(&app) => return PaidClientDecision::Allow(app),
+        Some(AntigravityDesktop | AntigravityCli) => return PaidClientDecision::FreeFallback,
+        Some(_) => return PaidClientDecision::Deny,
+        None => {}
+    }
+
+    const MAX_ANCESTOR_DEPTH: usize = 12;
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(pid);
+    let mut next_pid = parent_pid;
+    let mut child_created = created;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(ppid) = next_pid.filter(|&p| p != 0) else {
+            break;
+        };
+        if !visited.insert(ppid) {
+            break;
+        }
+        let Some((p_image, p_parent, p_created)) = lookup(ppid) else {
+            break;
+        };
+        if let (Some(pc), Some(cc)) = (p_created, child_created) {
+            if pc > cc {
+                break;
+            }
+        }
+        match classify_paid_image(&p_image, active) {
+            Some(app) if app.is_browser() => return PaidClientDecision::Deny,
+            Some(app) if active.contains(&app) => return PaidClientDecision::Allow(app),
+            Some(_) => return PaidClientDecision::Deny,
+            None => {
+                next_pid = p_parent;
+                child_created = p_created;
+            }
+        }
+    }
+    PaidClientDecision::Deny
+}
+
+#[cfg(windows)]
+fn authorize_paid_client(
+    client: &TcpStream,
+    active: &[crate::paid::PaidApp],
+) -> (PaidClientDecision, Option<(u32, Option<PathBuf>)>) {
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop};
+    let Some(pid) = crate::portcheck::client_pid(client) else {
+        return (PaidClientDecision::Deny, None);
+    };
+    let image = crate::portcheck::process_image(pid);
+    if active.iter().all(|a| a.is_browser()) {
+        return (PaidClientDecision::Deny, Some((pid, image)));
+    }
+    let Some(ref img) = image else {
+        return (PaidClientDecision::Deny, Some((pid, None)));
+    };
+    match classify_paid_image(img, active) {
+        Some(app) if app.is_browser() => return (PaidClientDecision::Deny, Some((pid, image))),
+        Some(app) if active.contains(&app) => {
+            return (PaidClientDecision::Allow(app), Some((pid, image)));
+        }
+        Some(AntigravityDesktop | AntigravityCli) => {
+            return (PaidClientDecision::FreeFallback, Some((pid, image)));
+        }
+        Some(_) => return (PaidClientDecision::Deny, Some((pid, image))),
+        None => {}
+    }
+
+    let parents = crate::portcheck::parent_pid_map();
+    let decision = authorize_paid_pid_with(pid, active, |id| {
+        let img = if id == pid {
+            image.clone()
+        } else {
+            crate::portcheck::process_image(id)
+        }?;
+        let ppid = parents.get(&id).copied();
+        let created = crate::portcheck::process_creation_time(id);
+        Some((img, ppid, created))
+    });
+    (decision, Some((pid, image)))
+}
+
+#[cfg(windows)]
+fn log_blocked_paid_client(info: Option<(u32, Option<PathBuf>)>, host: &str, port: u16) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const BLOCKED_LOG_COOLDOWN: Duration = Duration::from_secs(60);
+    const MAX_LOG_KEYS: usize = 128;
+    static SEEN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+    let (pid_text, name, key) = match info {
+        Some((pid, Some(path))) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            (pid.to_string(), name, normalize_windows_path(&path))
+        }
+        Some((pid, None)) => (pid.to_string(), "unknown".to_string(), "unknown".to_string()),
+        None => ("?".to_string(), "unknown".to_string(), "unknown".to_string()),
+    };
+
+    let now = Instant::now();
+    let map = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
+    let should_log = if let Ok(mut guard) = map.lock() {
+        if let Some(prev) = guard.get(&key) {
+            if now.duration_since(*prev) < BLOCKED_LOG_COOLDOWN {
+                false
+            } else {
+                guard.insert(key, now);
+                true
+            }
+        } else {
+            if guard.len() >= MAX_LOG_KEYS {
+                guard.retain(|_, ts| now.duration_since(*ts) < BLOCKED_LOG_COOLDOWN);
+            }
+            if guard.len() < MAX_LOG_KEYS {
+                guard.insert(key, now);
+            }
+            true
+        }
+    } else {
+        true
+    };
+
+    if should_log {
+        crate::dns_forwarder::log_proxy(&format!(
+            "PAID отказ: процесс не в списке разрешённых ({name}, pid={pid_text}) -> {host}:{port}"
+        ));
+    }
+}
+
+#[cfg(windows)]
+fn serve_paid(mut client: TcpStream) {
+    client.set_read_timeout(Some(REQUEST_IDLE)).ok();
+    let (host, port, http) = match read_request(&mut client, true) {
+        Request::Connect(host, port) => (host, port, None),
+        Request::Http(host, port, head) => (host, port, Some(head)),
+        Request::Malformed => {
+            client.write_all(RESP_NOT_ALLOWED).ok();
+            return;
+        }
+        Request::Gone => return,
+    };
+    let active = crate::paid::active_apps();
+    let (decision, info) = authorize_paid_client(&client, &active);
+    match decision {
+        PaidClientDecision::Allow(app) => {
+            forward_paid(client, &host, port, http.as_deref(), Some(app), &active);
+        }
+        PaidClientDecision::FreeFallback if http.is_none() => {
+            serve_free_connect(client, &host, port);
+        }
+        PaidClientDecision::FreeFallback => {
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+        PaidClientDecision::Deny => {
+            log_blocked_paid_client(info, &host, port);
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 fn serve_paid(mut client: TcpStream) {
     client.set_read_timeout(Some(REQUEST_IDLE)).ok();
     let (host, port, http) = match read_request(&mut client, true) {
@@ -2491,6 +2795,363 @@ mod tests {
         assert!(!is_antigravity_cli_client(Path::new(
             r"C:\Users\User\.gemini\bin\agy.exe"
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paid_client_authorization_covers_all_apps_children_and_blocks() {
+        use crate::paid::PaidApp::{
+            AntigravityCli, AntigravityCliWsl, AntigravityDesktop, AntigravityIde,
+            AntigravityVscode, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, GeminiDesktop,
+        };
+        use std::collections::HashMap;
+
+        let all_non_browser = [
+            AntigravityDesktop,
+            AntigravityIde,
+            AntigravityCli,
+            AntigravityCliWsl,
+            AntigravityVscode,
+            ClaudeCode,
+            ClaudeDesktop,
+            CodexCli,
+            ChatGptDesktop,
+            GeminiDesktop,
+        ];
+        let wsl_bridge = std::env::current_exe().unwrap_or_else(|_| {
+            PathBuf::from(r"C:\ProgramData\AntigravityUnlocker\ag_unlocker.exe")
+        });
+        let codex_path = std::env::var_os("USERPROFILE")
+            .map(|h| PathBuf::from(h).join(r".codex\packages\standalone\codex.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\User\.codex\packages\standalone\codex.exe"));
+
+        // 1. All 10 non-browser PaidApp variants allowed when active.
+        let app_paths = [
+            (
+                AntigravityDesktop,
+                PathBuf::from(r"C:\Apps\Antigravity\Resources\bin\language_server.exe"),
+            ),
+            (
+                AntigravityIde,
+                PathBuf::from(
+                    r"C:\Apps\Antigravity IDE\resources\app\extensions\antigravity\bin\language_server.exe",
+                ),
+            ),
+            (
+                AntigravityCli,
+                PathBuf::from(r"C:\Users\User\AppData\Local\agy\bin\agy.exe"),
+            ),
+            (AntigravityCliWsl, wsl_bridge),
+            (
+                AntigravityVscode,
+                PathBuf::from(
+                    r"C:\Users\User\.vscode\extensions\google.antigravity-1.0.0\bin\language_server.exe",
+                ),
+            ),
+            (
+                ClaudeCode,
+                PathBuf::from(r"C:\Users\User\.local\bin\claude.exe"),
+            ),
+            (
+                ClaudeDesktop,
+                PathBuf::from(
+                    r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+                ),
+            ),
+            (CodexCli, codex_path.clone()),
+            (
+                ChatGptDesktop,
+                PathBuf::from(
+                    r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.0.0.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+                ),
+            ),
+            (
+                GeminiDesktop,
+                PathBuf::from(r"C:\Users\User\AppData\Local\Google\Gemini\Gemini.exe"),
+            ),
+        ];
+        for (app, path) in &app_paths {
+            let procs = HashMap::from([(100u32, (path.clone(), Some(10u32), Some(500u64)))]);
+            assert_eq!(
+                authorize_paid_pid_with(100, &all_non_browser, |pid| procs.get(&pid).cloned()),
+                PaidClientDecision::Allow(*app),
+                "expected Allow for {app:?} ({})",
+                path.display()
+            );
+        }
+        // npm Claude Code via node.exe when ClaudeCode is active.
+        let node_proc = HashMap::from([(
+            101u32,
+            (
+                PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(101, &[ClaudeCode], |pid| node_proc.get(&pid).cloned()),
+            PaidClientDecision::Allow(ClaudeCode)
+        );
+        // Shared .gemini\bin\agy.exe picks AntigravityIde when only IDE is active.
+        let shared_agy = HashMap::from([(
+            102u32,
+            (
+                PathBuf::from(r"C:\Users\User\.gemini\bin\agy.exe"),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(102, &[AntigravityIde], |pid| shared_agy.get(&pid).cloned()),
+            PaidClientDecision::Allow(AntigravityIde)
+        );
+
+        // 2. Child & grandchild processes allowed when ancestor is an active PaidApp.
+        let children = HashMap::from([
+            (
+                10u32,
+                (
+                    PathBuf::from(r"C:\Users\User\.local\bin\claude.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                20u32,
+                (
+                    PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+                    Some(10u32),
+                    Some(200u64),
+                ),
+            ),
+            (
+                30u32,
+                (
+                    PathBuf::from(r"C:\Python312\python.exe"),
+                    Some(20u32),
+                    Some(300u64),
+                ),
+            ),
+            (
+                40u32,
+                (
+                    PathBuf::from(r"C:\Apps\Antigravity IDE\Antigravity IDE.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                41u32,
+                (
+                    PathBuf::from(r"C:\Program Files\Git\cmd\git.exe"),
+                    Some(40u32),
+                    Some(200u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(30, &[ClaudeCode], |pid| children.get(&pid).cloned()),
+            PaidClientDecision::Allow(ClaudeCode)
+        );
+        assert_eq!(
+            authorize_paid_pid_with(41, &[AntigravityIde], |pid| children.get(&pid).cloned()),
+            PaidClientDecision::Allow(AntigravityIde)
+        );
+
+        // 3. PID-reuse guard: parent_created > child_created is denied.
+        let reused_pid = HashMap::from([
+            (
+                10u32,
+                (
+                    PathBuf::from(r"C:\Users\User\.local\bin\claude.exe"),
+                    Some(1u32),
+                    Some(999u64),
+                ),
+            ),
+            (
+                30u32,
+                (
+                    PathBuf::from(r"C:\Python312\python.exe"),
+                    Some(10u32),
+                    Some(300u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(30, &[ClaudeCode], |pid| reused_pid.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+
+        // 4. Browsers denied directly and when spawned as children of an active PaidApp.
+        // 5. Child of a browser spawned by an active PaidApp is also denied.
+        let browser_tree = HashMap::from([
+            (
+                10u32,
+                (
+                    PathBuf::from(r"C:\Apps\Antigravity IDE\Antigravity IDE.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                50u32,
+                (
+                    PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                    Some(10u32),
+                    Some(200u64),
+                ),
+            ),
+            (
+                51u32,
+                (
+                    PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+                    Some(10u32),
+                    Some(200u64),
+                ),
+            ),
+            (
+                52u32,
+                (
+                    PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                    Some(10u32),
+                    Some(200u64),
+                ),
+            ),
+            (
+                53u32,
+                (
+                    PathBuf::from(r"C:\Tools\helper.exe"),
+                    Some(50u32),
+                    Some(300u64),
+                ),
+            ),
+        ]);
+        for browser_pid in [50u32, 51u32, 52u32, 53u32] {
+            assert_eq!(
+                authorize_paid_pid_with(browser_pid, &[AntigravityIde], |pid| {
+                    browser_tree.get(&pid).cloned()
+                }),
+                PaidClientDecision::Deny
+            );
+        }
+
+        // 6. Disabled known PaidApp and its children are denied.
+        let disabled_tree = HashMap::from([
+            (
+                60u32,
+                (
+                    PathBuf::from(
+                        r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+                    ),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                61u32,
+                (
+                    PathBuf::from(r"C:\Python312\python.exe"),
+                    Some(60u32),
+                    Some(200u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(60, &[CodexCli], |pid| disabled_tree.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+        assert_eq!(
+            authorize_paid_pid_with(61, &[CodexCli], |pid| disabled_tree.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+
+        // 7. Disabled AntigravityDesktop / AntigravityCli returns FreeFallback.
+        let disabled_ag = HashMap::from([
+            (
+                70u32,
+                (
+                    PathBuf::from(r"C:\Apps\Antigravity\Resources\bin\language_server.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                71u32,
+                (
+                    PathBuf::from(r"C:\Users\User\AppData\Local\agy\bin\agy.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(70, &[CodexCli], |pid| disabled_ag.get(&pid).cloned()),
+            PaidClientDecision::FreeFallback
+        );
+        assert_eq!(
+            authorize_paid_pid_with(71, &[CodexCli], |pid| disabled_ag.get(&pid).cloned()),
+            PaidClientDecision::FreeFallback
+        );
+
+        // 8. Unrelated third-party apps under explorer.exe are denied.
+        let third_party = HashMap::from([
+            (
+                1u32,
+                (
+                    PathBuf::from(r"C:\Windows\explorer.exe"),
+                    Some(0u32),
+                    Some(50u64),
+                ),
+            ),
+            (
+                80u32,
+                (
+                    PathBuf::from(r"C:\Users\User\AppData\Roaming\Telegram Desktop\Telegram.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                81u32,
+                (
+                    PathBuf::from(r"C:\Windows\System32\curl.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(80, &all_non_browser, |pid| third_party.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+        assert_eq!(
+            authorize_paid_pid_with(81, &all_non_browser, |pid| third_party.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+
+        // 9. Parent-PID cycle terminates safely and returns Deny.
+        let cyclic = HashMap::from([
+            (
+                90u32,
+                (
+                    PathBuf::from(r"C:\Tools\a.exe"),
+                    Some(91u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                91u32,
+                (
+                    PathBuf::from(r"C:\Tools\b.exe"),
+                    Some(90u32),
+                    Some(100u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(90, &all_non_browser, |pid| cyclic.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
     }
 
     /// Live: what the direct route would dial for each gate host - on Linux the
