@@ -822,9 +822,61 @@ fn spawn_packaged(
     }
 }
 
+fn read_uac_enable_lua() -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: usize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut u8,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const RRF_SUBKEY_WOW6464KEY: u32 = 0x0001_0000;
+
+    let subkey: Vec<u16> = std::ffi::OsStr::new(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+    )
+    .encode_wide()
+    .chain([0])
+    .collect();
+    let value: Vec<u16> = std::ffi::OsStr::new("EnableLUA")
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut buf = [0u8; 4];
+    let mut size = buf.len() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    (rc == 0 && size == 4).then(|| u32::from_le_bytes(buf))
+}
+
+fn admin_launch_error(enable_lua: Option<u32>) -> String {
+    match enable_lua {
+        Some(0) => "В Windows полностью отключён UAC (EnableLUA = 0 в реестре), поэтому все программы и ярлыки запускаются с правами администратора.\n\nВключите EnableLUA = 1 (всплывающие окна UAC не появятся, если ползунок UAC внизу):\nreg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v EnableLUA /t REG_DWORD /d 1 /f\n\nПосле этого перезагрузите ПК и откройте «ChatGPT (PAID)» из меню «Пуск».".into(),
+        _ => "Откройте «ChatGPT (PAID)» из меню «Пуск» без прав администратора.".into(),
+    }
+}
+
 pub(super) fn launch(family: Option<&str>) -> Result<(), String> {
     if crate::utils::is_admin() {
-        return Err("Откройте «ChatGPT (PAID)» из меню «Пуск» без прав администратора.".into());
+        return Err(admin_launch_error(read_uac_enable_lua()));
     }
     let _transition = super::lock_transition()?;
     let apps = crate::paid::active_apps();
@@ -2034,5 +2086,23 @@ try {
         assert!(!valid_alias_name("..\\evil.exe"));
         assert!(!valid_alias_name("sub/a.exe"));
         assert!(!valid_alias_name("not_exe.bat"));
+    }
+
+    #[test]
+    fn admin_launch_error_explains_disabled_uac_when_enable_lua_is_zero() {
+        let disabled = admin_launch_error(Some(0));
+        assert!(disabled.contains("EnableLUA = 0"), "{disabled}");
+        assert!(disabled.contains("reg add"), "{disabled}");
+        assert!(disabled.contains("перезагрузите"), "{disabled}");
+
+        assert_eq!(
+            admin_launch_error(Some(1)),
+            "Откройте «ChatGPT (PAID)» из меню «Пуск» без прав администратора."
+        );
+        assert_eq!(
+            admin_launch_error(None),
+            "Откройте «ChatGPT (PAID)» из меню «Пуск» без прав администратора."
+        );
+        assert!(read_uac_enable_lua().is_some());
     }
 }
