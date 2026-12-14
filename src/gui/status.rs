@@ -615,6 +615,17 @@ pub fn headline(f: &Facts) -> Headline {
                 ),
                 action: None,
             },
+            crate::ls_log::OverloadKind::NotFound404 => Headline {
+                tone: Tone::Action,
+                title: "Временная ошибка 404 на стороне Google".into(),
+                detail: format!(
+                    "Google отвечает ошибкой 404 (Requested entity was not found){which} — {}. \
+                     Обход тут ни при чём — запрос до Google дошёл, но сервер Google временно не \
+                     нашёл запрошенную сущность или модель. Повторите запрос или выберите другую модель.",
+                    ago_text(*ago)
+                ),
+                action: None,
+            },
         };
     }
 
@@ -1509,6 +1520,32 @@ mod tests {
             headline(&answered).title,
             "Ответ заблокирован фильтром безопасности Google"
         );
+    }
+
+    #[test]
+    fn a_not_found_404_explains_google_side_error_and_clears_after_answer() {
+        let not_found = Facts {
+            overloaded: Some((
+                secs(30),
+                crate::ls_log::OverloadKind::NotFound404,
+                String::new(),
+            )),
+            answer: Some(secs(900)),
+            ..working()
+        };
+        let h = headline(&not_found);
+        assert_eq!(h.tone, Tone::Action);
+        assert_eq!(h.title, "Временная ошибка 404 на стороне Google");
+        assert!(h.detail.contains("404"), "{}", h.detail);
+        assert!(h.detail.contains("Обход тут ни при чём"), "{}", h.detail);
+        assert_eq!(h.action, None);
+
+        let answered = Facts {
+            answer: Some(secs(10)),
+            ..not_found
+        };
+        let h_ok = headline(&answered);
+        assert_eq!(h_ok.tone, Tone::Ok);
     }
 
     #[test]

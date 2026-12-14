@@ -93,6 +93,9 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
             crate::ls_log::OverloadKind::Safety => {
                 "Фильтр безопасности Google (unsafe / prohibited content"
             }
+            crate::ls_log::OverloadKind::NotFound404 => {
+                "Ошибка 404 от Google (сущность или модель не найдена на сервере Google"
+            }
         };
         let _ = writeln!(
             out,
@@ -104,7 +107,7 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
     if let Some(e) = &view.server_errors {
         let _ = writeln!(
             out,
-            "Ошибки на стороне Google (503/429/500) за 12 ч: {}, последняя {}",
+            "Ошибки на стороне Google (503/429/500/404) за 12 ч: {}, последняя {}",
             e.count,
             super::status::ago_text(e.ago)
         );

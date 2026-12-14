@@ -114,6 +114,10 @@ const SAFETY_MARKERS: &[&str] = &[
 /// Google's own fault, not a capacity one: `INTERNAL (code 500)`. Counted for
 /// the report only - the card does not tell anyone to pick another model for it.
 const SERVER_500: &str = "internal (code 500)";
+/// Google's backend returned `NOT_FOUND (code 404): Requested entity was not found.`
+/// (e.g. transient shard/cache/model miss on `daily-cloudcode-pa`, G109).
+/// Distinct from proxy `CONNECT 404` (which never carries Google's RPC status).
+const NOT_FOUND_404: &str = "not_found (code 404)";
 const OVERLOAD_MODEL: &[u8] = b"for model ";
 
 /// The account's credentials stopped being accepted: `UNAUTHENTICATED (code
@@ -712,7 +716,7 @@ pub struct History {
     pub unauthorized: Option<Sighting>,
     /// Sign-in refused for the individual account's location.
     pub account_location: Option<Sighting>,
-    /// Every Google-side failure (503, 429, 500, "high traffic") inside
+    /// Every Google-side failure (503, 429, 500, 404, "high traffic") inside
     /// `horizon`: the newest and how many. The report's 12 h line; `overloaded`
     /// is the ten-minute one the card is drawn from.
     pub server_errors: Option<Sighting>,
@@ -727,6 +731,7 @@ pub enum OverloadKind {
     Capacity,
     Quota,
     Safety,
+    NotFound404,
 }
 
 /// The newest 503 "no capacity", 429 token/credit exhaustion, or Google
@@ -755,6 +760,8 @@ fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
         .any(|n| contains_ci(line, n.as_bytes()))
     {
         Some(OverloadKind::Safety)
+    } else if contains_ci(line, NOT_FOUND_404.as_bytes()) {
+        Some(OverloadKind::NotFound404)
     } else {
         None
     }
@@ -802,7 +809,7 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             let overload = overload_kind(line.as_bytes());
             let server_error = matches!(
                 overload,
-                Some(OverloadKind::Capacity | OverloadKind::Quota)
+                Some(OverloadKind::Capacity | OverloadKind::Quota | OverloadKind::NotFound404)
             ) || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
             let account_location = is_account_location_error(line.as_bytes());
@@ -1945,6 +1952,51 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             b"attempt 1 failed (INTERNAL (code 500): x",
             SERVER_500.as_bytes()
         ));
+        assert_eq!(
+            overload_kind(b"E1213 16:52:15.223497  102639 errorreport.go:282] agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found."),
+            Some(OverloadKind::NotFound404)
+        );
+        assert_eq!(
+            overload_kind(b"proxyconnect tcp: HTTP 404 Not Found"),
+            None
+        );
+    }
+
+    #[test]
+    fn not_found_404_is_counted_in_history() {
+        let Some(now) = crate::utils::local_clock() else {
+            return;
+        };
+        if now.second_of_day < 3600 {
+            return;
+        }
+        let sod = now.second_of_day - 45;
+        let stamp = format!(
+            "ERROR: logging before google.Init: E{:02}{:02} {:02}:{:02}:{:02}.223497  102639 errorreport.go:282] ",
+            now.month,
+            now.day,
+            sod / 3600,
+            (sod / 60) % 60,
+            sod % 60
+        );
+        let path = temp_log("not-found-404");
+        append(
+            &path,
+            &format!(
+                "{stamp}agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found.\n",
+            ),
+        );
+        let h = history(
+            std::slice::from_ref(&path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        let o = h.overloaded.expect("404 inside recent window");
+        assert_eq!(o.kind, OverloadKind::NotFound404);
+        assert_eq!(o.count, 1);
+        let se = h.server_errors.expect("404 counted as server_error");
+        assert_eq!(se.count, 1);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
