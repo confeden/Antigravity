@@ -58,7 +58,8 @@ async function start({ foreign = system() } = {}) {
       connectNative: name => { assert.equal(name, "eu.nova_app.ai_unlocker.web"); return n; },
       onConnect: event(), onStartup: event(), onInstalled: event()
     },
-    webRequest: { onResponseStarted: event(), onErrorOccurred: event() },
+    webRequest: { onBeforeRequest: event(), onResponseStarted: event(), onErrorOccurred: event() },
+    tabs: { onRemoved: event(), onUpdated: event(), query: async () => [{ id: 9 }] },
     alarms: { onAlarm: event(), create: () => {} },
     action: {
       setBadgeText: () => {}, setBadgeBackgroundColor: () => {},
@@ -327,4 +328,80 @@ test("OFF stays quiet, reconnect restores the route, and a real VPN verdict refi
   response.fire({ ...frame, ip: "127.0.0.1" });
   await h.flush();
   assert.equal(page.sent.at(-1).warning, "");
+});
+
+test("a failed background tunnel never turns a successful page or the popup into an outage", async () => {
+  const h = await start();
+  await h.route("PAID");
+  const url = "https://chatgpt.com/";
+  const one = h.page(url, 9);
+  const two = h.page(url, 10);
+  for (const tabId of [9, 10]) {
+    const frame = { tabId, requestId: "ok-" + tabId, url, type: "main_frame", ip: "127.0.0.1" };
+    h.api.webRequest.onBeforeRequest.fire(frame);
+    h.api.webRequest.onResponseStarted.fire(frame);
+  }
+  // Old hosts can send this for a preconnect, an asset or a closed socket.
+  await h.send({ type: "failed", site: "chatgpt", port: 48191 });
+  assert.equal(one.sent.at(-1).warning, "");
+  assert.equal(two.sent.at(-1).warning, "");
+  assert.equal(h.run("popupState(9).warning"), false);
+  assert.equal(h.run("popupState().warning"), false);
+});
+
+test("only the failed top-level request warns, and retry, tab close and route changes clear it", async () => {
+  const h = await start();
+  await h.route("PAID");
+  const url = "https://gemini.google.com/app";
+  const one = h.page(url, 9);
+  const two = h.page(url, 10);
+  const frame = { tabId: 9, type: "main_frame", requestId: "one", url };
+  const error = { ...frame, error: "net::ERR_TUNNEL_CONNECTION_FAILED" };
+  const { onBeforeRequest: begin, onErrorOccurred: fail, onResponseStarted: response } = h.api.webRequest;
+  for (const details of [{ ...error, tabId: -1 }, { ...error, incognito: true },
+    { ...error, type: "image" }, { ...error, error: "net::ERR_ABORTED" }]) {
+    begin.fire(details);
+    fail.fire(details);
+    await h.flush();
+    assert.equal(h.run("popupState(9).warning"), false);
+  }
+  begin.fire(frame);
+  fail.fire(error);
+  await h.flush();
+  assert.match(one.sent.at(-1).warning, /открыть страницу/);
+  assert.equal(two.sent.at(-1).warning, "");
+  assert.equal(h.run("popupState(9).warning"), true);
+  assert.equal(h.run("popupState(10).warning"), false);
+  assert.equal(h.run("popupState().warning"), false);
+  const popup = port("popup", { id, url: h.api.runtime.getURL("popup.html") });
+  h.api.runtime.onConnect.fire(popup);
+  h.api.tabs.onUpdated.fire(9, { status: "loading" }, { url });
+  h.api.tabs.onUpdated.fire(9, { status: "complete" }, { url });
+  await h.flush();
+  assert.equal(popup.sent.at(-1).warning, true);
+  const retry = { ...frame, requestId: "two" };
+  begin.fire(retry);
+  fail.fire(error);
+  response.fire({ ...retry, ip: "127.0.0.1" });
+  fail.fire({ ...error, requestId: retry.requestId });
+  await h.flush();
+  assert.equal(one.sent.at(-1).warning, "");
+  assert.equal(popup.sent.at(-1).warning, false);
+  for (const reset of [
+    () => response.fire({ ...frame, fromCache: true }),
+    () => h.api.tabs.onUpdated.fire(9, { status: "loading" }),
+    () => h.api.tabs.onRemoved.fire(9),
+    () => h.route("FREE", "ready", 50111)
+  ]) {
+    begin.fire(frame);
+    fail.fire(error);
+    await h.flush();
+    assert.equal(popup.sent.at(-1).warning, true);
+    await reset();
+    await h.flush();
+    assert.equal(popup.sent.at(-1).warning, false);
+  }
+  fail.fire(error);
+  await h.flush();
+  assert.equal(popup.sent.at(-1).warning, false);
 });

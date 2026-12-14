@@ -29,7 +29,11 @@ enum CopyTarget {
 
 fn copy_link(ui: &mut egui::Ui, value: &str, tip: &str) -> egui::Response {
     let link = ui
-        .link(egui::RichText::new(value).size(12.5))
+        .link(widgets::text_icon(
+            value,
+            widgets::COPY,
+            theme::palette(ui).accent_text,
+        ))
         .on_hover_text(tip);
     if link.clicked() {
         ui.ctx().copy_text(value.to_owned());
@@ -101,6 +105,42 @@ impl Panel {
         }
     }
 
+    fn copy_target(&mut self, ui: &mut egui::Ui, kind: CopyTarget, value: &str) {
+        let tip = match kind {
+            CopyTarget::Settings => "Скопировать адрес страницы расширений",
+            CopyTarget::Folder => "Скопировать путь к папке расширения",
+        };
+        if copy_link(ui, value, tip).clicked() {
+            self.copied = Some((kind, Instant::now()));
+        }
+        if self
+            .copied
+            .is_some_and(|(item, t)| item == kind && t.elapsed() < Duration::from_secs(4))
+        {
+            ui.label(
+                egui::RichText::new("Скопировано")
+                    .color(theme::palette(ui).ok)
+                    .size(12.0),
+            );
+        }
+    }
+
+    fn instructions(&mut self, ui: &mut egui::Ui, app: Browser, folder: &str) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.horizontal_wrapped(|ui| {
+                widgets::hint(ui, "Инструкция: откройте в браузере страницу расширений");
+                self.copy_target(ui, CopyTarget::Settings, setup_page(app));
+            });
+            widgets::hint(ui, "и активируйте переключатель «Стать разработчиком». Затем загрузите распакованное расширение,");
+            ui.horizontal_wrapped(|ui| {
+                widgets::hint(ui, "указав путь к папке:");
+                self.copy_target(ui, CopyTarget::Folder, folder);
+            });
+        });
+    }
+
     /// True asks the normal PAID transition flow to remove a legacy selection.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, rows: &[PaidAppStatus], idle: bool) -> bool {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -127,7 +167,7 @@ impl Panel {
         }
         ui.horizontal(|ui| {
             ui.set_min_height(32.0);
-            ui.label("Режим расширения");
+            ui.label("Расширение в браузере");
             if self.pending.is_some() {
                 ui.add(egui::Spinner::new().size(14.0));
             }
@@ -137,14 +177,8 @@ impl Panel {
                 }
             });
         });
-        widgets::hint(
-            ui,
-            "FREE — Gemini и Google AI Studio. PAID добавляет ChatGPT и Claude.",
-        );
-        widgets::hint(
-            ui,
-            "Режим действует в профилях с расширением. Остальные сайты открываются как обычно.",
-        );
+        widgets::hint(ui, "FREE: Gemini + Google AI Studio.");
+        widgets::hint(ui, "PAID: Gemini + Google AI Studio + ChatGPT + Claude.");
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for app in Browser::ALL {
@@ -190,62 +224,13 @@ impl Panel {
                 ui,
                 "Установите Google Chrome, Microsoft Edge или Яндекс Браузер.",
             );
-        } else if self.connected.is_empty() && self.setup.is_none() {
-            widgets::hint(ui, "Сначала подключите расширение в нужном браузере.");
-        }
-        if let Some((app, target)) = &self.setup {
+        } else {
             ui.add_space(4.0);
-            if self.connected.contains(app) {
-                widgets::hint(
-                    ui,
-                    "На карточке AI Unlocker нажмите «Обновить» ↻, чтобы применить новую версию.",
-                );
-            } else {
-                widgets::hint(
-                    ui,
-                    "Включите «Режим разработчика» и нажмите «Загрузить распакованное расширение».",
-                );
-                let folder_copied = matches!(self.copied, Some((CopyTarget::Folder, _)));
-                widgets::hint(
-                    ui,
-                    if folder_copied {
-                        "Путь к папке скопирован. Вставьте его в окно выбора папки (Ctrl+V)."
-                    } else {
-                        "Нажмите на путь к папке ниже и вставьте его в окно выбора папки (Ctrl+V)."
-                    },
-                );
-            }
-            let folder = target.display().to_string();
-            for (kind, label, value, tip) in [
-                (
-                    CopyTarget::Settings,
-                    "Страница расширений",
-                    setup_page(*app),
-                    "Скопировать адрес страницы расширений",
-                ),
-                (
-                    CopyTarget::Folder,
-                    "Папка расширения",
-                    folder.as_str(),
-                    "Скопировать путь к папке расширения",
-                ),
-            ] {
-                ui.horizontal_wrapped(|ui| {
-                    widgets::hint(ui, label);
-                    if copy_link(ui, value, tip).clicked() {
-                        self.copied = Some((kind, Instant::now()));
-                    }
-                    if self.copied.is_some_and(|(item, t)| {
-                        item == kind && t.elapsed() < Duration::from_secs(4)
-                    }) {
-                        ui.label(
-                            egui::RichText::new("Скопировано")
-                                .color(colors.ok)
-                                .size(12.0),
-                        );
-                    }
-                });
-            }
+            let (app, folder) = self
+                .setup
+                .clone()
+                .unwrap_or_else(|| (self.installed[0], browser_web::root().join("chromium")));
+            self.instructions(ui, app, &folder.to_string_lossy());
         }
         if let Some(error) = &self.error {
             ui.colored_label(colors.bad, error);
@@ -286,7 +271,7 @@ mod tests {
                     egui::CentralPanel::default().show(root, |ui| {
                         ui.horizontal(|ui| {
                             ui.set_width(370.0);
-                            ui.label("Режим расширения");
+                            ui.label("Расширение в браузере");
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -328,39 +313,72 @@ mod tests {
     }
 
     #[test]
-    fn left_click_copies_only_the_exact_internal_address_or_folder() {
-        for text in Browser::ALL
-            .map(setup_page)
-            .into_iter()
-            .chain([r"C:\User folder\AI Unlocker\chromium"])
-        {
-            let ctx = egui::Context::default();
-            let mut point = egui::Pos2::ZERO;
-            let mut copied = Vec::new();
-            for press in [None, Some(true), Some(false)] {
-                let events = press.map(|down| click(point, down)).unwrap_or_default();
-                let output = ctx.run_ui(
-                    egui::RawInput {
-                        events,
-                        ..Default::default()
-                    },
-                    |root| {
-                        egui::CentralPanel::default().show(root, |ui| {
-                            point = copy_link(ui, text, "Copy").rect.center();
-                        });
-                    },
-                );
-                for cmd in &output.platform_output.commands {
-                    match cmd {
-                        egui::OutputCommand::CopyText(value) => copied.push(value.clone()),
-                        egui::OutputCommand::OpenUrl(_) => panic!("A copy link must not navigate"),
-                        _ => {}
-                    }
+    fn clicking_text_or_icon_copies_just_the_value_and_confirms_it() {
+        let folder = r"C:\User folder\AI Unlocker\chromium";
+        for app in Browser::ALL {
+            for (target, value) in [
+                (CopyTarget::Settings, setup_page(app)),
+                (CopyTarget::Folder, folder),
+            ] {
+                for icon in [false, true] {
+                    check_copy(app, folder, target, value, icon);
                 }
-                output.drop_without_applying_deltas();
             }
-            assert_eq!(copied, [text]);
         }
+    }
+
+    fn check_copy(app: Browser, folder: &str, target: CopyTarget, value: &str, icon: bool) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut panel = Panel::default();
+        let mut point = None;
+        let mut copied = Vec::new();
+        for press in [None, Some(true), Some(false)] {
+            let events = press
+                .map(|down| click(point.unwrap(), down))
+                .unwrap_or_default();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        ui.set_width(710.0);
+                        panel.instructions(ui, app, folder);
+                    });
+                },
+            );
+            let mut confirmed = false;
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.text() == format!("{value}{}", widgets::COPY) {
+                        // A wrapped galley starts at the left edge of the instruction.
+                        // Click a painted glyph, excluding the label's leading space.
+                        let row = &t.galley.rows[0];
+                        let index = if icon {
+                            row.glyphs.len() - 1
+                        } else {
+                            row.glyphs.len() / 2
+                        };
+                        let glyph = row.glyphs[index].logical_rect();
+                        point = Some(t.pos + row.pos.to_vec2() + glyph.center().to_vec2());
+                    }
+                    confirmed |= t.galley.text() == "Скопировано";
+                }
+            }
+            assert_eq!(confirmed, press == Some(false), "{value}, icon={icon}");
+            for cmd in &output.platform_output.commands {
+                match cmd {
+                    egui::OutputCommand::CopyText(text) => copied.push(text.clone()),
+                    egui::OutputCommand::OpenUrl(_) => panic!("A copy link must not navigate"),
+                    _ => {}
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert_eq!(copied, [value]);
+        assert!(panel.copied.is_some_and(|(kind, _)| kind == target));
     }
 
     fn labels(legacy: bool) -> Vec<String> {
@@ -411,6 +429,9 @@ mod tests {
             "Выкл.",
             "FREE",
             "PAID",
+            "Расширение в браузере",
+            "FREE: Gemini + Google AI Studio.",
+            "PAID: Gemini + Google AI Studio + ChatGPT + Claude.",
             "Подключить Chrome",
             "Подключить Яндекс Браузер",
             "Подключить Edge",
@@ -421,7 +442,15 @@ mod tests {
                 "{labels:?}"
             );
         }
-        assert!(labels.iter().all(|s| !s.contains("все найденные браузеры")));
+        assert!(labels.iter().all(|s| !s.contains("ниже")));
+        assert!(labels.iter().any(|s| s.contains("Инструкция:")));
+        let links = labels
+            .iter()
+            .filter(|s| s.ends_with(widgets::COPY))
+            .collect::<Vec<_>>();
+        assert_eq!(links.len(), 2);
+        assert!(links[0].starts_with(setup_page(Browser::Chrome)));
+        assert!(links[1].starts_with(&*browser_web::root().join("chromium").to_string_lossy()));
     }
 
     #[test]

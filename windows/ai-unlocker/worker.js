@@ -15,7 +15,7 @@ const messages = {
   license: "Проверьте лицензию в AI Unlocker. Маршрут браузера сейчас выключен.",
   listener: "Локальное подключение к AI Unlocker недоступно. Переключите режим в приложении.",
   unavailable: "Нет связи с приложением. В AI Unlocker откройте «Интеграция» → «Браузеры» и подключите этот браузер ещё раз.",
-  failed: "Нет соединения с сервером AI Unlocker. Проверьте лицензию и доступ в интернет. Если включён VPN, проверьте его исключения.",
+  failed: "Не удалось открыть страницу через AI Unlocker. Обновите её и проверьте подключение.",
   bypass: "Эта страница открылась без AI Unlocker. Обновите её. Если включён VPN или другой прокси, проверьте его настройки.",
   vpn: "Трафик этой страницы идёт через ваш VPN. AI Unlocker не используется. Добавьте браузер в исключения VPN или отключите VPN и обновите страницу.",
   vpnProxy: "Трафик этой страницы идёт через ваш VPN, без AI Unlocker. Настройки прокси сохранены. Отключите VPN или проверьте прокси и обновите страницу.",
@@ -24,6 +24,9 @@ const messages = {
 };
 const ports = new Map();
 const evidence = new Map();
+// A native CONNECT can belong to a preconnect or an optional asset. Only a
+// browser-reported main-frame failure identifies a failed page and its tab.
+const navigations = new Map();
 const failures = new Map();
 const waiting = new Map();
 let serial = Promise.resolve();
@@ -121,7 +124,7 @@ function pageReason(entry) {
   if (warning(state.reason)) return state.reason;
   if (state.reason !== "ready") return "";
   if (result?.site === entry.site.key && result.reason) return result.reason;
-  return failures.has(entry.site.key) ? "failed" : "";
+  return failures.get(entry.tab) === entry.site.key ? "failed" : "";
 }
 
 function reasonText(reason, entry) {
@@ -132,10 +135,11 @@ function reasonText(reason, entry) {
   return messages[reason] || "";
 }
 
-function popupState() {
+function popupState(tabId) {
   const affected = [...ports.values()].find(entry => ["vpn", "vpnProxy"].includes(pageReason(entry))) ||
     [...ports.values()].find(entry => pageReason(entry) === "bypass");
-  const reason = affected ? pageReason(affected) : (state.reason === "ready" && failures.size ? "failed" : state.reason);
+  const reason = state.reason === "ready" && failures.has(tabId) ? "failed" :
+    affected ? pageReason(affected) : state.reason;
   return {
     mode: state.mode, text: reasonText(reason, affected), warning: warning(reason), unavailable: reason === "unavailable",
     services: sites.map(site => ({
@@ -148,7 +152,7 @@ function popupState() {
 function publish() {
   for (const [port, entry] of ports) {
     try {
-      if (entry.popup) port.postMessage(popupState());
+      if (entry.popup) port.postMessage(popupState(entry.activeTab));
       else port.postMessage({ warning: reasonText(pageReason(entry), entry) });
     } catch {
       ports.delete(port); // Tab closed between the network event and delivery.
@@ -178,6 +182,7 @@ async function apply(next) {
   if (!changed && state.reason !== "conflict") return;
   await release();
   evidence.clear();
+  navigations.clear();
   failures.clear();
   waiting.clear();
   let reason = next.reason;
@@ -211,11 +216,6 @@ function onNative(msg) {
     return;
   }
   if (validState(msg)) return enqueue(() => apply(msg));
-  if (msg.type === "failed" && msg.port === state.port && state.reason === "ready" &&
-      sites.some(s => s.key === msg.site && allowed(s, state.mode))) {
-    failures.set(msg.site, true);
-    return enqueue(display);
-  }
   if (msg.type === "evidence") {
     const pending = waiting.get(msg.id);
     waiting.delete(msg.id);
@@ -276,6 +276,12 @@ api.runtime.onConnect.addListener(port => {
     }
   });
   if (popup) {
+    // Popup senders have no tab. Only its active tab may own a page error.
+    api.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+      if (!ports.has(port)) return;
+      entry.activeTab = tab?.id;
+      publish();
+    }).catch(() => console.warn("AI Unlocker: active tab unavailable."));
     port.onMessage.addListener(msg => { if (msg.op === "retry") connect(); });
     connect();
   }
@@ -287,8 +293,34 @@ api.runtime.onConnect.addListener(port => {
 
 const pages = api.runtime.getManifest().content_scripts[0].matches;
 const pageFilter = { urls: pages, types: ["main_frame"] };
+function clearFailure(tabId) {
+  if (failures.delete(tabId)) enqueue(display);
+}
+
+api.tabs.onRemoved.addListener(tabId => {
+  navigations.delete(tabId);
+  clearFailure(tabId);
+});
+api.tabs.onUpdated.addListener((tabId, change, tab) => {
+  // Chromium also emits "loading" for its own error page, keeping the
+  // failed URL. Clear only when leaving the site. Its own retries use onBeforeRequest.
+  if (change.status === "loading" && failures.has(tabId) &&
+      siteFor(tab?.url)?.key !== failures.get(tabId)) clearFailure(tabId);
+});
+api.webRequest.onBeforeRequest.addListener(details => {
+  if (state.reason !== "ready" || details.tabId < 0 || details.incognito || details.type !== "main_frame") return;
+  const site = siteFor(details.url);
+  if (!site || !allowed(site, state.mode)) return;
+  navigations.set(details.tabId, details.requestId);
+  clearFailure(details.tabId);
+}, pageFilter);
 api.webRequest.onResponseStarted.addListener(details => {
-  if (state.mode === "OFF" || details.tabId < 0 || details.fromCache || details.incognito) return;
+  if (state.mode === "OFF" || details.tabId < 0 || details.incognito) return;
+  const pending = navigations.get(details.tabId);
+  if (pending !== undefined && pending !== details.requestId) return;
+  navigations.delete(details.tabId);
+  clearFailure(details.tabId);
+  if (details.fromCache) return;
   const site = siteFor(details.url);
   if (!site || !allowed(site, state.mode)) return;
   const local = details.ip === "127.0.0.1" || details.ip === "::1" ||
@@ -296,7 +328,6 @@ api.webRequest.onResponseStarted.addListener(details => {
   const remote = !local && details.ip && /^[a-f0-9:.]{2,45}$/i.test(details.ip);
   const observation = { tab: details.tabId, site: site.key, reason: remote && state.reason === "ready" ? "bypass" : "" };
   evidence.set(details.tabId, observation);
-  if (local && state.reason === "ready") failures.delete(site.key);
   if (remote && channel) {
     const id = sequence = (sequence + 1) >>> 0;
     waiting.set(id, observation);
@@ -306,10 +337,14 @@ api.webRequest.onResponseStarted.addListener(details => {
   enqueue(display);
 }, pageFilter);
 api.webRequest.onErrorOccurred.addListener(details => {
+  if (state.reason !== "ready" || details.tabId < 0 || details.incognito || details.type !== "main_frame" ||
+      !navigations.has(details.tabId) || navigations.get(details.tabId) !== details.requestId) return;
+  navigations.delete(details.tabId);
   const site = siteFor(details.url);
-  if (state.reason !== "ready" || !site || !allowed(site, state.mode) || details.incognito) return;
+  if (!site || !allowed(site, state.mode)) return;
   if (/PROXY|TUNNEL|CONNECTION_REFUSED/.test(details.error || "")) {
-    failures.set(site.key, true);
+    evidence.delete(details.tabId);
+    failures.set(details.tabId, site.key);
     enqueue(display);
   }
 }, pageFilter);

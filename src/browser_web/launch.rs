@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NAVIGATE: &str = include_str!("open_extensions.ps1");
 const MANUAL: &str =
-    "Скопируйте адрес страницы расширений ниже и вставьте его в адресную строку браузера.";
+    "Скопируйте адрес страницы расширений и вставьте его в адресную строку браузера.";
 
 pub(crate) fn setup_page(app: Browser) -> &'static str {
     match app {
