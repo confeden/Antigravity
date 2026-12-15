@@ -198,7 +198,7 @@ pub const LISTEN_PORT: u16 = 53;
 /// 80 = Add a verified VPN product to Windows forwarding warnings.
 /// 81 = Detect stale Windows WFP relay App IDs after volume-number changes and report PAID proxy bind blockers.
 /// 82 = Cut idle DNS/probe churn: per-IP proxy TTL, per-domain candidates, negative probe cache, and skip unused 15s warm loop.
-pub const RELAY_VERSION: u32 = 82;
+pub const RELAY_VERSION: u32 = 83;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

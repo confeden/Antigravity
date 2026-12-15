@@ -1182,13 +1182,17 @@ impl RouteHop {
 #[derive(Serialize, Deserialize)]
 struct PinnedRoute {
     host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
 }
 
 struct RouteState {
     pinned: Option<String>,
+    pinned_port: Option<u16>,
     pinned_via_relay: bool,
     direct_recheck_at: Option<Instant>,
     cached_nodes: Vec<String>,
+    cached_node_ports: HashMap<String, Vec<u16>>,
     cached_relays: Vec<String>,
     cache_expires_at: Option<Instant>,
     cooldowns: HashMap<String, Instant>,
@@ -1224,19 +1228,21 @@ fn pinned_route_path() -> PathBuf {
     crate::dns_forwarder::log_dir().join("paid-route.json")
 }
 
-fn load_pinned_route_from(path: &Path) -> Option<String> {
+fn load_pinned_route_from(path: &Path) -> Option<(String, Option<u16>)> {
     let data = fs::read(path).ok()?;
     let parsed: PinnedRoute = serde_json::from_slice(&data).ok()?;
-    is_valid_gateway_host(&parsed.host).then_some(parsed.host)
+    let port = parsed.port.filter(|p| PORTS.contains(p));
+    is_valid_gateway_host(&parsed.host).then_some((parsed.host, port))
 }
 
-fn save_pinned_route_to(path: &Path, host: &str) -> Result<(), String> {
+fn save_pinned_route_to(path: &Path, host: &str, port: Option<u16>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let body = serde_json::to_vec(&PinnedRoute {
         host: host.to_string(),
+        port: port.filter(|p| PORTS.contains(p)),
     })
     .map_err(|err| err.to_string())?;
     fs::write(&tmp, body).map_err(|err| err.to_string())?;
@@ -1250,16 +1256,21 @@ fn save_pinned_route_to(path: &Path, host: &str) -> Result<(), String> {
 fn route_state() -> &'static Mutex<RouteState> {
     static STATE: OnceLock<Mutex<RouteState>> = OnceLock::new();
     STATE.get_or_init(|| {
-        let pinned = if cfg!(test) {
-            None
+        let (pinned, pinned_port) = if cfg!(test) {
+            (None, None)
         } else {
-            load_pinned_route_from(&pinned_route_path())
+            match load_pinned_route_from(&pinned_route_path()) {
+                Some((host, port)) => (Some(host), port),
+                None => (None, None),
+            }
         };
         Mutex::new(RouteState {
             pinned,
+            pinned_port,
             pinned_via_relay: false,
             direct_recheck_at: None,
             cached_nodes: DEFAULT_NODES.iter().map(|s| (*s).to_string()).collect(),
+            cached_node_ports: HashMap::new(),
             cached_relays: DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect(),
             cache_expires_at: None,
             cooldowns: HashMap::new(),
@@ -1268,6 +1279,13 @@ fn route_state() -> &'static Mutex<RouteState> {
 }
 
 type RouteDirectory = (Vec<String>, Duration);
+
+struct ParsedRoutes {
+    nodes: Vec<String>,
+    node_ports: HashMap<String, Vec<u16>>,
+    relays: Vec<String>,
+    ttl: Duration,
+}
 
 fn with_default_nodes(mut nodes: Vec<String>) -> Vec<String> {
     for &fallback in &DEFAULT_NODES {
@@ -1287,7 +1305,26 @@ fn with_default_relays(mut relays: Vec<String>) -> Vec<String> {
     relays
 }
 
-fn parse_routes_json_with_relays(bytes: &[u8]) -> Option<(Vec<String>, Vec<String>, Duration)> {
+fn normalize_node_ports(raw: Option<&serde_json::Value>) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(PORTS.len());
+    if let Some(arr) = raw.and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(p) = item.as_u64().and_then(|n| u16::try_from(n).ok()) {
+                if PORTS.contains(&p) && !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    for &p in &PORTS {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    ports
+}
+
+fn parse_routes_json_full(bytes: &[u8]) -> Option<ParsedRoutes> {
     let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return None;
@@ -1295,6 +1332,7 @@ fn parse_routes_json_with_relays(bytes: &[u8]) -> Option<(Vec<String>, Vec<Strin
     let arr = val.get("nodes")?.as_array()?;
     let mut healthy = Vec::new();
     let mut degraded = Vec::new();
+    let mut node_ports = HashMap::new();
     for item in arr {
         let Some(host) = item.get("host").and_then(|v| v.as_str()) else {
             continue;
@@ -1305,6 +1343,7 @@ fn parse_routes_json_with_relays(bytes: &[u8]) -> Option<(Vec<String>, Vec<Strin
         {
             continue;
         }
+        node_ports.insert(host.to_string(), normalize_node_ports(item.get("ports")));
         if item.get("healthy").and_then(|v| v.as_bool()).unwrap_or(false) {
             healthy.push(host.to_string());
         } else {
@@ -1338,11 +1377,18 @@ fn parse_routes_json_with_relays(bytes: &[u8]) -> Option<(Vec<String>, Vec<Strin
         .and_then(|v| v.as_u64())
         .unwrap_or(ROUTE_DIR_DEFAULT_TTL.as_secs())
         .clamp(30, 300);
-    Some((
-        with_default_nodes(healthy),
-        with_default_relays(relays),
-        Duration::from_secs(ttl_secs),
-    ))
+    Some(ParsedRoutes {
+        nodes: with_default_nodes(healthy),
+        node_ports,
+        relays: with_default_relays(relays),
+        ttl: Duration::from_secs(ttl_secs),
+    })
+}
+
+#[cfg(test)]
+fn parse_routes_json_with_relays(bytes: &[u8]) -> Option<(Vec<String>, Vec<String>, Duration)> {
+    let parsed = parse_routes_json_full(bytes)?;
+    Some((parsed.nodes, parsed.relays, parsed.ttl))
 }
 
 #[cfg(test)]
@@ -1721,7 +1767,7 @@ fn route_auth_header(device: &Device, now_secs: u64) -> Option<String> {
     Some(format!("{}.{}.{}", device.code, now_secs, &hex::encode(mac)[..32]))
 }
 
-fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
+fn fetch_routes_from_router() -> Option<ParsedRoutes> {
     let relays = route_state()
         .lock()
         .ok()
@@ -1778,7 +1824,7 @@ fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
                         }
                     }
                 }
-                if let Some(parsed) = parse_routes_json_with_relays(&buf[..total]) {
+                if let Some(parsed) = parse_routes_json_full(&buf[..total]) {
                     return Some(parsed);
                 }
             }
@@ -1804,6 +1850,26 @@ fn build_route_plan_with_relays(
     ordered_nodes: &[String],
     ordered_relays: &[String],
 ) -> Vec<RouteHop> {
+    build_route_plan_with_ports(
+        pinned,
+        None,
+        pinned_via_relay,
+        recheck_direct,
+        ordered_nodes,
+        &HashMap::new(),
+        ordered_relays,
+    )
+}
+
+fn build_route_plan_with_ports(
+    pinned: Option<&str>,
+    pinned_port: Option<u16>,
+    pinned_via_relay: bool,
+    recheck_direct: bool,
+    ordered_nodes: &[String],
+    node_ports: &HashMap<String, Vec<u16>>,
+    ordered_relays: &[String],
+) -> Vec<RouteHop> {
     let mut nodes: Vec<String> = Vec::new();
     for host in ordered_nodes {
         if is_valid_gateway_host(host) && !nodes.iter().any(|h| h == host) {
@@ -1823,6 +1889,27 @@ fn build_route_plan_with_relays(
         relays.extend(DEFAULT_RELAYS.iter().map(|s| (*s).to_string()));
     }
     let pinned_host = pinned.filter(|p| is_valid_gateway_host(p));
+    let pinned_port = pinned_port.filter(|p| PORTS.contains(p));
+    let ports_for = |host: &str| -> [u16; 2] {
+        let preferred = if pinned_host == Some(host) {
+            pinned_port
+        } else {
+            None
+        }
+        .or_else(|| {
+            node_ports
+                .get(host)
+                .and_then(|list| list.first().copied())
+                .filter(|p| PORTS.contains(p))
+        })
+        .unwrap_or(PORTS[0]);
+        let alternate = if preferred == PORTS[0] {
+            PORTS[1]
+        } else {
+            PORTS[0]
+        };
+        [preferred, alternate]
+    };
     let others: Vec<&str> = nodes
         .iter()
         .map(String::as_str)
@@ -1836,10 +1923,10 @@ fn build_route_plan_with_relays(
                     hops.push(RouteHop::relay_via(relay, p, port));
                 }
             }
-            for port in PORTS {
-                hops.push(RouteHop::direct(p, port));
+            for pass in 0..PORTS.len() {
+                hops.push(RouteHop::direct(p, ports_for(p)[pass]));
                 for other in &others {
-                    hops.push(RouteHop::direct(other, port));
+                    hops.push(RouteHop::direct(other, ports_for(other)[pass]));
                 }
             }
             for relay in &relays {
@@ -1852,12 +1939,12 @@ fn build_route_plan_with_relays(
             return hops;
         }
     }
-    for port in PORTS {
+    for pass in 0..PORTS.len() {
         if let Some(p) = pinned_host {
-            hops.push(RouteHop::direct(p, port));
+            hops.push(RouteHop::direct(p, ports_for(p)[pass]));
         }
         for other in &others {
-            hops.push(RouteHop::direct(other, port));
+            hops.push(RouteHop::direct(other, ports_for(other)[pass]));
         }
     }
     for relay in &relays {
@@ -1895,12 +1982,12 @@ fn current_route_plan() -> Vec<RouteHop> {
         std::thread::spawn(move || {
             let _ = tx_relay.send(fetch_relays_from_dns());
         });
-        let router_res = Arc::new(Mutex::new(None::<(Vec<String>, Vec<String>, Duration)>));
+        let router_res = Arc::new(Mutex::new(None::<ParsedRoutes>));
         let router_slot = Arc::clone(&router_res);
         let dir = discover_routes(
             move || {
                 let res = fetch_routes_from_router();
-                let summary = res.as_ref().map(|(nodes, _, ttl)| (nodes.clone(), *ttl));
+                let summary = res.as_ref().map(|r| (r.nodes.clone(), r.ttl));
                 if let Ok(mut guard) = router_slot.lock() {
                     *guard = res;
                 }
@@ -1908,10 +1995,10 @@ fn current_route_plan() -> Vec<RouteHop> {
             },
             fetch_routes_from_dns,
         );
-        let mut relays = router_res
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|(_, r, _)| r.clone()))
+        let router_parsed = router_res.lock().ok().and_then(|mut g| g.take());
+        let mut relays = router_parsed
+            .as_ref()
+            .map(|r| r.relays.clone())
             .unwrap_or_default();
         if let Ok(Some(dns_relays)) = rx_relay.try_recv() {
             for r in dns_relays {
@@ -1924,6 +2011,11 @@ fn current_route_plan() -> Vec<RouteHop> {
             if let Some((nodes, ttl)) = dir {
                 state.cached_nodes = with_default_nodes(nodes);
                 state.cache_expires_at = Some(Instant::now() + ttl);
+            }
+            if let Some(parsed) = router_parsed {
+                if !parsed.node_ports.is_empty() {
+                    state.cached_node_ports = parsed.node_ports;
+                }
             }
             if !relays.is_empty() {
                 state.cached_relays = with_default_relays(relays);
@@ -1940,15 +2032,18 @@ fn current_route_plan() -> Vec<RouteHop> {
         .pinned
         .as_deref()
         .filter(|p| !state.cooldowns.contains_key(*p));
+    let pinned_port = pinned_active.and(state.pinned_port);
     let pinned_via_relay = pinned_active.is_some() && state.pinned_via_relay;
     let recheck_direct = state
         .direct_recheck_at
         .map_or(false, |at| now >= at);
-    build_route_plan_with_relays(
+    build_route_plan_with_ports(
         pinned_active,
+        pinned_port,
         pinned_via_relay,
         recheck_direct,
         &ordered_nodes,
+        &state.cached_node_ports,
         &state.cached_relays,
     )
 }
@@ -1982,6 +2077,7 @@ fn note_route_cooldown(host: &str) {
         .insert(host.to_string(), Instant::now() + NODE_COOLDOWN);
     if state.pinned.as_deref() == Some(host) {
         state.pinned = None;
+        state.pinned_port = None;
         state.pinned_via_relay = false;
     }
 }
@@ -1991,22 +2087,25 @@ pub(crate) fn diagnostic_gateway_hosts(dns_only: bool) -> Option<Vec<String>> {
     if dns_only {
         return fetch_routes_from_dns().map(|(hosts, _)| hosts);
     }
-    Some(
-        current_route_plan()
-            .into_iter()
-            .filter(|hop| !hop.via_relay && hop.port == PORTS[0])
-            .map(|hop| hop.connect_host)
-            .collect(),
-    )
+    let mut hosts = Vec::new();
+    for hop in current_route_plan() {
+        if !hop.via_relay && !hosts.contains(&hop.connect_host) {
+            hosts.push(hop.connect_host);
+        }
+    }
+    Some(hosts)
 }
 
 fn record_route_success(hop: &RouteHop) {
+    let next_port = (!hop.via_relay).then_some(hop.port);
     let persist = {
         let Ok(mut state) = route_state().lock() else {
             return;
         };
-        let changed = state.pinned.as_deref() != Some(hop.tls_sni.as_str());
+        let changed =
+            state.pinned.as_deref() != Some(hop.tls_sni.as_str()) || state.pinned_port != next_port;
         state.pinned = Some(hop.tls_sni.clone());
+        state.pinned_port = next_port;
         state.pinned_via_relay = hop.via_relay;
         state.cooldowns.remove(&hop.tls_sni);
         state.direct_recheck_at = hop
@@ -2015,7 +2114,7 @@ fn record_route_success(hop: &RouteHop) {
         changed
     };
     if persist && !cfg!(test) {
-        let _ = save_pinned_route_to(&pinned_route_path(), &hop.tls_sni);
+        let _ = save_pinned_route_to(&pinned_route_path(), &hop.tls_sni, next_port);
     }
 }
 
@@ -3024,14 +3123,87 @@ mod tests {
             std::process::id()
         ));
         let path = dir.join("paid-route.json");
-        save_pinned_route_to(&path, "eu3-aiu.nova-app.eu").unwrap();
+        save_pinned_route_to(&path, "eu3-aiu.nova-app.eu", Some(8443)).unwrap();
         assert_eq!(
-            load_pinned_route_from(&path).as_deref(),
-            Some("eu3-aiu.nova-app.eu")
+            load_pinned_route_from(&path),
+            Some(("eu3-aiu.nova-app.eu".to_string(), Some(8443)))
         );
-        save_pinned_route_to(&path, "ru1.relay-aiu.nova-app.eu").unwrap();
+        // Backwards-compatible legacy JSON without "port".
+        fs::write(&path, br#"{"host":"eu4-aiu.nova-app.eu"}"#).unwrap();
+        assert_eq!(
+            load_pinned_route_from(&path),
+            Some(("eu4-aiu.nova-app.eu".to_string(), None))
+        );
+        save_pinned_route_to(&path, "ru1.relay-aiu.nova-app.eu", Some(443)).unwrap();
         assert!(load_pinned_route_from(&path).is_none());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_routes_json_full_normalizes_per_node_ports() {
+        let raw = serde_json::json!({
+            "ok": true,
+            "ttl_s": 60,
+            "nodes": [
+                {"host": "eu8-aiu.nova-app.eu", "ports": [8443, 9999, 8443, 443], "healthy": true},
+                {"host": "eu4-aiu.nova-app.eu", "healthy": true},
+                {"host": "eu6-aiu.nova-app.eu", "ports": [8443], "healthy": true}
+            ]
+        })
+        .to_string();
+        let parsed = parse_routes_json_full(raw.as_bytes()).expect("parsed");
+        assert_eq!(parsed.node_ports.get("eu8-aiu.nova-app.eu"), Some(&vec![8443, 443]));
+        assert_eq!(parsed.node_ports.get("eu4-aiu.nova-app.eu"), Some(&vec![443, 8443]));
+        assert_eq!(parsed.node_ports.get("eu6-aiu.nova-app.eu"), Some(&vec![8443, 443]));
+    }
+
+    #[test]
+    fn build_route_plan_with_ports_honors_per_node_and_pinned_port() {
+        let ordered = vec![
+            "eu8-aiu.nova-app.eu".to_string(),
+            "eu4-aiu.nova-app.eu".to_string(),
+        ];
+        let mut node_ports = HashMap::new();
+        node_ports.insert("eu8-aiu.nova-app.eu".to_string(), vec![8443, 443]);
+        node_ports.insert("eu4-aiu.nova-app.eu".to_string(), vec![443, 8443]);
+
+        // Pass 1 dials preferred port per node (eu8:8443, eu4:443), Pass 2 dials alternates.
+        let plan = build_route_plan_with_ports(None, None, false, false, &ordered, &node_ports, &[]);
+        assert_eq!(
+            plan[0..4]
+                .iter()
+                .map(|h| (h.tls_sni.as_str(), h.port, h.via_relay))
+                .collect::<Vec<_>>(),
+            vec![
+                ("eu8-aiu.nova-app.eu", 8443, false),
+                ("eu4-aiu.nova-app.eu", 443, false),
+                ("eu8-aiu.nova-app.eu", 443, false),
+                ("eu4-aiu.nova-app.eu", 8443, false),
+            ]
+        );
+
+        // Pinned port overrides the pinned node's preferred port even if node_ports says [443, 8443].
+        let pinned_plan = build_route_plan_with_ports(
+            Some("eu4-aiu.nova-app.eu"),
+            Some(8443),
+            false,
+            false,
+            &ordered,
+            &node_ports,
+            &[],
+        );
+        assert_eq!(
+            pinned_plan[0..4]
+                .iter()
+                .map(|h| (h.tls_sni.as_str(), h.port, h.via_relay))
+                .collect::<Vec<_>>(),
+            vec![
+                ("eu4-aiu.nova-app.eu", 8443, false),
+                ("eu8-aiu.nova-app.eu", 8443, false),
+                ("eu4-aiu.nova-app.eu", 443, false),
+                ("eu8-aiu.nova-app.eu", 443, false),
+            ]
+        );
     }
 
     #[test]
