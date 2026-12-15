@@ -51,8 +51,18 @@ foreach ($package in $packages) {
         if ($service.ObjectName -ne 'LocalSystem' -or $service.ServiceSidType -notin @(1, 3)) {
             throw "$serviceName has no supported LocalSystem service SID."
         }
-        $account = [Security.Principal.NTAccount]::new('NT SERVICE', $serviceName)
-        $sid = $account.Translate([Security.Principal.SecurityIdentifier]).Value
+        try {
+            $account = [Security.Principal.NTAccount]::new('NT SERVICE', $serviceName)
+            $sid = $account.Translate([Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $sha = [Security.Cryptography.SHA1CryptoServiceProvider]::new()
+            try {
+                $hash = $sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($serviceName.ToUpperInvariant()))
+            } finally {
+                $sha.Dispose()
+            }
+            $sid = 'S-1-5-80-' + ((0..4 | ForEach-Object { [BitConverter]::ToUInt32($hash, $_ * 4) }) -join '-')
+        }
         Write-Output "service-sid=$sid"
     }
     $manifest = Get-AppxPackageManifest -Package $package.PackageFullName

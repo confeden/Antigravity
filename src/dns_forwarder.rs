@@ -21,12 +21,14 @@ use crate::upstream;
 // A loopback DNS relay, so the answers stay fresh.
 //
 // Pinning the substituted address into `hosts` works but breaks its own
-// contract: xbox-dns answers with **TTL 60**, i.e. it explicitly reserves the
-// right to move the address every minute, and a static file holds it forever.
+// contract: unblock DNS answers with **TTL 60**, i.e. it explicitly reserves
+// the right to move the address every minute, and a static file holds it
+// forever.
 //
 // Instead the NRPT rules point at this listener, which relays the query - raw
-// bytes, never parsed - to xbox-dns over the ISP link via IP_UNICAST_IF, and
-// relays the answer back verbatim. Windows then caches it for exactly the TTL
+// bytes, never parsed - to the resolver pool over the ISP link via
+// IP_UNICAST_IF, and relays the answer back verbatim. Windows then caches it
+// for exactly the TTL
 // the resolver asked for and comes back when it expires, so a rotated address is
 // picked up within a minute with no file to go stale. It behaves identically
 // with and without a VPN: without one the ISP link is the default path anyway.
@@ -108,8 +110,8 @@ pub const LISTEN_PORT: u16 = 53;
 ///     closes a refused route's tunnels (`routes`); watches the client logs
 ///     every two seconds, the CLI's included; answers AAAA/HTTPS for the gate
 ///     hosts with nothing (P40); and no longer stands down for a VPN while that
-///     door is up (D25) - the VPN is a route of its own. xbox-dns.ru is out of
-///     the pool.
+///     door is up (D25) - the VPN is a route of its own. Passthrough providers
+///     are out of the pool.
 /// 31 = its watchdog patches a fresh install too, not only one an update
 ///     reverted: gated on auto-patch minus a patch declined by hand instead of
 ///     on the user having patched once (D27), re-scanning for installs every
@@ -194,7 +196,9 @@ pub const LISTEN_PORT: u16 = 53;
 /// 78 = Report the source interfaces of forwarded application connections on Windows.
 /// 79 = Retire the all-sites browser listener. The extension owns its scoped route.
 /// 80 = Add a verified VPN product to Windows forwarding warnings.
-pub const RELAY_VERSION: u32 = 80;
+/// 81 = Detect stale Windows WFP relay App IDs after volume-number changes and report PAID proxy bind blockers.
+/// 82 = Cut idle DNS/probe churn: per-IP proxy TTL, per-domain candidates, negative probe cache, and skip unused 15s warm loop.
+pub const RELAY_VERSION: u32 = 82;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -779,7 +783,12 @@ fn warm_forever() {
         // every request until it is answered, and a warm pass is fifteen
         // seconds plus its probes.
         crate::dns_route::refresh_settings();
-        resolvers::warm(dns::core_namespaces(), egress);
+        // On Windows with the loopback door up, `own_answer` synthesises 127.65.71.x
+        // directly and never reads `ANSWERS`; on Linux/macOS there is no port-53
+        // listener at all. Only warm the DNS cache in the Windows fallback path.
+        if cfg!(target_os = "windows") && !loopback::active() {
+            resolvers::warm(dns::core_namespaces(), egress);
+        }
         gate::touch();
         // The relay is somebody else's server, so it is the one route we never
         // probe on a timer. A health check every two minutes, from every machine
@@ -981,7 +990,7 @@ fn on_direct_blocked_10013(count: usize) {
         "Antigravity пытается выйти в сеть мимо PAID (блокировка WFP 10013, x{count}) — проверяю настройки и прокси"
     ));
     #[cfg(windows)]
-    match crate::paid_windows::repair_antigravity_paid_state() {
+    match crate::paid_windows::recover_antigravity_paid_after_10013() {
         Ok(notes) => {
             for note in notes {
                 log_proxy(&format!("автопочинка PAID: {note}"));

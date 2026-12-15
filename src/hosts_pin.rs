@@ -184,7 +184,7 @@ mod tests {
     fn entries() -> Vec<(String, Ipv4Addr)> {
         vec![(
             "cloudcode-pa.googleapis.com".to_string(),
-            Ipv4Addr::new(87, 228, 47, 204),
+            Ipv4Addr::new(198, 51, 100, 204),
         )]
     }
 
@@ -193,7 +193,7 @@ mod tests {
         let original = "127.0.0.1 localhost\r\n# a comment\r\n10.0.0.1 intranet\r\n";
         let written = replace_block(original, Some(&render_block(&entries())));
         assert!(written.starts_with(original));
-        assert!(written.contains("87.228.47.204 cloudcode-pa.googleapis.com"));
+        assert!(written.contains("198.51.100.204 cloudcode-pa.googleapis.com"));
         assert_eq!(replace_block(&written, None), original);
     }
 
@@ -260,8 +260,8 @@ mod tests {
         let after_write = fs::read(&path).unwrap();
         assert!(after_write.starts_with(&original));
         assert!(after_write
-            .windows(b"87.228.47.204 cloudcode-pa.googleapis.com".len())
-            .any(|w| w == b"87.228.47.204 cloudcode-pa.googleapis.com"));
+            .windows(b"198.51.100.204 cloudcode-pa.googleapis.com".len())
+            .any(|w| w == b"198.51.100.204 cloudcode-pa.googleapis.com"));
 
         rewrite_at(&path, None).unwrap();
         let after_remove = fs::read(&path).unwrap();

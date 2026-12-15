@@ -99,6 +99,18 @@ fn count_occurrences(data: &[u8], needle: &[u8]) -> usize {
         .count()
 }
 
+fn is_locked_write_error(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 /// Writes the binary back atomically: a sibling temp on the same directory, then
 /// a rename over the target. A crash or power loss mid-write leaves either the
 /// old binary or the new one, never a truncated 135 MB executable that would fail
@@ -107,7 +119,7 @@ fn count_occurrences(data: &[u8], needle: &[u8]) -> usize {
 fn write_binary(bin_path: &Path, data: &[u8]) -> Result<(), String> {
     let res = match write_atomic(bin_path, data) {
         Ok(()) => Ok(()),
-        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+        Err(e) if is_locked_write_error(&e) => {
             kill_holder(bin_path);
             thread::sleep(Duration::from_millis(500));
             write_atomic(bin_path, data).map_err(|e| e.to_string())
@@ -600,10 +612,40 @@ mod plugin_proxy_patch {
         slack_len: usize,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum PartStatus {
+        Patched,
+        Already,
+        NotApplicable,
+        Failed(&'static str),
+    }
+
+    impl std::fmt::Display for PartStatus {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Patched => f.write_str("patched"),
+                Self::Already => f.write_str("already"),
+                Self::NotApplicable => f.write_str("n/a"),
+                Self::Failed(reason) => write!(f, "failed({reason})"),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) struct Diag {
+        pub(crate) arch: &'static str,
+        pub(crate) slack_len: usize,
+        pub(crate) proxy_new: PartStatus,
+        pub(crate) safe_dial: PartStatus,
+    }
+
     struct TargetLayouts {
         arch: PeArch,
+        slack_len: usize,
         proxy_new: Option<ProxyNewLayout>,
+        proxy_err: Option<&'static str>,
         safe_dial: Option<SafeDialLayout>,
+        dial_err: Option<&'static str>,
     }
 
     fn read_u16(data: &[u8], off: usize) -> Option<u16> {
@@ -796,79 +838,137 @@ mod plugin_proxy_patch {
                 }
             }
 
-            let proxy_new = (|| {
-                let (fn_va, fn_size) = proxy_new_fn?;
-                let pfe_va = pfe_va?;
-                let needle = pfe_va.to_le_bytes();
-                let mut funcval_rel: Option<usize> = None;
-                let mut offset = 0usize;
-                while offset + 8 <= rdata_bytes.len() {
-                    if rdata_bytes[offset..offset + 8] == needle {
-                        if funcval_rel.is_some() {
-                            funcval_rel = None;
-                            break;
+            let mut proxy_new_err: Option<&'static str> = None;
+            let proxy_new = if let Some((fn_va, fn_size)) = proxy_new_fn {
+                (|| {
+                    let Some(pfe_va) = pfe_va else {
+                        proxy_new_err = Some("no_funcval");
+                        return None;
+                    };
+                    let needle = pfe_va.to_le_bytes();
+                    let mut funcval_rel: Option<usize> = None;
+                    let mut offset = 0usize;
+                    while offset + 8 <= rdata_bytes.len() {
+                        if rdata_bytes[offset..offset + 8] == needle {
+                            if funcval_rel.is_some() {
+                                funcval_rel = None;
+                                break;
+                            }
+                            funcval_rel = Some(offset);
                         }
-                        funcval_rel = Some(offset);
+                        offset += 8;
                     }
-                    offset += 8;
-                }
-                let funcval_va = image_base
-                    .checked_add(rdata.virtual_address as u64)?
-                    .checked_add(funcval_rel? as u64)?;
-                let fn_fo = va_to_text_fo(image_base, text, fn_va, fn_size, data.len())?;
-                let proxy_field_off = match cmfr_fn {
-                    Some((cmfr_va, cmfr_size)) => {
-                        let cmfr_fo =
-                            va_to_text_fo(image_base, text, cmfr_va, cmfr_size, data.len())?;
-                        let cmfr_bytes = &data[cmfr_fo..cmfr_fo + cmfr_size];
-                        match arch {
-                            PeArch::Amd64 => detect_transport_proxy_offset_amd64(cmfr_bytes)?,
-                            PeArch::Arm64 => detect_transport_proxy_offset_arm64(cmfr_bytes)?,
+                    let Some(funcval_rel) = funcval_rel else {
+                        proxy_new_err = Some("no_funcval");
+                        return None;
+                    };
+                    let funcval_va = image_base
+                        .checked_add(rdata.virtual_address as u64)?
+                        .checked_add(funcval_rel as u64)?;
+                    let Some(fn_fo) = va_to_text_fo(image_base, text, fn_va, fn_size, data.len()) else {
+                        proxy_new_err = Some("no_pattern");
+                        return None;
+                    };
+                    let proxy_field_off = match cmfr_fn {
+                        Some((cmfr_va, cmfr_size)) => {
+                            let Some(cmfr_fo) =
+                                va_to_text_fo(image_base, text, cmfr_va, cmfr_size, data.len())
+                            else {
+                                proxy_new_err = Some("no_proxy_off");
+                                return None;
+                            };
+                            let cmfr_bytes = &data[cmfr_fo..cmfr_fo + cmfr_size];
+                            let detected = match arch {
+                                PeArch::Amd64 => detect_transport_proxy_offset_amd64(cmfr_bytes),
+                                PeArch::Arm64 => detect_transport_proxy_offset_arm64(cmfr_bytes),
+                            };
+                            match detected {
+                                Some(off) => off,
+                                None => {
+                                    proxy_new_err = Some("no_proxy_off");
+                                    return None;
+                                }
+                            }
                         }
+                        None => DEFAULT_TRANSPORT_PROXY_OFF,
+                    };
+                    let (dial_len, proxy_len) = match arch {
+                        PeArch::Amd64 => (DIAL_STUB_LEN, PROXY_STUB_LEN),
+                        PeArch::Arm64 => (ARM64_DIAL_STUB_LEN, ARM64_PROXY_STUB_LEN),
+                    };
+                    let Some((base_fo, base_va, slack_len)) = section_slack else {
+                        proxy_new_err = Some("no_slack");
+                        return None;
+                    };
+                    if slack_len < dial_len + proxy_len {
+                        proxy_new_err = Some("no_slack");
+                        return None;
                     }
-                    None => DEFAULT_TRANSPORT_PROXY_OFF,
-                };
-                let (base_fo, base_va, slack_len) = section_slack?;
-                let (dial_len, proxy_len) = match arch {
-                    PeArch::Amd64 => (DIAL_STUB_LEN, PROXY_STUB_LEN),
-                    PeArch::Arm64 => (ARM64_DIAL_STUB_LEN, ARM64_PROXY_STUB_LEN),
-                };
-                if slack_len < dial_len + proxy_len {
-                    return None;
-                }
-                Some(ProxyNewLayout {
-                    fn_fo,
-                    fn_size,
-                    fn_va,
-                    funcval_va,
-                    proxy_field_off,
-                    cave: Some((base_fo + dial_len, base_va + dial_len as u64)),
-                })
-            })();
+                    Some(ProxyNewLayout {
+                        fn_fo,
+                        fn_size,
+                        fn_va,
+                        funcval_va,
+                        proxy_field_off,
+                        cave: Some((base_fo + dial_len, base_va + dial_len as u64)),
+                    })
+                })()
+            } else {
+                None
+            };
 
-            let safe_dial = (|| {
-                let (fn_va, fn_size) = safe_dial_fn?;
-                let is_blocked_ip_va = is_blocked_ip_va?;
-                let parse_addr_port_va = parse_addr_port_va?;
-                let fn_fo = va_to_text_fo(image_base, text, fn_va, fn_size, data.len())?;
-                let (cave_fo, cave_va, slack_len) = section_slack?;
-                Some(SafeDialLayout {
-                    fn_fo,
-                    fn_size,
-                    fn_va,
-                    is_blocked_ip_va,
-                    parse_addr_port_va,
-                    cave_fo,
-                    cave_va,
-                    slack_len,
-                })
-            })();
+            let mut safe_dial_err: Option<&'static str> = None;
+            let safe_dial = if let Some((fn_va, fn_size)) = safe_dial_fn {
+                (|| {
+                    let (Some(is_blocked_ip_va), Some(parse_addr_port_va)) =
+                        (is_blocked_ip_va, parse_addr_port_va)
+                    else {
+                        safe_dial_err = Some("no_pattern");
+                        return None;
+                    };
+                    let Some(fn_fo) = va_to_text_fo(image_base, text, fn_va, fn_size, data.len()) else {
+                        safe_dial_err = Some("no_pattern");
+                        return None;
+                    };
+                    let dial_len = match arch {
+                        PeArch::Amd64 => DIAL_STUB_LEN,
+                        PeArch::Arm64 => ARM64_DIAL_STUB_LEN,
+                    };
+                    let Some((cave_fo, cave_va, slack_len)) = section_slack else {
+                        safe_dial_err = Some("no_slack");
+                        return None;
+                    };
+                    if slack_len < dial_len {
+                        safe_dial_err = Some("no_slack");
+                        return None;
+                    }
+                    Some(SafeDialLayout {
+                        fn_fo,
+                        fn_size,
+                        fn_va,
+                        is_blocked_ip_va,
+                        parse_addr_port_va,
+                        cave_fo,
+                        cave_va,
+                        slack_len,
+                    })
+                })()
+            } else {
+                None
+            };
 
-            if proxy_new.is_some() || safe_dial.is_some() {
+            if proxy_new.is_some()
+                || safe_dial.is_some()
+                || proxy_new_err.is_some()
+                || safe_dial_err.is_some()
+            {
                 return Some(TargetLayouts {
                     arch,
+                    slack_len: section_slack.map_or(0, |s| s.2),
                     proxy_new,
+                    proxy_err: proxy_new_err,
                     safe_dial,
+                    dial_err: safe_dial_err,
                 });
             }
         }
@@ -1027,20 +1127,75 @@ mod plugin_proxy_patch {
         false
     }
 
-    fn patch_proxy_new(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
-        let Some((cave_fo, cave_va)) = layout.cave else {
+    fn is_proxy_new_patched_amd64(data: &[u8], layout: &ProxyNewLayout) -> bool {
+        let fn_bytes = &data[layout.fn_fo..layout.fn_fo + layout.fn_size];
+        if references_funcval(fn_bytes, layout.fn_va, layout.funcval_va) {
+            return true;
+        }
+        if fn_bytes.len() < 9 {
             return false;
+        }
+        for i in 0..=fn_bytes.len() - 9 {
+            if fn_bytes[i] == 0xe9 && fn_bytes[i + 5..i + 9] == [0x31, 0xc9, 0xc9, 0xc3] {
+                let rel32 = i32::from_le_bytes([
+                    fn_bytes[i + 1],
+                    fn_bytes[i + 2],
+                    fn_bytes[i + 3],
+                    fn_bytes[i + 4],
+                ]);
+                let ret_va = layout.fn_va + i as u64;
+                let target_va = (ret_va as i128) + 5 + (rel32 as i128);
+                if let Some((cave_fo, cave_va)) = layout.cave {
+                    if target_va == cave_va as i128 {
+                        if let Ok(lea_disp32) =
+                            i32::try_from((layout.funcval_va as i128) - (cave_va as i128 + 11))
+                        {
+                            for reg in PROXY_REGS {
+                                let expected =
+                                    build_proxy_stub(reg, lea_disp32, layout.proxy_field_off);
+                                if data[cave_fo..cave_fo + PROXY_STUB_LEN] == expected {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let cave_rel_i = (i as isize) + 5 + (rel32 as isize);
+                if cave_rel_i >= 0 {
+                    let cave_rel = cave_rel_i as usize;
+                    if cave_rel + LEGACY_PROXY_STUB_LEN <= fn_bytes.len() && i + 9 <= cave_rel {
+                        let legacy_va = layout.fn_va + cave_rel as u64;
+                        if let Ok(lea_disp32) =
+                            i32::try_from((layout.funcval_va as i128) - (legacy_va as i128 + 11))
+                        {
+                            for reg in PROXY_REGS {
+                                let expected = build_legacy_proxy_stub(reg, lea_disp32);
+                                if fn_bytes[cave_rel..cave_rel + LEGACY_PROXY_STUB_LEN] == expected {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn patch_proxy_new(data: &mut [u8], layout: &ProxyNewLayout) -> PartStatus {
+        if is_proxy_new_patched_amd64(data, layout) {
+            return PartStatus::Already;
+        }
+        let Some((cave_fo, cave_va)) = layout.cave else {
+            return PartStatus::Failed("no_slack");
         };
         if !data[cave_fo..cave_fo + PROXY_STUB_LEN]
             .iter()
             .all(|&b| b == 0xcc)
         {
-            return false;
+            return PartStatus::Failed("no_cave_fill");
         }
         let fn_bytes = &data[layout.fn_fo..layout.fn_fo + layout.fn_size];
-        if references_funcval(fn_bytes, layout.fn_va, layout.funcval_va) {
-            return false;
-        }
         let mut matched: Option<(u8, usize)> = None;
         for reg in PROXY_REGS {
             let mov_tr = [0x48, 0x89, 0x40 | reg, 0x20];
@@ -1052,35 +1207,35 @@ mod plugin_proxy_patch {
             for (i, win) in fn_bytes.windows(ret_seq.len()).enumerate() {
                 if win == ret_seq {
                     if reg_ret.is_some() {
-                        return false;
+                        return PartStatus::Failed("no_pattern");
                     }
                     reg_ret = Some(i);
                 }
             }
             if let Some(pos) = reg_ret {
                 if matched.is_some() {
-                    return false;
+                    return PartStatus::Failed("no_pattern");
                 }
                 matched = Some((reg, pos));
             }
         }
         let Some((reg, ret_rel)) = matched else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         let ret_va = layout.fn_va + ret_rel as u64;
         let Ok(jmp_rel32) = i32::try_from((cave_va as i128) - (ret_va as i128 + 5)) else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         let Ok(lea_disp32) = i32::try_from((layout.funcval_va as i128) - (cave_va as i128 + 11))
         else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         let stub = build_proxy_stub(reg, lea_disp32, layout.proxy_field_off);
         data[cave_fo..cave_fo + PROXY_STUB_LEN].copy_from_slice(&stub);
         let patch_at = layout.fn_fo + ret_rel;
         data[patch_at] = 0xe9;
         data[patch_at + 1..patch_at + 5].copy_from_slice(&jmp_rel32.to_le_bytes());
-        true
+        PartStatus::Patched
     }
 
     fn unpatch_proxy_new(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
@@ -1236,39 +1391,42 @@ mod plugin_proxy_patch {
         Some(code)
     }
 
-    fn patch_safe_dial(data: &mut [u8], layout: &SafeDialLayout) -> bool {
+    fn patch_safe_dial(data: &mut [u8], layout: &SafeDialLayout) -> PartStatus {
         if layout.slack_len < DIAL_STUB_LEN {
-            return false;
+            return PartStatus::Failed("no_slack");
+        }
+        let Some(stub) = build_dial_stub(layout.cave_va, layout.is_blocked_ip_va) else {
+            return PartStatus::Failed("no_pattern");
+        };
+        if data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN] == stub {
+            return PartStatus::Already;
         }
         if !data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN]
             .iter()
             .all(|&b| b == 0xcc)
         {
-            return false;
+            return PartStatus::Failed("no_cave_fill");
         }
         let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
         let Some(parse_pos) = find_call_in_fn(fn_bytes, layout.fn_va, layout.parse_addr_port_va)
         else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         let Some(call_pos) = find_call_in_fn(fn_bytes, layout.fn_va, layout.is_blocked_ip_va)
         else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         if parse_pos >= call_pos || fn_bytes.get(call_pos + 5..call_pos + 7) != Some(&[0x84, 0xc0][..]) {
-            return false;
+            return PartStatus::Failed("no_pattern");
         }
-        let Some(stub) = build_dial_stub(layout.cave_va, layout.is_blocked_ip_va) else {
-            return false;
-        };
         let Ok(call_rel) =
             i32::try_from((layout.cave_va as i128) - ((layout.fn_va as i128) + (call_pos as i128) + 5))
         else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         fn_bytes[call_pos + 1..call_pos + 5].copy_from_slice(&call_rel.to_le_bytes());
         data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN].copy_from_slice(&stub);
-        true
+        PartStatus::Patched
     }
 
     fn unpatch_safe_dial(data: &mut [u8], layout: &SafeDialLayout) -> bool {
@@ -1384,20 +1542,57 @@ mod plugin_proxy_patch {
         Some(stub)
     }
 
-    fn patch_proxy_new_arm64(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
+    fn is_proxy_new_patched_arm64(data: &[u8], layout: &ProxyNewLayout) -> bool {
+        let fn_bytes = &data[layout.fn_fo..layout.fn_fo + layout.fn_size];
+        if fn_bytes.len() >= 8 && references_funcval_arm64(fn_bytes, layout.fn_va, layout.funcval_va) {
+            return true;
+        }
         let Some((cave_fo, cave_va)) = layout.cave else {
             return false;
+        };
+        if fn_bytes.len() < 12 {
+            return false;
+        }
+        for i in (0..=fn_bytes.len() - 12).step_by(4) {
+            let ret_va = layout.fn_va + i as u64;
+            if read_u32(fn_bytes, i + 4) == Some(0xaa1f_03e1)
+                && read_u32(fn_bytes, i + 8) == Some(0xaa1f_03e2)
+                && read_u32(fn_bytes, i) == encode_b_arm64(ret_va, cave_va, false)
+            {
+                for reg in (1u8..=15).chain(19..=27) {
+                    if let Some(expected) = build_proxy_stub_arm64(
+                        reg,
+                        cave_va,
+                        layout.funcval_va,
+                        ret_va + 4,
+                        layout.proxy_field_off,
+                    ) {
+                        if data[cave_fo..cave_fo + ARM64_PROXY_STUB_LEN] == expected {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn patch_proxy_new_arm64(data: &mut [u8], layout: &ProxyNewLayout) -> PartStatus {
+        if is_proxy_new_patched_arm64(data, layout) {
+            return PartStatus::Already;
+        }
+        let Some((cave_fo, cave_va)) = layout.cave else {
+            return PartStatus::Failed("no_slack");
         };
         if !data[cave_fo..cave_fo + ARM64_PROXY_STUB_LEN]
             .iter()
             .all(|&b| b == 0)
         {
-            return false;
+            return PartStatus::Failed("no_cave_fill");
         }
         let fn_bytes = &data[layout.fn_fo..layout.fn_fo + layout.fn_size];
-        if fn_bytes.len() < 16 || references_funcval_arm64(fn_bytes, layout.fn_va, layout.funcval_va)
-        {
-            return false;
+        if fn_bytes.len() < 16 {
+            return PartStatus::Failed("no_pattern");
         }
         let mut matched: Option<(u8, usize)> = None;
         for reg in (1u8..=15).chain(19..=27) {
@@ -1421,7 +1616,7 @@ mod plugin_proxy_patch {
                     });
                     if has_ret {
                         if reg_ret.is_some() {
-                            return false;
+                            return PartStatus::Failed("no_pattern");
                         }
                         reg_ret = Some(i);
                     }
@@ -1429,13 +1624,13 @@ mod plugin_proxy_patch {
             }
             if let Some(pos) = reg_ret {
                 if matched.is_some() {
-                    return false;
+                    return PartStatus::Failed("no_pattern");
                 }
                 matched = Some((reg, pos));
             }
         }
         let Some((reg, ret_rel)) = matched else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         let ret_va = layout.fn_va + ret_rel as u64;
         let Some(stub) = build_proxy_stub_arm64(
@@ -1445,15 +1640,15 @@ mod plugin_proxy_patch {
             ret_va + 4,
             layout.proxy_field_off,
         ) else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         let Some(b_insn) = encode_b_arm64(ret_va, cave_va, false) else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         data[cave_fo..cave_fo + ARM64_PROXY_STUB_LEN].copy_from_slice(&stub);
         data[layout.fn_fo + ret_rel..layout.fn_fo + ret_rel + 4]
             .copy_from_slice(&b_insn.to_le_bytes());
-        true
+        PartStatus::Patched
     }
 
     fn unpatch_proxy_new_arm64(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
@@ -1550,44 +1745,47 @@ mod plugin_proxy_patch {
         Some(code)
     }
 
-    fn patch_safe_dial_arm64(data: &mut [u8], layout: &SafeDialLayout) -> bool {
+    fn patch_safe_dial_arm64(data: &mut [u8], layout: &SafeDialLayout) -> PartStatus {
         if layout.slack_len < ARM64_DIAL_STUB_LEN {
-            return false;
+            return PartStatus::Failed("no_slack");
+        }
+        let Some(stub) = build_dial_stub_arm64(layout.cave_va, layout.is_blocked_ip_va) else {
+            return PartStatus::Failed("no_pattern");
+        };
+        if data[layout.cave_fo..layout.cave_fo + ARM64_DIAL_STUB_LEN] == stub {
+            return PartStatus::Already;
         }
         if !data[layout.cave_fo..layout.cave_fo + ARM64_DIAL_STUB_LEN]
             .iter()
             .all(|&b| b == 0)
         {
-            return false;
+            return PartStatus::Failed("no_cave_fill");
         }
         let fn_bytes = &data[layout.fn_fo..layout.fn_fo + layout.fn_size];
         let Some(parse_pos) =
             find_bl_in_fn_arm64(fn_bytes, layout.fn_va, layout.parse_addr_port_va)
         else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         let Some(call_pos) =
             find_bl_in_fn_arm64(fn_bytes, layout.fn_va, layout.is_blocked_ip_va)
         else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         if parse_pos >= call_pos
             || !read_u32(fn_bytes, call_pos + 4).is_some_and(is_w0_zero_branch_arm64)
         {
-            return false;
+            return PartStatus::Failed("no_pattern");
         }
-        let Some(stub) = build_dial_stub_arm64(layout.cave_va, layout.is_blocked_ip_va) else {
-            return false;
-        };
         let Some(bl_cave) =
             encode_b_arm64(layout.fn_va + call_pos as u64, layout.cave_va, true)
         else {
-            return false;
+            return PartStatus::Failed("no_pattern");
         };
         data[layout.fn_fo + call_pos..layout.fn_fo + call_pos + 4]
             .copy_from_slice(&bl_cave.to_le_bytes());
         data[layout.cave_fo..layout.cave_fo + ARM64_DIAL_STUB_LEN].copy_from_slice(&stub);
-        true
+        PartStatus::Patched
     }
 
     fn unpatch_safe_dial_arm64(data: &mut [u8], layout: &SafeDialLayout) -> bool {
@@ -1620,36 +1818,53 @@ mod plugin_proxy_patch {
 
     #[cfg(test)]
     pub(super) fn patch_bytes_parts(data: &mut [u8]) -> (bool, bool) {
-        let Some(layouts) = locate_targets(data) else {
+        let (_, Some(diag)) = patch_bytes_with_diag(data) else {
             return (false, false);
         };
-        let p1 = layouts.proxy_new.as_ref().is_some_and(|l| match layouts.arch {
-            PeArch::Amd64 => patch_proxy_new(data, l),
-            PeArch::Arm64 => patch_proxy_new_arm64(data, l),
-        });
-        let p2 = layouts.safe_dial.as_ref().is_some_and(|l| match layouts.arch {
-            PeArch::Amd64 => patch_safe_dial(data, l),
-            PeArch::Arm64 => patch_safe_dial_arm64(data, l),
-        });
-        (p1, p2)
+        (
+            diag.proxy_new == PartStatus::Patched,
+            diag.safe_dial == PartStatus::Patched,
+        )
+    }
+
+    pub(crate) fn patch_bytes_with_diag(data: &mut [u8]) -> (bool, Option<Diag>) {
+        let Some(layouts) = locate_targets(data) else {
+            return (false, None);
+        };
+        let arch = match layouts.arch {
+            PeArch::Amd64 => "amd64",
+            PeArch::Arm64 => "arm64",
+        };
+        let proxy_new = match (&layouts.proxy_new, layouts.proxy_err) {
+            (Some(l), _) => match layouts.arch {
+                PeArch::Amd64 => patch_proxy_new(data, l),
+                PeArch::Arm64 => patch_proxy_new_arm64(data, l),
+            },
+            (None, Some(err)) => PartStatus::Failed(err),
+            (None, None) => PartStatus::NotApplicable,
+        };
+        let safe_dial = match (&layouts.safe_dial, layouts.dial_err) {
+            (Some(l), _) => match layouts.arch {
+                PeArch::Amd64 => patch_safe_dial(data, l),
+                PeArch::Arm64 => patch_safe_dial_arm64(data, l),
+            },
+            (None, Some(err)) => PartStatus::Failed(err),
+            (None, None) => PartStatus::NotApplicable,
+        };
+        let changed = proxy_new == PartStatus::Patched || safe_dial == PartStatus::Patched;
+        (
+            changed,
+            Some(Diag {
+                arch,
+                slack_len: layouts.slack_len,
+                proxy_new,
+                safe_dial,
+            }),
+        )
     }
 
     pub(crate) fn patch_bytes(data: &mut [u8]) -> bool {
-        let (p1, p2) = {
-            let Some(layouts) = locate_targets(data) else {
-                return false;
-            };
-            let p1 = layouts.proxy_new.as_ref().is_some_and(|l| match layouts.arch {
-                PeArch::Amd64 => patch_proxy_new(data, l),
-                PeArch::Arm64 => patch_proxy_new_arm64(data, l),
-            });
-            let p2 = layouts.safe_dial.as_ref().is_some_and(|l| match layouts.arch {
-                PeArch::Amd64 => patch_safe_dial(data, l),
-                PeArch::Arm64 => patch_safe_dial_arm64(data, l),
-            });
-            (p1, p2)
-        };
-        p1 || p2
+        patch_bytes_with_diag(data).0
     }
 
     pub(crate) fn unpatch_bytes(data: &mut [u8]) -> bool {
@@ -1672,6 +1887,25 @@ pub(crate) fn patch_plugin_proxy_bytes(data: &mut [u8]) -> bool {
     plugin_proxy_patch::patch_bytes(data)
 }
 
+fn patch_plugin_proxy_logged(bin_path: &Path, data: &mut [u8]) -> bool {
+    let (changed, diag) = plugin_proxy_patch::patch_bytes_with_diag(data);
+    if let Some(diag) = diag {
+        let has_failure = matches!(diag.proxy_new, plugin_proxy_patch::PartStatus::Failed(_))
+            || matches!(diag.safe_dial, plugin_proxy_patch::PartStatus::Failed(_));
+        if changed || has_failure {
+            let name = bin_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("binary");
+            crate::watchdog::log(&format!(
+                "plugin_proxy: {} arch={} slack={} proxy_new={} safe_dial={}",
+                name, diag.arch, diag.slack_len, diag.proxy_new, diag.safe_dial
+            ));
+        }
+    }
+    changed
+}
+
 pub(crate) fn unpatch_plugin_proxy_bytes(data: &mut [u8]) -> bool {
     plugin_proxy_patch::unpatch_bytes(data)
 }
@@ -1692,7 +1926,7 @@ pub(crate) fn ensure_proxy_patch(bin_path: &Path, kill_locked: bool) -> Result<b
     let _transaction = PatchLock::acquire(bin_path)?;
     let mut data = fs::read(bin_path).map_err(|e| e.to_string())?;
     let replaced = replace_all(&mut data, &old_bytes, PROXY_VAR_NEW.as_bytes());
-    let plugin_changed = patch_plugin_proxy_bytes(&mut data);
+    let plugin_changed = patch_plugin_proxy_logged(bin_path, &mut data);
     if replaced == 0 && !plugin_changed {
         return Ok(false);
     }
@@ -1713,7 +1947,7 @@ pub(crate) fn patch_proxy_var_with(bin_path: &Path, kill_locked: bool) -> Result
     if replaced == 0 && count_occurrences(&data, PROXY_VAR_NEW.as_bytes()) == 0 {
         return Err("Сигнатура не найдена".to_string());
     }
-    let plugin_changed = patch_plugin_proxy_bytes(&mut data);
+    let plugin_changed = patch_plugin_proxy_logged(bin_path, &mut data);
     if replaced > 0 || plugin_changed {
         if kill_locked {
             write_binary(bin_path, &data)?;
@@ -1806,7 +2040,7 @@ fn repatch_with(bin_path: &Path, kill_locked: bool) -> RepatchOutcome {
     // once, and a machine upgrading from a build that only knew the first one
     // gets the second here without a second pass over 150 MB.
     let proxy = replace_all(&mut data, &proxy_from, PROXY_VAR_NEW.as_bytes());
-    let plugin_proxy = patch_plugin_proxy_bytes(&mut data);
+    let plugin_proxy = patch_plugin_proxy_logged(bin_path, &mut data);
     #[cfg(windows)]
     if replaced > 0 || proxy > 0 || plugin_proxy {
         if let Some(outcome) = defer_for_updater(&updater_dirs) {
@@ -3015,6 +3249,60 @@ mod plugin_proxy_tests {
     }
 
     #[test]
+    fn plugin_proxy_diag_reports_patched_already_and_no_slack() {
+        use plugin_proxy_patch::{patch_bytes_with_diag, Diag, PartStatus};
+
+        for (arm64, expected_arch, reg) in [(false, "amd64", 6u8), (true, "arm64", 5u8)] {
+            let mut data = synthetic_pe64_arch(arm64, reg, true);
+            assert_eq!(
+                patch_bytes_with_diag(&mut data),
+                (
+                    true,
+                    Some(Diag {
+                        arch: expected_arch,
+                        slack_len: 0x100,
+                        proxy_new: PartStatus::Patched,
+                        safe_dial: PartStatus::Patched,
+                    })
+                ),
+                "first pass {expected_arch}"
+            );
+            assert_eq!(
+                patch_bytes_with_diag(&mut data),
+                (
+                    false,
+                    Some(Diag {
+                        arch: expected_arch,
+                        slack_len: 0x100,
+                        proxy_new: PartStatus::Already,
+                        safe_dial: PartStatus::Already,
+                    })
+                ),
+                "second pass {expected_arch}"
+            );
+
+            let mut short_slack = synthetic_pe64_arch(arm64, reg, true);
+            // Set .text virtual_size to 0x1e0 so slack_len = 0x200 - 0x1e0 = 0x20 (< dial_len + proxy_len).
+            put_u32(&mut short_slack, 0x188 + 8, 0x1e0);
+            let snapshot = short_slack.clone();
+            assert_eq!(
+                patch_bytes_with_diag(&mut short_slack),
+                (
+                    false,
+                    Some(Diag {
+                        arch: expected_arch,
+                        slack_len: 0x20,
+                        proxy_new: PartStatus::Failed("no_slack"),
+                        safe_dial: PartStatus::Failed("no_slack"),
+                    })
+                ),
+                "short slack {expected_arch}"
+            );
+            assert_eq!(short_slack, snapshot);
+        }
+    }
+
+    #[test]
     fn safe_dial_stub_ports_match_proxy_port_slots() {
         assert_eq!(crate::proxy::DEFAULT_PORT, 53129);
         assert_eq!(crate::proxy::DEFAULT_PAID_PORT, 53130);
@@ -3048,6 +3336,21 @@ mod plugin_proxy_tests {
             plugin_proxy_patch::detect_transport_proxy_offset_arm64(&arm64_80),
             Some(0x80)
         );
+    }
+
+    #[test]
+    fn locked_write_error_matches_windows_sharing_and_access_denied() {
+        #[cfg(windows)]
+        {
+            assert!(is_locked_write_error(&std::io::Error::from_raw_os_error(5)));
+            assert!(is_locked_write_error(&std::io::Error::from_raw_os_error(32)));
+            assert!(is_locked_write_error(&std::io::Error::from_raw_os_error(33)));
+            assert!(!is_locked_write_error(&std::io::Error::from_raw_os_error(2)));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!is_locked_write_error(&std::io::Error::from_raw_os_error(5)));
+        }
     }
 
     #[test]

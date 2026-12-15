@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 const FRESH_FOR: Duration = Duration::from_secs(25 * 60);
+const FAIL_BACKOFF_INITIAL: Duration = Duration::from_secs(20 * 60);
+const FAIL_BACKOFF_MAX: Duration = Duration::from_secs(2 * 60 * 60);
 
 const GEMINI_PROBE_HOSTS: &[&str] = &[
     "gemini.google.com",
@@ -30,6 +32,8 @@ struct Endpoint {
     reachable: bool,
     refused: bool,
     proven: bool,
+    fail_streak: u32,
+    retry_after: Option<Instant>,
 }
 
 impl Endpoint {
@@ -41,25 +45,43 @@ impl Endpoint {
             reachable: false,
             refused: false,
             proven: false,
+            fail_streak: 0,
+            retry_after: None,
         }
     }
 
     fn apply(&mut self, probe: &Probe) {
-        self.checked = Some(Instant::now());
+        let now = Instant::now();
+        self.checked = Some(now);
         match probe {
             Probe::Reachable(latency) => {
                 self.latency = *latency;
                 self.reachable = true;
+                self.fail_streak = 0;
+                self.retry_after = None;
                 // A 401/403 is NOT evidence against a measured region refusal.
             }
             Probe::Refused => {
                 self.refused = true;
                 self.proven = false;
+                self.reachable = false;
+                self.fail_streak = 0;
+                self.retry_after = None;
             }
             Probe::Failed(_) => {
                 self.reachable = false;
+                self.fail_streak = self.fail_streak.saturating_add(1);
+                let shift = (self.fail_streak - 1).min(4);
+                let backoff = FAIL_BACKOFF_INITIAL
+                    .saturating_mul(1u32 << shift)
+                    .min(FAIL_BACKOFF_MAX);
+                self.retry_after = Some(now + backoff);
             }
         }
+    }
+
+    fn should_skip_probe(&self, now: Instant) -> bool {
+        self.refused || self.retry_after.is_some_and(|until| now < until)
     }
 
     fn usable(&self) -> bool {
@@ -103,6 +125,8 @@ pub fn refresh_settings() {
         for entries in s.hosts.values_mut() {
             for entry in entries {
                 entry.reachable = false;
+                entry.fail_streak = 0;
+                entry.retry_after = None;
             }
         }
     }
@@ -193,6 +217,8 @@ pub fn feedback(host: &str, ip: Ipv4Addr, answered: bool) {
             if answered {
                 e.reachable = true;
                 e.checked = Some(Instant::now());
+                e.fail_streak = 0;
+                e.retry_after = None;
             }
         }
     }
@@ -257,9 +283,25 @@ fn check_host(host: &str, pin: u32, generation: u64) {
     };
     let candidates = crate::resolvers::dns_proxy_candidates(host, pin);
     let mut results = Vec::new();
+    let mut seen_candidates = Vec::new();
+    let mut probed_any = false;
     for ip in candidates {
-        if state().lock().map_or(true, |s| s.generation != generation) {
-            return;
+        let skip = match state().lock() {
+            Ok(s) => {
+                if s.generation != generation {
+                    return;
+                }
+                let now = Instant::now();
+                s.hosts
+                    .get(host)
+                    .and_then(|es| es.iter().find(|e| e.ip == ip))
+                    .is_some_and(|e| e.should_skip_probe(now))
+            }
+            Err(_) => return,
+        };
+        seen_candidates.push(ip);
+        if skip {
+            continue;
         }
         let result = crate::proxy::probe_dns_endpoint(host, ip, pin);
         #[cfg(test)]
@@ -270,6 +312,7 @@ fn check_host(host: &str, pin: u32, generation: u64) {
         if !publish_probe(host, ip, &result, generation) {
             return;
         }
+        probed_any = true;
         results.push((ip, result));
     }
     let Ok(mut s) = state().lock() else {
@@ -282,7 +325,7 @@ fn check_host(host: &str, pin: u32, generation: u64) {
     // Keep refusal evidence for an address even if DNS temporarily stops
     // returning it. It must not come back as a new, innocent candidate.
     for entry in entries.iter_mut() {
-        if !results.iter().any(|(ip, _)| *ip == entry.ip) {
+        if !seen_candidates.contains(&entry.ip) {
             entry.reachable = false;
         }
     }
@@ -297,7 +340,7 @@ fn check_host(host: &str, pin: u32, generation: u64) {
         .map(|e| e.latency)
         .min();
     drop(s);
-    if before != after || after.is_empty() {
+    if before != after || (probed_any && after.is_empty()) {
         let failures = results
             .iter()
             .filter_map(|(_, r)| match r {
@@ -348,6 +391,41 @@ mod tests {
         assert!(other.usable());
         e.apply(&Probe::Reachable(Duration::from_millis(50)));
         assert!(e.usable());
+    }
+
+    #[test]
+    fn failed_endpoint_backs_off_exponentially_up_to_cap() {
+        let mut e = Endpoint::new(Ipv4Addr::LOCALHOST);
+        let expected = [
+            FAIL_BACKOFF_INITIAL,
+            FAIL_BACKOFF_INITIAL * 2,
+            FAIL_BACKOFF_INITIAL * 4,
+            FAIL_BACKOFF_MAX,
+            FAIL_BACKOFF_MAX,
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            let before = Instant::now();
+            e.apply(&Probe::Failed("timeout".into()));
+            let after = Instant::now();
+            assert_eq!(e.fail_streak as usize, i + 1);
+            assert!(e.should_skip_probe(after));
+            let until = e.retry_after.expect("retry_after set");
+            assert!(until >= before + *want);
+            assert!(until <= after + *want);
+            assert!(!e.should_skip_probe(until));
+        }
+        e.apply(&Probe::Reachable(Duration::from_millis(40)));
+        assert_eq!(e.fail_streak, 0);
+        assert!(e.retry_after.is_none());
+        assert!(!e.should_skip_probe(Instant::now()));
+    }
+
+    #[test]
+    fn refused_endpoint_is_skipped_without_reprobing() {
+        let mut e = Endpoint::new(Ipv4Addr::LOCALHOST);
+        e.apply(&Probe::Refused);
+        assert!(!e.usable());
+        assert!(e.should_skip_probe(Instant::now()));
     }
 
     #[test]

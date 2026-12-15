@@ -806,6 +806,13 @@ impl PaidActivation {
                 "Отключить маршрутизацию PAID"
             });
             let chatgpt_running = names.contains(&PaidApp::ChatGptDesktop.label());
+            let cli_running = names.iter().any(|name| {
+                matches!(*name, "Antigravity CLI" | "Claude Code" | "Codex CLI")
+            });
+            let only_cli = !names.is_empty()
+                && names.iter().all(|name| {
+                    matches!(*name, "Antigravity CLI" | "Claude Code" | "Codex CLI")
+                });
             ui.label(if only_browsers {
                 "AI Unlocker снимет прежние настройки для всех сайтов. Затем можно подключить расширение для нейросетей."
             } else if chatgpt_running {
@@ -828,11 +835,16 @@ impl PaidActivation {
             } else if chatgpt_running && names.contains(&PaidApp::ClaudeDesktop.label()) {
                 ui.label("Перед отключением PAID также выйдите из Claude Desktop через значок в трее.");
             } else if enable_mode && !only_browsers {
-                ui.label(if names.contains(&PaidApp::ClaudeDesktop.label()) {
-                    "Выйдите из Claude через трей и снова откройте его из меню «Пуск»."
-                } else {
-                    "Если IDE останется открытой, запустите её заново, чтобы применить настройки."
-                });
+                if cli_running {
+                    ui.label("Для CLI после активации полностью закройте все окна терминала (Windows Terminal / PowerShell / cmd) и откройте заново — перезапуск в том же окне не подхватит настройки PAID.");
+                }
+                if !only_cli {
+                    ui.label(if names.contains(&PaidApp::ClaudeDesktop.label()) {
+                        "Выйдите из Claude через трей и снова откройте его из меню «Пуск»."
+                    } else {
+                        "Если IDE останется открытой, запустите её заново, чтобы применить настройки."
+                    });
+                }
             }
             ui.horizontal(|ui| {
                 (

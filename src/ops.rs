@@ -287,6 +287,7 @@ pub enum Event {
     /// dims the switches in between so a second click cannot queue a race.
     Busy(Option<String>),
     ProxySaved(Cap, Result<(), String>),
+    CustomDnsSaved(Result<String, String>),
     PaidRestartNeeded(Vec<String>),
     Deactivated,
 }
@@ -596,10 +597,21 @@ fn run_worker(
                             );
                         }
                         if !remaining.is_empty() {
+                            let has_cli = remaining.iter().any(|name| {
+                                matches!(
+                                    name.as_str(),
+                                    "Antigravity CLI" | "Claude Code" | "Codex CLI"
+                                )
+                            });
+                            let suffix = if has_cli {
+                                " (для CLI полностью закройте все окна терминала и откройте заново)"
+                            } else {
+                                ""
+                            };
                             ctx.log(
                                 Level::Warn,
                                 format!(
-                                    "Перезапустите вручную для PAID: {}",
+                                    "Перезапустите вручную для PAID: {}{suffix}",
                                     remaining.join(", ")
                                 ),
                             );
@@ -697,9 +709,13 @@ fn run_worker(
                 ctx.busy(None);
             }
             Cmd::SetCustomDns(text) => {
-                set_custom_dns(&mut ctx, &text);
-                ctx.settings.save();
-                push_status(&mut ctx, Scan::Settings);
+                let result = set_custom_dns(&mut ctx, &text);
+                if result.is_ok() {
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+                let _ = ctx.events.send(Event::CustomDnsSaved(result));
+                (ctx.wake)();
             }
             Cmd::SetGroupKey { text, enable } => {
                 ctx.busy(Some("Проверка ключа"));
@@ -2627,25 +2643,28 @@ fn disable_local_proxy(ctx: &mut Ctx) {
 /// Saves the user's own DNS server(s): IPv4 addresses, `https://` (DoH) and
 /// `tls://` (DoT) servers. Anything else is refused with the reason, and the
 /// slot stays as it was.
-fn set_custom_dns(ctx: &mut Ctx, text: &str) {
+fn set_custom_dns(ctx: &mut Ctx, text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
         ctx.settings.custom_dns.clear();
-        ctx.log(Level::Ok, "Свой DNS убран.");
-        return;
+        let msg = "Свой DNS убран.".to_string();
+        ctx.log(Level::Ok, &msg);
+        return Ok(msg);
     }
     let found = match crate::resolvers::parse_custom_dns(text) {
         Ok(found) if !found.is_empty() => found,
-        Ok(_) => return,
+        Ok(_) => return Ok(String::new()),
         Err(e) => {
-            ctx.log(
-                Level::Err,
+            let msg = if e.contains("не поддерживается") {
+                e
+            } else {
                 format!(
-                    "{} Принимаются IPv4-адрес (77.88.8.8), DoH (https://dns.example.com/dns-query)                      и DoT (tls://dns.example.com), через пробел.",
+                    "{} Принимаются IPv4-адрес (77.88.8.8), DoH (https://dns.example.com/dns-query) и DoT (tls://dns.example.com), через пробел.",
                     e
-                ),
-            );
-            return;
+                )
+            };
+            ctx.log(Level::Err, &msg);
+            return Err(msg);
         }
     };
     ctx.settings.custom_dns = found.iter().map(|s| s.text()).collect::<Vec<_>>().join(" ");
@@ -2658,6 +2677,7 @@ fn set_custom_dns(ctx: &mut Ctx, text: &str) {
             ctx.settings.custom_dns
         ),
     );
+    Ok(format!("Сохранено: {}", ctx.settings.custom_dns))
 }
 
 fn proxy_saved(ctx: &Ctx, cap: Cap, result: Result<(), String>) {
@@ -3066,5 +3086,49 @@ mod tests {
             dns_state(true, true, true, Some(VpnSeen::CarryingClient), true, true),
             State::On
         );
+    }
+
+    #[test]
+    fn set_custom_dns_saves_valid_servers_and_keeps_prior_on_error() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut settings = Settings::default();
+        settings.disabled_providers.push(crate::resolvers::CUSTOM_NAME.into());
+        let mut ctx = Ctx {
+            settings,
+            events: tx,
+            wake: Box::new(|| {}),
+            proxy_var_carried: None,
+            proxy_var_retryable: false,
+            patched_seen: HashMap::new(),
+            vpn: None,
+            relay_egress: None,
+            last: None,
+            dns_probe: (false, false),
+            carrier_set_proxy: false,
+        };
+
+        let ok = set_custom_dns(&mut ctx, "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net")
+            .expect("valid servers should save");
+        assert!(ok.contains("1.1.1.1"));
+        assert_eq!(
+            ctx.settings.custom_dns,
+            "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net"
+        );
+        assert!(!ctx
+            .settings
+            .disabled_providers
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(crate::resolvers::CUSTOM_NAME)));
+
+        let err = set_custom_dns(&mut ctx, "not-a-server").expect_err("invalid input should fail");
+        assert!(!err.is_empty());
+        assert_eq!(
+            ctx.settings.custom_dns,
+            "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net"
+        );
+
+        let cleared = set_custom_dns(&mut ctx, "   ").expect("empty input should clear");
+        assert!(cleared.contains("убран"));
+        assert!(ctx.settings.custom_dns.is_empty());
     }
 }

@@ -71,6 +71,7 @@ pub(super) struct ViewState {
     focus_setup: bool,
     saving_proxy: Option<Cap>,
     proxy_saved: Option<(Cap, Result<(), String>)>,
+    custom_dns_saved: Option<Result<String, String>>,
     free_cmd_copied: bool,
     free_manual_activate: bool,
     free_last_auto_key: Option<String>,
@@ -136,6 +137,10 @@ impl ViewState {
             self.open(Page::Overview);
         }
         self.proxy_saved = Some((cap, result));
+    }
+
+    pub(super) fn custom_dns_saved(&mut self, result: Result<String, String>) {
+        self.custom_dns_saved = Some(result);
     }
 }
 
@@ -2532,11 +2537,22 @@ fn custom_dns_field(app: &mut App, ui: &mut egui::Ui) {
         ).labelled_by(label.id).on_hover_text(
             "Несколько адресов можно разделить пробелами. Примеры: 77.88.8.8, https://dns.example.com/dns-query, tls://dns.example.com.",
         );
+        if response.changed() {
+            app.main_view.custom_dns_saved = None;
+        }
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if widgets::command(ui, widgets::CHECK, "Сохранить", false, enabled).clicked() || (enabled && enter) {
+            app.main_view.custom_dns_saved = None;
             app.worker.send(Cmd::SetCustomDns(app.custom_dns_input.clone()));
         }
     });
+    if let Some(result) = &app.main_view.custom_dns_saved {
+        let (text, ink) = match result {
+            Ok(msg) => (msg.as_str(), colors.ok),
+            Err(err) => (err.as_str(), colors.bad),
+        };
+        ui.label(egui::RichText::new(text).size(12.5).color(ink));
+    }
 }
 
 fn cap_row(app: &mut App, ui: &mut egui::Ui, cap: Cap) {

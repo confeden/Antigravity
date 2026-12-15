@@ -31,7 +31,7 @@ pub fn shortcut_helper() -> PathBuf {
 // Only opt in an uncustomized target and keep the link's icon and other metadata.
 const SHORTCUT_SCRIPT: &str = r#"
 function Get-LauncherDigest($file) {
-    $stream = [IO.File]::OpenRead($file)
+    $stream = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     $sha = [Security.Cryptography.SHA256]::Create()
     try { [Convert]::ToBase64String($sha.ComputeHash($stream)) }
     finally { $stream.Dispose(); $sha.Dispose() }
@@ -83,6 +83,10 @@ pub fn restore_shortcut() -> Result<(), String> {
 }
 
 fn configure_shortcut(enable: bool) -> Result<(), String> {
+    static SHORTCUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SHORTCUT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let quote = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let enable = if enable { "$true" } else { "$false" };
     let script = format!(
@@ -877,5 +881,11 @@ if ($link.TargetPath -ne $app -or $link.Arguments -or $link.WorkingDirectory -ne
         release.join().unwrap();
         assert!(!wait_for_transition_lock_at(&lock_path, Duration::from_secs(1)));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shortcut_script_reads_helper_with_shared_access() {
+        assert!(SHORTCUT_SCRIPT.contains("[IO.FileShare]::ReadWrite"));
+        assert!(!SHORTCUT_SCRIPT.contains("OpenRead"));
     }
 }

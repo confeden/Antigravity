@@ -2177,6 +2177,19 @@ struct PolicyState {
     browser_programs: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     allow_plugin_direct: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    relay_app_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WfpBlockDiagnosis {
+    StaleAppId,
+    LegacyPolicyOnPort,
+    None,
+}
+
+fn current_relay_app_id() -> Option<String> {
+    crate::paid_firewall::app_id_string(&crate::background::installed_exe()).ok()
 }
 
 fn current_claude_deployments() -> Vec<String> {
@@ -2222,7 +2235,7 @@ impl PolicyState {
     }
 
     fn verify(&self, apps: &[PaidApp]) -> Result<(), String> {
-        self.verify_with_claude(apps, current_claude_deployments)
+        self.verify_with(apps, current_claude_deployments, current_relay_app_id)
     }
 
     fn verify_with_claude(
@@ -2230,8 +2243,20 @@ impl PolicyState {
         apps: &[PaidApp],
         claude_now: impl FnOnce() -> Vec<String>,
     ) -> Result<(), String> {
+        self.verify_with(apps, claude_now, current_relay_app_id)
+    }
+
+    fn verify_with(
+        &self,
+        apps: &[PaidApp],
+        claude_now: impl FnOnce() -> Vec<String>,
+        relay_app_id_now: impl FnOnce() -> Option<String>,
+    ) -> Result<(), String> {
         if !self.matches_route(apps) {
             return Err("Состояние защиты PAID не совпадает с выбранными приложениями и портом.".into());
+        }
+        if !self.relay_app_id_matches(relay_app_id_now().as_deref()) {
+            return Err("Изменился системный путь службы обхода (номер тома Windows). Обновите защиту PAID.".into());
         }
         if apps.contains(&PaidApp::ChatGptDesktop) {
             self.verified_chatgpt_packages()?;
@@ -2240,6 +2265,20 @@ impl PolicyState {
             return Err("Установки Claude Desktop изменились. Обновите защиту PAID.".into());
         }
         self.verify_browser_programs(apps)
+    }
+
+    fn relay_app_id_matches(&self, current: Option<&str>) -> bool {
+        self.relay_app_id.is_empty()
+            || current.is_some_and(|now| self.relay_app_id.eq_ignore_ascii_case(now))
+    }
+
+    fn reserves_port(&self, port: u16, free_port: u16) -> bool {
+        self.port == port
+            || (port == free_port
+                && self
+                    .apps
+                    .iter()
+                    .any(|id| id == PaidApp::AntigravityDesktop.id()))
     }
 
     fn verify_browser_programs(&self, apps: &[PaidApp]) -> Result<(), String> {
@@ -2272,6 +2311,45 @@ pub fn protected_paid_port() -> Option<u16> {
     PolicyState::current()
         .map(|state| state.port)
         .filter(|port| crate::proxy::is_paid_port(*port))
+}
+
+pub(crate) fn wfp_listener_app_id_stale() -> bool {
+    PolicyState::current()
+        .is_some_and(|policy| !policy.relay_app_id_matches(current_relay_app_id().as_deref()))
+}
+
+fn diagnose_wfp_listener_block_with(
+    policy: Option<&PolicyState>,
+    port: u16,
+    free_port: u16,
+    current_app_id: Option<&str>,
+) -> WfpBlockDiagnosis {
+    let Some(policy) = policy else {
+        return WfpBlockDiagnosis::None;
+    };
+    if !policy.reserves_port(port, free_port) {
+        return WfpBlockDiagnosis::None;
+    }
+    if !policy.relay_app_id.is_empty() {
+        if !policy.relay_app_id_matches(current_app_id) {
+            WfpBlockDiagnosis::StaleAppId
+        } else {
+            WfpBlockDiagnosis::None
+        }
+    } else {
+        WfpBlockDiagnosis::LegacyPolicyOnPort
+    }
+}
+
+pub(crate) fn diagnose_wfp_listener_block(port: u16) -> WfpBlockDiagnosis {
+    let policy = PolicyState::current();
+    let current = current_relay_app_id();
+    diagnose_wfp_listener_block_with(
+        policy.as_ref(),
+        port,
+        crate::proxy::port(),
+        current.as_deref(),
+    )
 }
 
 pub fn kill_switch_configured(apps: &[PaidApp]) -> bool {
@@ -2642,6 +2720,8 @@ impl StrictTargets {
         } else {
             Vec::new()
         };
+        let relay_app_id =
+            crate::paid_firewall::app_id_string(&crate::background::installed_exe())?;
         let state = PolicyState {
             schema: POLICY_SCHEMA,
             port,
@@ -2653,6 +2733,7 @@ impl StrictTargets {
             claude_deployments,
             browser_programs: Vec::new(),
             allow_plugin_direct: false,
+            relay_app_id,
         };
         state.verify(apps)?;
         let state = serde_json::to_string(&state).map_err(|error| error.to_string())?;
@@ -2802,6 +2883,42 @@ fn ensure_antigravity_patched_in(
     ensure_antigravity_patched_with(apps, installs, true)
 }
 
+fn install_needs_paid_patch(inst: &Path) -> bool {
+    crate::patch_binary::inspect_install(inst)
+        .files
+        .iter()
+        .any(|(_, state)| *state == crate::patch_binary::FileState::Unpatched)
+}
+
+fn should_relaunch_paid_process(env_matches_port: bool, install_unpatched: bool) -> bool {
+    !env_matches_port || install_unpatched
+}
+
+fn auto_restart_due(
+    last: &mut HashMap<PathBuf, std::time::Instant>,
+    inst: &Path,
+    now: std::time::Instant,
+    cooldown: Duration,
+) -> bool {
+    if let Some(prev) = last.get(inst) {
+        if now.saturating_duration_since(*prev) < cooldown {
+            return false;
+        }
+    }
+    last.insert(inst.to_path_buf(), now);
+    true
+}
+
+fn auto_restart_cooldown_ok(inst: &Path) -> bool {
+    static LAST_AUTO_RESTART: std::sync::Mutex<Option<HashMap<PathBuf, std::time::Instant>>> =
+        std::sync::Mutex::new(None);
+    let Ok(mut guard) = LAST_AUTO_RESTART.lock() else {
+        return false;
+    };
+    let map = guard.get_or_insert_with(HashMap::new);
+    auto_restart_due(map, inst, std::time::Instant::now(), Duration::from_secs(60))
+}
+
 fn ensure_antigravity_patched_with(
     apps: &[PaidApp],
     installs: &[PathBuf],
@@ -2823,6 +2940,16 @@ fn ensure_antigravity_patched_with(
                 .iter()
                 .any(|(_, state)| *state == crate::patch_binary::FileState::Unpatched);
             if unpatched {
+                if !kill_locked
+                    && before.files.iter().any(|(bin, state)| {
+                        *state == crate::patch_binary::FileState::Unpatched
+                            && crate::patch_binary::is_image_locked(bin)
+                    })
+                {
+                    return Err(format!(
+                        "Не удалось автоматически пропатчить {label} перед включением PAID (файл занят запущенным процессом). Закройте {label} и повторите попытку."
+                    ));
+                }
                 let msg = format!(
                     "{label}: найден непропатченный компонент ({}), применяю патч перед PAID",
                     inst.display()
@@ -2859,6 +2986,9 @@ fn ensure_antigravity_patched_with(
                         crate::dns_forwarder::log_proxy(&format!(
                             "{label}: отложено обновление прокси-патча для {} ({err})",
                             bin.display()
+                        ));
+                        return Err(format!(
+                            "Не удалось обновить прокси-патч {label} ({err}). Закройте {label} и повторите попытку."
                         ));
                     }
                 }
@@ -2982,8 +3112,30 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
 
     let was_ag = previous.iter().any(|&app| is_windows_antigravity(app));
     let want_ag = desired.iter().any(|&app| is_windows_antigravity(app));
+    let mut refreshed_wfp_listener = false;
+    if next.is_some() {
+        if let Some(existing) = policy.as_ref() {
+            let installed = crate::background::installed_exe();
+            if installed.is_file()
+                && (wfp_listener_app_id_stale() || verify_paid_listener(existing.port).is_err())
+            {
+                let mut ports = vec![existing.port];
+                let free_port = crate::proxy::port();
+                if free_port != existing.port {
+                    ports.push(free_port);
+                }
+                if crate::paid_firewall::refresh_listener_owners(&installed, &ports)? {
+                    crate::dns_forwarder::log_proxy(
+                        "обновлены устаревшие правила WFP для службы обхода (сменился том Windows)",
+                    );
+                    refreshed_wfp_listener = true;
+                }
+            }
+        }
+    }
     if !desired.is_empty()
-        && (crate::background::relay_is_outdated()
+        && (refreshed_wfp_listener
+            || crate::background::relay_is_outdated()
             || (!was_ag && want_ag)
             || verify_paid_listener(crate::proxy::paid_port()).is_err()
                 && !crate::background::is_running())
@@ -3136,6 +3288,16 @@ pub fn clean() -> Result<(), String> {
 /// Repairs local PAID state (env var, conflicting http.proxy, IDE bootstrap/hub, patches)
 /// without elevating or breaking running sessions. Returns short notes on what changed.
 pub fn repair_antigravity_paid_state() -> Result<Vec<String>, String> {
+    repair_antigravity_paid_state_with(false)
+}
+
+/// Repairs local PAID state and, if an active Antigravity 2.0 / IDE install is still
+/// running unpatched and locked after an auto-update, closes, patches, and relaunches it.
+pub fn recover_antigravity_paid_after_10013() -> Result<Vec<String>, String> {
+    repair_antigravity_paid_state_with(true)
+}
+
+fn repair_antigravity_paid_state_with(allow_restart: bool) -> Result<Vec<String>, String> {
     if !crate::paid::antigravity_enabled() {
         return Ok(Vec::new());
     }
@@ -3189,7 +3351,112 @@ pub fn repair_antigravity_paid_state() -> Result<Vec<String>, String> {
     }
 
     let apps = crate::paid::active_apps();
-    let _ = ensure_antigravity_patched_mode(&apps, false);
+    if let Err(err) = ensure_antigravity_patched_mode(&apps, false) {
+        if !allow_restart {
+            notes.push(format!("патч отложен: {err}"));
+            return Ok(notes);
+        }
+        if crate::launch_guard::updater_busy(&crate::watchdog::updater_dirs()).unwrap_or(false) {
+            notes.push("обновление Antigravity ещё идёт — автоперезапуск для патча отложен".into());
+            return Ok(notes);
+        }
+        let mut installs = crate::discover_installs_fast();
+        installs.extend(crate::settings::manual_paths());
+        let mut handled_gui = false;
+        for (app, label) in [
+            (PaidApp::AntigravityDesktop, "Antigravity 2.0"),
+            (PaidApp::AntigravityIde, "Antigravity IDE"),
+        ] {
+            if !apps.contains(&app) {
+                continue;
+            }
+            for inst in installs.iter().filter(|path| crate::install_label(path) == label) {
+                if ensure_antigravity_patched_with(&[app], std::slice::from_ref(inst), false).is_ok() {
+                    continue;
+                }
+                handled_gui = true;
+                if !auto_restart_cooldown_ok(inst) {
+                    notes.push(format!(
+                        "{label}: автоперезапуск для патча на паузе ({})",
+                        inst.display()
+                    ));
+                    continue;
+                }
+                let exe = match app {
+                    PaidApp::AntigravityDesktop => {
+                        let p = inst.join("Antigravity.exe");
+                        p.is_file().then_some(p)
+                    }
+                    PaidApp::AntigravityIde => ["Antigravity IDE.exe", "Antigravity.exe"]
+                        .iter()
+                        .map(|n| inst.join(n))
+                        .find(|p| p.is_file()),
+                    _ => None,
+                };
+                let Some(exe) = exe else {
+                    notes.push(format!(
+                        "{label}: не найден исполняемый файл для перезапуска ({})",
+                        inst.display()
+                    ));
+                    continue;
+                };
+                crate::dns_forwarder::log_proxy(&format!(
+                    "{label}: закрываю после обновления, чтобы применить патч и вернуть PAID"
+                ));
+                crate::patch_binary::quit_app(&exe);
+                let targets = crate::patch_binary::binary_targets(inst);
+                let started = std::time::Instant::now();
+                let deadline = started + Duration::from_secs(8);
+                let mut killed_holders = false;
+                while std::time::Instant::now() < deadline {
+                    let still_open = crate::stale_env::running_processes_with_env()
+                        .into_iter()
+                        .any(|(_, _, p, _)| p.as_deref().is_some_and(|p| p.starts_with(inst)));
+                    let still_locked = targets
+                        .iter()
+                        .any(|b| crate::patch_binary::is_image_locked(b));
+                    if !still_open && !still_locked {
+                        break;
+                    }
+                    if !killed_holders && started.elapsed() >= Duration::from_secs(4) {
+                        killed_holders = true;
+                        for b in &targets {
+                            if crate::patch_binary::is_image_locked(b) {
+                                crate::patch_binary::kill_holder(b);
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let patch_res =
+                    ensure_antigravity_patched_with(&[app], std::slice::from_ref(inst), true);
+                if app == PaidApp::AntigravityIde {
+                    let _ = repair_bootstrap(inst);
+                }
+                let launch_res = crate::patch_binary::launch_app(&exe);
+                match patch_res {
+                    Ok(()) => notes.push(format!(
+                        "{label}: патч применён после обновления ({})",
+                        inst.display()
+                    )),
+                    Err(e) => notes.push(format!("{label}: не удалось применить патч: {e}")),
+                }
+                match launch_res {
+                    Ok(()) => notes.push(format!(
+                        "{label}: перезапущен для PAID ({})",
+                        exe.display()
+                    )),
+                    Err(e) => notes.push(format!(
+                        "{label}: не удалось запустить {}: {e}",
+                        exe.display()
+                    )),
+                }
+            }
+        }
+        if !handled_gui {
+            notes.push(format!("патч отложен: {err}"));
+        }
+    }
     Ok(notes)
 }
 
@@ -3221,8 +3488,16 @@ pub fn preflight_sync(live_paid_port: u16) -> Result<Vec<String>, String> {
     }
     let restart = paid_apps_needing_restart();
     if !restart.is_empty() {
+        let has_cli = restart
+            .iter()
+            .any(|name| matches!(*name, "Antigravity CLI" | "Claude Code" | "Codex CLI"));
+        let suffix = if has_cli {
+            " (для CLI закройте все окна терминала и откройте заново)"
+        } else {
+            ""
+        };
         notes.push(format!(
-            "процессы без параметров PAID требуют перезапуска: {}",
+            "процессы без параметров PAID требуют перезапуска: {}{suffix}",
             restart.join(", ")
         ));
     }
@@ -3250,15 +3525,14 @@ pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>),
 
     let mut targets_to_relaunch: Vec<(PaidApp, PathBuf)> = Vec::new();
     let mut seen_paths: Vec<PathBuf> = Vec::new();
+    let mut unpatched_by_root: HashMap<PathBuf, bool> = HashMap::new();
     let procs = crate::stale_env::running_processes_with_env();
     for (_, image, path_opt, block) in &procs {
         let Some(path) = path_opt.as_deref() else {
             continue;
         };
         let ag_proxy = crate::stale_env::block_var_value(block, crate::endpoint::PROXY_ENV_VAR);
-        if env_points_to_port(ag_proxy.as_deref(), port) {
-            continue;
-        }
+        let env_matches_port = env_points_to_port(ag_proxy.as_deref(), port);
         let is_ide_proc = ide_active
             && (image.eq_ignore_ascii_case("Antigravity IDE.exe")
                 || ide_exes
@@ -3275,6 +3549,13 @@ pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>),
             } else {
                 continue;
             };
+            let root = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let install_unpatched = *unpatched_by_root
+                .entry(root.clone())
+                .or_insert_with(|| install_needs_paid_patch(&root));
+            if !should_relaunch_paid_process(env_matches_port, install_unpatched) {
+                continue;
+            }
             if !seen_paths.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(exe.as_os_str())) {
                 seen_paths.push(exe.clone());
                 targets_to_relaunch.push((PaidApp::AntigravityIde, exe));
@@ -3290,6 +3571,13 @@ pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>),
                 Some(path.to_path_buf())
             };
             if let Some(exe) = exe {
+                let root = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
+                let install_unpatched = *unpatched_by_root
+                    .entry(root.clone())
+                    .or_insert_with(|| install_needs_paid_patch(&root));
+                if !should_relaunch_paid_process(env_matches_port, install_unpatched) {
+                    continue;
+                }
                 if !seen_paths.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(exe.as_os_str())) {
                     seen_paths.push(exe.clone());
                     targets_to_relaunch.push((PaidApp::AntigravityDesktop, exe));
@@ -4097,6 +4385,7 @@ public static class Program {{
             claude_deployments: Vec::new(),
             browser_programs: Vec::new(),
             allow_plugin_direct: false,
+            relay_app_id: String::new(),
         };
         assert!(!legacy_policy.covers(&[PaidApp::CodexCli]));
         let schema3_policy = PolicyState {
@@ -4116,6 +4405,72 @@ public static class Program {{
             ..relaxed_policy
         };
         assert!(current_policy.covers(&[PaidApp::CodexCli]));
+    }
+
+    #[test]
+    fn relay_app_id_mismatch_is_detected_and_diagnoses_10013() {
+        let mut policy = PolicyState {
+            schema: POLICY_SCHEMA,
+            port: 53130,
+            apps: vec!["antigravity-desktop".into(), "codex-cli".into()],
+            ide_port: None,
+            package_families: Vec::new(),
+            chatgpt_packages: Vec::new(),
+            chatgpt_receipt: String::new(),
+            claude_deployments: Vec::new(),
+            browser_programs: Vec::new(),
+            allow_plugin_direct: false,
+            relay_app_id: String::new(),
+        };
+        let apps = [PaidApp::AntigravityDesktop, PaidApp::CodexCli];
+        let vol3 = r"\device\harddiskvolume3\programdata\agunlocker\ag_dns.exe";
+        let vol4 = r"\device\harddiskvolume4\programdata\agunlocker\ag_dns.exe";
+
+        assert!(policy.relay_app_id_matches(Some(vol3)));
+        assert_eq!(
+            diagnose_wfp_listener_block_with(Some(&policy), 53130, 53129, Some(vol3)),
+            WfpBlockDiagnosis::LegacyPolicyOnPort
+        );
+        assert_eq!(
+            diagnose_wfp_listener_block_with(Some(&policy), 53129, 53129, Some(vol3)),
+            WfpBlockDiagnosis::LegacyPolicyOnPort
+        );
+        assert_eq!(
+            diagnose_wfp_listener_block_with(Some(&policy), 53128, 53129, Some(vol3)),
+            WfpBlockDiagnosis::None
+        );
+
+        policy.relay_app_id = vol4.into();
+        assert!(policy.relay_app_id_matches(Some(
+            r"\Device\HarddiskVolume4\ProgramData\AGUnlocker\ag_dns.exe"
+        )));
+        assert!(!policy.relay_app_id_matches(Some(vol3)));
+        assert!(!policy.relay_app_id_matches(None));
+
+        assert_eq!(
+            diagnose_wfp_listener_block_with(Some(&policy), 53130, 53129, Some(vol4)),
+            WfpBlockDiagnosis::None
+        );
+        assert_eq!(
+            diagnose_wfp_listener_block_with(Some(&policy), 53130, 53129, Some(vol3)),
+            WfpBlockDiagnosis::StaleAppId
+        );
+        assert_eq!(
+            diagnose_wfp_listener_block_with(Some(&policy), 53129, 53129, Some(vol3)),
+            WfpBlockDiagnosis::StaleAppId
+        );
+        assert_eq!(
+            diagnose_wfp_listener_block_with(None, 53130, 53129, Some(vol3)),
+            WfpBlockDiagnosis::None
+        );
+
+        assert!(policy
+            .verify_with(&apps, Vec::new, || Some(vol4.into()))
+            .is_ok());
+        let err = policy
+            .verify_with(&apps, Vec::new, || Some(vol3.into()))
+            .unwrap_err();
+        assert!(err.contains("номер тома Windows"), "{err}");
     }
 
     #[test]
@@ -4655,6 +5010,40 @@ public static class Program {{
         .unwrap();
         assert!(!gemini_asar_has_current_bootstrap(&asar));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_relaunch_paid_process_covers_unpatched_install_even_when_env_matches() {
+        assert!(!should_relaunch_paid_process(true, false));
+        assert!(should_relaunch_paid_process(true, true));
+        assert!(should_relaunch_paid_process(false, false));
+        assert!(should_relaunch_paid_process(false, true));
+    }
+
+    #[test]
+    fn auto_restart_due_enforces_per_install_cooldown() {
+        let mut last = HashMap::new();
+        let inst = Path::new(r"C:\Apps\Antigravity");
+        let t0 = std::time::Instant::now();
+        let cooldown = Duration::from_secs(60);
+        assert!(auto_restart_due(&mut last, inst, t0, cooldown));
+        assert!(!auto_restart_due(&mut last, inst, t0 + Duration::from_secs(30), cooldown));
+        assert!(auto_restart_due(&mut last, inst, t0 + Duration::from_secs(60), cooldown));
+    }
+
+    #[test]
+    fn ensure_antigravity_patched_with_no_kill_patches_unlocked_cli_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "unlocker-paid-nokill-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let agy = dir.join("agy.exe");
+        fs::write(&agy, b"padding..ineligible..https_proxy..HTTPS_PROXY..padding").unwrap();
+        ensure_antigravity_patched_with(&[PaidApp::AntigravityCli], &[dir.clone()], false).unwrap();
+        assert!(!install_needs_paid_patch(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 }

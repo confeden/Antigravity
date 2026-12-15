@@ -11,7 +11,7 @@ use crate::utils::{bounded_output, no_window, powershell};
 
 // NRPT-based selective DNS routing. Only the exact hostnames that Antigravity
 // actually talks to AND that the upstream resolver actually proxies are routed
-// to xbox-dns.ru; everything else stays on the system default resolver.
+// to the local relay; everything else stays on the system default resolver.
 //
 // The namespaces below were verified against the resolver: each one answers
 // with a proxy address instead of the real Google address. Hosts that the
@@ -278,7 +278,6 @@ pub fn remove_dns_nrpt_checked() -> Result<(), String> {
         Some(out) => errors.push(String::from_utf8_lossy(&out.stderr).trim().to_string()),
         None => errors.push("DNS cleanup timed out".into()),
     }
-    if let Err(e) = egress::remove_legacy_routes_checked() { errors.push(e); }
     invalidate_cache();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
@@ -288,7 +287,6 @@ pub fn remove_dns_nrpt() {
     restore_ipv4_precedence();
     // The pinned addresses only exist to serve these rules, so they go together.
     hosts_pin::remove_entries().ok();
-    egress::remove_legacy_routes();
 
     let cmd = format!(
         "$tags=@({}); Get-DnsClientNrptRule -ErrorAction SilentlyContinue | \
@@ -367,7 +365,7 @@ pub fn is_nrpt_applied() -> bool {
 /// this name**. A provider that returns the genuine Google address here is not
 /// a harmless fallback: Windows will occasionally prefer its fast genuine answer
 /// over the relay's and cache it for minutes, and the region error comes back
-/// (measured: xbox-dns leaked genuine for `daily-cloudcode-pa` ~1 query in 8).
+/// (measured: passthrough providers leaked genuine for `daily-cloudcode-pa` ~1 query in 8).
 ///
 /// When nobody substitutes the name (`antigravity-unleash` is genuine
 /// everywhere; `cloudcode-pa` is no longer proxied by anyone), genuine is the
@@ -608,8 +606,8 @@ pub fn setup_dns_nrpt() -> Result<DnsOutcome, String> {
     let taken_over = take_over_conflicting_rules(&namespaces);
 
     // Each name gets its own rule with its own nameserver list, because which
-    // providers substitute a name differs per name (only geohide proxies
-    // `daily-cloudcode-pa`; xbox-dns and comss return genuine Google for it).
+    // providers substitute a name differs per name (some providers return
+    // genuine Google for `daily-cloudcode-pa`).
     // The probe leaves through the ISP interface so a tunnel does not hide the
     // substitution.
     let probe_if = egress.as_ref().map(|e| e.if_index).unwrap_or(0);
@@ -966,7 +964,7 @@ mod tests {
         );
         assert!(servers.iter().any(|s| s == geohide));
         // The genuine-returning providers must NOT be in this name's fallback.
-        for other in ["111.88.96.50", "83.220.169.155"] {
+        for other in ["198.51.100.50", "83.220.169.155"] {
             assert!(
                 !servers.iter().any(|s| s == other),
                 "a non-substituting provider leaked into the fallback: {:?}",

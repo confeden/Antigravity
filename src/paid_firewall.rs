@@ -367,6 +367,22 @@ impl Engine {
         action: FWP_ACTION_TYPE,
         key: GUID,
     ) -> Result<(), String> {
+        let acl = self
+            .generation
+            .as_ref()
+            .map_or(null_mut(), |batch| batch.reader_acl.0);
+        self.add_filter_with_acl(self.sublayer, layer, conditions, action, key, acl)
+    }
+
+    fn add_filter_with_acl(
+        &self,
+        sublayer: GUID,
+        layer: GUID,
+        conditions: &mut [FWPM_FILTER_CONDITION0],
+        action: FWP_ACTION_TYPE,
+        key: GUID,
+        acl: *mut c_void,
+    ) -> Result<(), String> {
         let name: Vec<u16> = "AI Unlocker PAID".encode_utf16().chain([0]).collect();
         let filter = FWPM_FILTER0 {
             filterKey: key,
@@ -384,7 +400,7 @@ impl Engine {
                 0
             },
             layerKey: layer,
-            subLayerKey: self.sublayer,
+            subLayerKey: sublayer,
             numFilterConditions: conditions.len() as u32,
             filterCondition: conditions.as_mut_ptr(),
             // Listen exceptions are soft permits at a higher weight in this
@@ -403,10 +419,6 @@ impl Engine {
             },
             ..Default::default()
         };
-        let acl = self
-            .generation
-            .as_ref()
-            .map_or(null_mut(), |batch| batch.reader_acl.0);
         let status = unsafe { FwpmFilterAdd0(self.session.0, &filter, acl, null_mut()) };
         if status == FWP_E_ALREADY_EXISTS as u32 && guid_value(&key) == guid_value(&CHATGPT_OWNER) {
             return Err(
@@ -741,6 +753,28 @@ fn free<T>(data: *mut T) {
     }
 }
 
+fn decode_app_id_blob(blob: *const FWP_BYTE_BLOB) -> Option<String> {
+    if blob.is_null() {
+        return None;
+    }
+    let blob = unsafe { &*blob };
+    if blob.data.is_null() || blob.size < 2 || blob.size % 2 != 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(blob.data, blob.size as usize) };
+    let mut units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    if units.is_empty() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&units).to_ascii_lowercase())
+}
+
 struct AppId(*mut FWP_BYTE_BLOB);
 
 impl AppId {
@@ -754,6 +788,10 @@ impl AppId {
         Ok(Self(blob))
     }
 
+    fn to_string_lossy(&self) -> Option<String> {
+        decode_app_id_blob(self.0)
+    }
+
     fn condition(&self, match_type: FWP_MATCH_TYPE) -> FWPM_FILTER_CONDITION0 {
         condition(
             FWPM_CONDITION_ALE_APP_ID,
@@ -762,6 +800,12 @@ impl AppId {
             FWP_CONDITION_VALUE0_0 { byteBlob: self.0 },
         )
     }
+}
+
+pub(super) fn app_id_string(path: &Path) -> Result<String, String> {
+    AppId::from_path(path)?
+        .to_string_lossy()
+        .ok_or_else(|| format!("Пустой или некорректный WFP App ID для {}", path.display()))
 }
 
 impl Drop for AppId {
@@ -1043,6 +1087,14 @@ fn prove_family_filter(
     Ok(services)
 }
 
+fn format_chatgpt_service_sid_error(stderr: &str) -> String {
+    if stderr.contains("has no supported LocalSystem service SID") {
+        "Служба ChatGPT Desktop настроена нестандартно и не поддерживается. Сначала перезагрузите ПК и попробуйте включить PAID снова (если ошибка повторится — переустановите ChatGPT Desktop).".into()
+    } else {
+        "Не удалось определить SID службы ChatGPT Desktop — служба не синхронизирована с Windows (обычно после обновления или удаления ChatGPT Desktop). Сначала перезагрузите ПК и попробуйте включить PAID снова.".into()
+    }
+}
+
 /// Service SIDs of `CodexSandboxService.<package name>` without a package
 /// probe. Same checks as the probe script: LocalSystem with a service SID.
 fn chatgpt_service_sids(families: &[&str]) -> Result<Vec<String>, String> {
@@ -1056,26 +1108,45 @@ fn chatgpt_service_sids(families: &[&str]) -> Result<Vec<String>, String> {
         .join(",");
     let script = format!(
         r#"$ErrorActionPreference='Stop'
-foreach ($family in @({ps_families})) {{
-    $serviceName = 'CodexSandboxService.' + $family.Split('_')[0]
-    $serviceKey = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Services' $serviceName
-    if (Test-Path -LiteralPath $serviceKey) {{
-        $service = Get-ItemProperty -LiteralPath $serviceKey
-        if ($service.ObjectName -ne 'LocalSystem' -or $service.ServiceSidType -notin @(1, 3)) {{
-            throw "$serviceName has no supported LocalSystem service SID."
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+try {{
+    foreach ($family in @({ps_families})) {{
+        $serviceName = 'CodexSandboxService.' + $family.Split('_')[0]
+        $serviceKey = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Services' $serviceName
+        if (Test-Path -LiteralPath $serviceKey) {{
+            $service = Get-ItemProperty -LiteralPath $serviceKey
+            if ($service.ObjectName -ne 'LocalSystem' -or $service.ServiceSidType -notin @(1, 3)) {{
+                throw "$serviceName has no supported LocalSystem service SID."
+            }}
+            try {{
+                $account = [Security.Principal.NTAccount]::new('NT SERVICE', $serviceName)
+                $sid = $account.Translate([Security.Principal.SecurityIdentifier]).Value
+            }} catch {{
+                $sha = [Security.Cryptography.SHA1CryptoServiceProvider]::new()
+                try {{
+                    $hash = $sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($serviceName.ToUpperInvariant()))
+                }} finally {{
+                    $sha.Dispose()
+                }}
+                $sid = 'S-1-5-80-' + ((0..4 | ForEach-Object {{ [BitConverter]::ToUInt32($hash, $_ * 4) }}) -join '-')
+            }}
+            Write-Output "service-sid=$sid"
         }}
-        $account = [Security.Principal.NTAccount]::new('NT SERVICE', $serviceName)
-        Write-Output ('service-sid=' + $account.Translate([Security.Principal.SecurityIdentifier]).Value)
     }}
+}} catch {{
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
 }}"#
     );
     let result = crate::utils::powershell_within(&script, std::time::Duration::from_secs(30))
-        .ok_or("Истекло время поиска службы ChatGPT Desktop.")?;
+        .ok_or("Истекло время поиска службы ChatGPT Desktop. Сначала перезагрузите ПК и попробуйте включить PAID снова.")?;
     if !result.status.success() {
-        return Err(format!(
-            "Не удалось определить SID службы ChatGPT Desktop: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stderr = stderr.trim();
+        crate::dns_forwarder::log_proxy(&format!(
+            "ChatGPT Desktop service SID lookup failed: {stderr}"
         ));
+        return Err(format_chatgpt_service_sid_error(stderr));
     }
     let mut sids: Vec<String> = String::from_utf8_lossy(&result.stdout)
         .lines()
@@ -1261,6 +1332,157 @@ pub(super) fn install(
     Ok(receipt)
 }
 
+pub(super) fn refresh_listener_owners(relay: &Path, ports: &[u16]) -> Result<bool, String> {
+    if ports.is_empty() {
+        return Ok(false);
+    }
+    let desired = AppId::from_path(relay)?;
+    let desired_id = desired
+        .to_string_lossy()
+        .ok_or_else(|| format!("Пустой или некорректный WFP App ID для {}", relay.display()))?;
+    let engine = Engine::open(SUBLAYER, true)?;
+    let sid = current_sid()?;
+    let guard_key = guard_sublayer(&sid);
+
+    let mut enumeration = null_mut();
+    check(
+        unsafe { FwpmFilterCreateEnumHandle0(engine.session.0, null(), &mut enumeration) },
+        "FwpmFilterCreateEnumHandle0",
+    )?;
+    let stale_result = collect_stale_listener_filters(
+        engine.session.0,
+        enumeration,
+        &guard_key,
+        ports,
+        &desired_id,
+    );
+    let close_result = check(
+        unsafe { FwpmFilterDestroyEnumHandle0(engine.session.0, enumeration) },
+        "FwpmFilterDestroyEnumHandle0",
+    );
+    let stale = stale_result?;
+    close_result?;
+    if stale.is_empty() {
+        return Ok(false);
+    }
+
+    let any_guard = stale.iter().any(|item| item.is_guard);
+    let guard_sd = if any_guard {
+        let acl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{FWPM_ACTRL_READ:x};;;{sid})");
+        Some(sddl(&acl)?.0)
+    } else {
+        None
+    };
+    let guard_acl = guard_sd.as_ref().map_or(null_mut(), |sd| sd.0);
+
+    engine.transaction(|| {
+        for item in &stale {
+            check(
+                unsafe { FwpmFilterDeleteByKey0(engine.session.0, &item.filter_key) },
+                "FwpmFilterDeleteByKey0",
+            )?;
+            let acl = if item.is_guard { guard_acl } else { null_mut() };
+            engine.add_filter_with_acl(
+                item.sublayer_key,
+                item.layer_key,
+                &mut [
+                    desired.condition(FWP_MATCH_EQUAL),
+                    port_condition(FWPM_CONDITION_IP_LOCAL_PORT, FWP_MATCH_EQUAL, item.port),
+                ],
+                FWP_ACTION_PERMIT,
+                item.filter_key,
+                acl,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+struct StaleListenerFilter {
+    filter_key: GUID,
+    sublayer_key: GUID,
+    layer_key: GUID,
+    port: u16,
+    is_guard: bool,
+}
+
+fn collect_stale_listener_filters(
+    session: HANDLE,
+    enumeration: HANDLE,
+    guard_key: &GUID,
+    ports: &[u16],
+    desired_id: &str,
+) -> Result<Vec<StaleListenerFilter>, String> {
+    let mut stale = Vec::new();
+    let sublayer_val = guid_value(&SUBLAYER);
+    let guard_val = guid_value(guard_key);
+    let v4_val = guid_value(&FWPM_LAYER_ALE_AUTH_LISTEN_V4);
+    let v6_val = guid_value(&FWPM_LAYER_ALE_AUTH_LISTEN_V6);
+    let port_field = guid_value(&FWPM_CONDITION_IP_LOCAL_PORT);
+    let app_field = guid_value(&FWPM_CONDITION_ALE_APP_ID);
+
+    loop {
+        let mut entries = null_mut();
+        let mut count = 0;
+        check(
+            unsafe { FwpmFilterEnum0(session, enumeration, 128, &mut entries, &mut count) },
+            "FwpmFilterEnum0",
+        )?;
+        for index in 0..count {
+            let entry = unsafe { &**entries.add(index as usize) };
+            let entry_sublayer = guid_value(&entry.subLayerKey);
+            let is_guard = entry_sublayer == guard_val;
+            if entry_sublayer != sublayer_val && !is_guard {
+                continue;
+            }
+            let entry_layer = guid_value(&entry.layerKey);
+            if entry_layer != v4_val && entry_layer != v6_val {
+                continue;
+            }
+            if entry.action.r#type != FWP_ACTION_PERMIT
+                || entry.numFilterConditions == 0
+                || entry.filterCondition.is_null()
+            {
+                continue;
+            }
+            let conds = unsafe {
+                std::slice::from_raw_parts(entry.filterCondition, entry.numFilterConditions as usize)
+            };
+            let matched_port = conds.iter().find_map(|c| {
+                (guid_value(&c.fieldKey) == port_field
+                    && c.matchType == FWP_MATCH_EQUAL
+                    && c.conditionValue.r#type == FWP_UINT16)
+                    .then(|| unsafe { c.conditionValue.Anonymous.uint16 })
+                    .filter(|p| ports.contains(p))
+            });
+            let Some(port) = matched_port else {
+                continue;
+            };
+            let app_id = conds.iter().find_map(|c| {
+                (guid_value(&c.fieldKey) == app_field
+                    && c.matchType == FWP_MATCH_EQUAL
+                    && c.conditionValue.r#type == FWP_BYTE_BLOB_TYPE)
+                    .then(|| decode_app_id_blob(unsafe { c.conditionValue.Anonymous.byteBlob }))
+                    .flatten()
+            });
+            if app_id.is_some_and(|existing| existing != desired_id) {
+                stale.push(StaleListenerFilter {
+                    filter_key: entry.filterKey,
+                    sublayer_key: entry.subLayerKey,
+                    layer_key: entry.layerKey,
+                    port,
+                    is_guard,
+                });
+            }
+        }
+        free(entries);
+        if count < 128 {
+            return Ok(stale);
+        }
+    }
+}
+
 pub(super) fn remove() -> Result<(), String> {
     let engine = Engine::open(SUBLAYER, true)?;
     let guard = engine.chatgpt_layer(&current_sid()?, false)?;
@@ -1383,6 +1605,60 @@ mod tests {
         let resolved = canonical_win32_exe(&exe).unwrap();
         assert!(resolved.is_file());
         assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn app_id_string_resolves_current_exe() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+        let app_id = app_id_string(&exe).unwrap();
+        assert!(app_id.starts_with(r"\device\"), "unexpected App ID: {app_id}");
+        assert!(!app_id.ends_with('\0'), "trailing NUL in App ID: {app_id}");
+        assert!(app_id.ends_with(&name), "expected {name} suffix in {app_id}");
+    }
+
+    #[test]
+    fn chatgpt_service_sid_error_recommends_reboot() {
+        for raw in [
+            "IdentityNotMappedException",
+            "",
+            "CodexSandboxService.OpenAI.Codex has no supported LocalSystem service SID.",
+        ] {
+            let msg = format_chatgpt_service_sid_error(raw);
+            assert!(msg.contains("перезагрузите ПК"), "{raw} => {msg}");
+            assert!(msg.contains("PAID"), "{raw} => {msg}");
+            assert!(!msg.contains("IdentityNotMappedException"), "{raw} => {msg}");
+            assert!(!msg.to_lowercase().contains("платный"), "{raw} => {msg}");
+        }
+    }
+
+    #[test]
+    fn chatgpt_service_sids_handles_missing_family() {
+        let sids = chatgpt_service_sids(&["AIUnlocker.NonExistent_0000000000000"]).unwrap();
+        assert!(sids.is_empty(), "expected no SIDs, got {sids:?}");
+    }
+
+    #[test]
+    fn service_sid_sha1_fallback_matches_windows() {
+        let script = r#"$serviceName = 'CodexSandboxService.OpenAI.Codex'
+$sha = [Security.Cryptography.SHA1CryptoServiceProvider]::new()
+try {
+    $hash = $sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($serviceName.ToUpperInvariant()))
+} finally {
+    $sha.Dispose()
+}
+Write-Output ('S-1-5-80-' + ((0..4 | ForEach-Object { [BitConverter]::ToUInt32($hash, $_ * 4) }) -join '-'))"#;
+        let out = crate::utils::powershell_within(script, std::time::Duration::from_secs(15))
+            .expect("powershell_within timed out");
+        assert!(
+            out.status.success(),
+            "powershell failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "S-1-5-80-962688170-1743086823-1891847376-3789296431-3491434164"
+        );
     }
 
     #[test]

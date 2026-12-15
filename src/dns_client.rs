@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 // resolver addresses at a metric nothing legal can beat, and its tunnel service
 // restores the route as fast as it is deleted. IP_UNICAST_IF names the outgoing
 // interface on the socket itself and skips the route lookup, which is why this
-// works while the tunnel is up. Measured: through the tunnel xbox-dns answers
-// 172.217.114.4 (genuine Google), through the ISP link 87.228.47.204 (proxy).
+// works while the tunnel is up. Measured: through the tunnel a geo-unblock
+// resolver answers genuine Google, while through the ISP link it answers with
+// its proxy address.
 //
 // Resolve-DnsName has no interface parameter, so the query is assembled by hand.
 // Only A records are needed - the answers are pinned into `hosts`, which is IPv4

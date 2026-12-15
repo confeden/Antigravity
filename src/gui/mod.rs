@@ -265,6 +265,7 @@ impl App {
                 }
                 Event::Busy(what) => self.busy = what,
                 Event::ProxySaved(cap, result) => self.main_view.proxy_saved(cap, result),
+                Event::CustomDnsSaved(result) => self.main_view.custom_dns_saved(result),
                 Event::PaidRestartNeeded(list) => {
                     if let Some(status) = &mut self.status {
                         status.paid_restart_needed = list;

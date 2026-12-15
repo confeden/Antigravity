@@ -99,10 +99,10 @@ impl Kind {
 }
 
 /// The order before anything has been measured. Own first; the owner's
-/// dedicated group server (Group) next; then the authenticated CONNECT relay
-/// (relay.xbox-dns.ru) which has dedicated permitted-region egress and zero
-/// region-400s; then built-in foreign exits; the user's VPN next; and direct
-/// DNS substitution last as fallback when proxy routes are not usable.
+/// dedicated group server (Group) next; then the optional authenticated CONNECT
+/// relay (when enabled in private builds); then built-in foreign exits; the
+/// user's VPN next; and direct DNS substitution last as fallback when proxy
+/// routes are not usable.
 ///
 /// Every OS has the direct route: on Linux/macOS the proxy resolves the gate
 /// hosts through the provider pool itself and dials only a substituted address

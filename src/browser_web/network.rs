@@ -20,6 +20,68 @@ pub(super) enum SystemProxy {
     Unknown,
 }
 
+fn is_valid_wpad_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || url.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let valid_port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0);
+    if let Some(inside) = authority.strip_prefix('[') {
+        let Some((host, tail)) = inside.split_once(']') else {
+            return false;
+        };
+        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port);
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p.contains(':') || !valid_port(p) {
+            return false;
+        }
+    }
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+unsafe fn read_wide_bounded(ptr: *const u16, max_len: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut units = Vec::new();
+    for i in 0..max_len {
+        // SAFETY: caller guarantees `ptr` points to a NUL-terminated UTF-16 buffer.
+        let ch = unsafe { *ptr.add(i) };
+        if ch == 0 {
+            return String::from_utf16(&units).ok();
+        }
+        units.push(ch);
+    }
+    None
+}
+
 /// Chrome's PAC API replaces a profile setting. Only layer it over a confirmed
 /// direct connection. Windows enables auto-detection by default even when no
 /// WPAD server exists, so check the result, not just the checkbox.
@@ -64,13 +126,21 @@ impl ProxyCheck {
         let mut url = ptr::null_mut();
         let flags = http::WINHTTP_AUTO_DETECT_TYPE_DHCP | http::WINHTTP_AUTO_DETECT_TYPE_DNS_A;
         // SAFETY: the output is a WinHTTP-allocated, NUL-terminated URL. We
-        // only test for presence and release it without downloading a PAC.
+        // validate its syntax and release it without downloading or logging it.
         let result = unsafe {
             if http::WinHttpDetectAutoProxyConfigUrl(flags, &mut url) != 0 {
-                if !url.is_null() {
+                if url.is_null() {
+                    Direct
+                } else {
+                    let valid = read_wide_bounded(url, 4096)
+                        .is_some_and(|s| is_valid_wpad_url(&s));
                     GlobalFree(url.cast());
+                    if valid {
+                        Configured
+                    } else {
+                        Direct
+                    }
                 }
-                Configured
             } else if GetLastError() == http::ERROR_WINHTTP_AUTODETECTION_FAILED {
                 Direct
             } else {
@@ -190,6 +260,39 @@ pub(super) fn browser_link(browser: Browser, remote: IpAddr) -> Option<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validates_wpad_urls_and_rejects_dhcp_option_252_stubs() {
+        for valid in [
+            "http://wpad/wpad.dat",
+            "http://wpad.corp.local/wpad.dat",
+            "HTTP://192.168.1.1:8080/proxy.pac",
+            "https://proxy.example.com/wpad.dat?id=1",
+            "http://[::1]:8080/wpad.dat",
+        ] {
+            assert!(is_valid_wpad_url(valid), "expected valid: {valid:?}");
+        }
+        for invalid in [
+            "",
+            "\n",
+            "\n000",
+            "\r\n",
+            "   ",
+            "000",
+            "wpad.dat",
+            "http://",
+            "https://",
+            "http:///wpad.dat",
+            "http://\n000/wpad.dat",
+            "http://bad host/wpad.dat",
+            "http://wpad:0/wpad.dat",
+            "http://wpad:99999/wpad.dat",
+            "ftp://wpad/wpad.dat",
+            "file:///C:/wpad.dat",
+        ] {
+            assert!(!is_valid_wpad_url(invalid), "expected invalid: {invalid:?}");
+        }
+    }
+
     #[test]
     fn loopback_is_never_a_browser_vpn() {
         for addr in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0"] {

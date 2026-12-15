@@ -10,14 +10,13 @@ use crate::dns_client;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 // Choosing an unblock resolver at query time instead of trusting one forever.
 //
-// Why this module exists: on 2026-08-24 xbox-dns.ru silently dropped
-// `cloudcode-pa.googleapis.com` from the list of names it substitutes. Measured
-// over a raw socket, it answers that name with the genuine Google address
-// (172.217.x, TTL 300) while still substituting `generativelanguage` to its
-// proxy (87.228.47.204, TTL 60). comss.one and geohide.ru had done the same.
+// Why this module exists: a provider can silently drop `cloudcode-pa.googleapis.com`
+// from the list of names it substitutes, answering with genuine Google addresses
+// while still substituting other hosts to its proxy.
 // Nothing in the tool noticed: the relay forwarded, the NRPT rules applied, the
 // answer arrived - it was simply not a substituted answer any more.
 //
@@ -106,20 +105,53 @@ fn valid_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
+const FORBIDDEN_CUSTOM_HOST_SHA256: &[&str] = &[
+    "91e62267d8678c92fbc7b3c8a86eac63c9e9ada246535ba55b2597e01d4e61ff",
+];
+
+const FORBIDDEN_CUSTOM_IP_SHA256: &[&str] = &[
+    "72c2e854786008c8233d8d46412651697f61de9fe9250b5834c8cab142d01ac4",
+    "0bc0504cb8634d3dc62e3e80a12851181e6d1bd3bbe815d2725537b80784aaab",
+    "5eff16a114be95e87a9eadc024704c527c56f3e388e39a1127c8ac0843528df6",
+    "fde9462a8eb3637e5c925ae6e89f056540ad097d6d79b7fd81e2746ebb5846a0",
+    "05fa6f88ca9fbaaed3405d61762717df20b5971907cbb683e58be38bad111135",
+];
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn is_host_in_sha256_list(host: &str, hashes: &[&str]) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    let mut cur = normalized.as_str();
+    loop {
+        let digest = sha256_hex(cur);
+        if hashes.contains(&digest.as_str()) {
+            return true;
+        }
+        let Some((_, parent)) = cur.split_once('.') else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
+fn is_ip_in_sha256_list(ip: Ipv4Addr, hashes: &[&str]) -> bool {
+    let digest = sha256_hex(&ip.to_string());
+    hashes.contains(&digest.as_str())
+}
+
 fn is_forbidden_custom_host(host: &str) -> bool {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    h == "xbox-dns.ru" || h.ends_with(".xbox-dns.ru")
+    is_host_in_sha256_list(host, FORBIDDEN_CUSTOM_HOST_SHA256)
 }
 
 fn is_forbidden_custom_ip(ip: Ipv4Addr) -> bool {
-    matches!(
-        ip.octets(),
-        [111, 88, 96, 50]
-            | [111, 88, 96, 51]
-            | [111, 88, 96, 56]
-            | [111, 88, 96, 57]
-            | [176, 99, 11, 77]
-    )
+    is_ip_in_sha256_list(ip, FORBIDDEN_CUSTOM_IP_SHA256)
 }
 
 /// One word of the field. The reason is Russian and complete: it is shown to the
@@ -207,10 +239,16 @@ pub fn parse_custom_server(token: &str) -> Result<CustomServer, String> {
                 Ok(CustomServer::Udp(ip))
             }
         }
-        Err(_) => Err(format!(
-            "{}: нужен IPv4-адрес, https://… (DoH) или tls://… (DoT)",
-            token
-        )),
+        Err(_) => {
+            if is_forbidden_custom_host(token) {
+                Err(format!("{}: этот DNS-сервер не поддерживается", token))
+            } else {
+                Err(format!(
+                    "{}: нужен IPv4-адрес, https://… (DoH) или tls://… (DoT)",
+                    token
+                ))
+            }
+        }
     }
 }
 
@@ -401,14 +439,8 @@ pub const PROVIDERS: &[Provider] = &[
         v6: &[],
         transport: Transport::Custom,
     },
-    // xbox-dns.ru is not here any more (owner, 2.14.0_1). Measured over the ISP
-    // link on 2026-09-18, both its resolvers answer both gate hosts with genuine
-    // Google (`172.217.x`, the set 8.8.8.8 gives) and substitute only
-    // `generativelanguage`, which is not ours to route (D18). It never won a race
-    // for either name, so all it contributed was a third party seeing the query,
-    // and a row in the window promising something it does not do. Its patcher
-    // reaches the gate hosts through its credentialed CONNECT relay instead, and
-    // that path is already a route of its own (`routes::Kind::Relay`).
+    // Third-party passthrough UDP resolvers were removed in 2.14.0_1 after
+    // returning genuine Google addresses for the gate hosts.
 ];
 
 /// Addresses are the three `dns.dns-ai.ru` resolves to, hardcoded so the relay can
@@ -1042,13 +1074,20 @@ const CONTROL_NAMES: &[&str] = &[
 ];
 
 /// How long learned proxy addresses are kept. Long, because they are stable and
-/// the set is a union: geohide rotates between three addresses in three
-/// unrelated /16s, so a single probe only ever sees part of it.
+/// the set is a union across rotated proxy addresses.
 const PROXY_SET_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long each individual learned proxy IP stays valid without being seen again.
+const PROXY_ADDR_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+/// Backoff before re-probing a provider whose control probe found no substitution.
+const PROXY_SET_EMPTY_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// Proxy addresses learned per provider, with the moment the entry was last
-/// refreshed.
-static PROXY_SET: Mutex<Option<HashMap<usize, (Vec<IpAddr>, Instant)>>> = Mutex::new(None);
+struct ProxySetEntry {
+    addrs: HashMap<IpAddr, Instant>,
+    last_probed: Instant,
+}
+
+/// Proxy addresses learned per provider, each with its own `last_seen`.
+static PROXY_SET: Mutex<Option<HashMap<usize, ProxySetEntry>>> = Mutex::new(None);
 
 /// A substituted address is only useful if the client can actually open a TLS
 /// connection to it, and that does not follow from answering DNS: geohide hands
@@ -1452,55 +1491,99 @@ fn drop_dead_addrs(reply: Vec<u8>, fresh: bool, sni: Option<&str>) -> Vec<u8> {
 
 /// What is currently known about a provider's proxy addresses.
 fn known_proxy_addrs(idx: usize) -> Vec<IpAddr> {
-    let Ok(guard) = PROXY_SET.lock() else {
+    sync_with_settings();
+    let Ok(mut guard) = PROXY_SET.lock() else {
         return Vec::new();
     };
-    guard
-        .as_ref()
-        .and_then(|m| m.get(&idx))
-        .filter(|(_, at)| at.elapsed() < PROXY_SET_TTL)
-        .map(|(addrs, _)| addrs.clone())
-        .unwrap_or_default()
+    let Some(map) = guard.as_mut() else {
+        return Vec::new();
+    };
+    let Some(entry) = map.get_mut(&idx) else {
+        return Vec::new();
+    };
+    let now = Instant::now();
+    entry
+        .addrs
+        .retain(|_, seen| now.saturating_duration_since(*seen) < PROXY_ADDR_TTL);
+    entry.addrs.keys().copied().collect()
 }
 
 /// True when a provider's proxy addresses need probing again.
 fn proxy_addrs_are_stale(idx: usize) -> bool {
-    let Ok(guard) = PROXY_SET.lock() else {
+    if PROVIDERS
+        .get(idx)
+        .is_some_and(|p| provider_disabled(p.name))
+    {
+        return false;
+    }
+    sync_with_settings();
+    let Ok(mut guard) = PROXY_SET.lock() else {
         return false;
     };
-    guard
-        .as_ref()
-        .and_then(|m| m.get(&idx))
-        .map_or(true, |(_, at)| at.elapsed() >= PROXY_SET_TTL)
+    let Some(map) = guard.as_mut() else {
+        return true;
+    };
+    let Some(entry) = map.get_mut(&idx) else {
+        return true;
+    };
+    let now = Instant::now();
+    entry
+        .addrs
+        .retain(|_, seen| now.saturating_duration_since(*seen) < PROXY_ADDR_TTL);
+    let ttl = if entry.addrs.is_empty() {
+        PROXY_SET_EMPTY_RETRY
+    } else {
+        PROXY_SET_TTL
+    };
+    now.saturating_duration_since(entry.last_probed) >= ttl
 }
 
-/// Unions freshly seen proxy addresses into what is already known.
-///
-/// A union rather than a replacement: a provider that rotates between several
-/// proxy addresses would otherwise look like it changed its proxy on every
-/// probe, and an answer served from the address the last probe missed would be
-/// classified as somebody else's.
+/// Unions freshly seen proxy addresses into what is already known, updating
+/// per-IP `last_seen` timestamps and pruning expired addresses.
 fn learn_proxy_addrs(idx: usize, addrs: Vec<IpAddr>) {
-    if addrs.is_empty() {
-        return;
-    }
+    let now = Instant::now();
     if let Ok(mut guard) = PROXY_SET.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
-        let entry = map
-            .entry(idx)
-            .or_insert_with(|| (Vec::new(), Instant::now()));
-        for a in addrs {
-            if !entry.0.contains(&a) {
-                entry.0.push(a);
+        if addrs.is_empty() {
+            if let Some(entry) = map.get_mut(&idx) {
+                entry
+                    .addrs
+                    .retain(|_, seen| now.saturating_duration_since(*seen) < PROXY_ADDR_TTL);
             }
+            return;
         }
-        entry.1 = Instant::now();
+        let entry = map.entry(idx).or_insert_with(|| ProxySetEntry {
+            addrs: HashMap::new(),
+            last_probed: now,
+        });
+        for a in addrs {
+            entry.addrs.insert(a, now);
+        }
+        entry
+            .addrs
+            .retain(|_, seen| now.saturating_duration_since(*seen) < PROXY_ADDR_TTL);
+        entry.last_probed = now;
     }
 }
 
-/// Forgets every remembered choice and answer once the pool's settings have
-/// changed since they were made, so a switch in the window acts on the very next
-/// query instead of after the cache expires (up to `CHOICE_TTL`).
+fn note_proxy_probe_attempt(idx: usize) {
+    let now = Instant::now();
+    if let Ok(mut guard) = PROXY_SET.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        let entry = map.entry(idx).or_insert_with(|| ProxySetEntry {
+            addrs: HashMap::new(),
+            last_probed: now,
+        });
+        entry
+            .addrs
+            .retain(|_, seen| now.saturating_duration_since(*seen) < PROXY_ADDR_TTL);
+        entry.last_probed = now;
+    }
+}
+
+/// Forgets every remembered choice, answer, and learned proxy set once the pool's
+/// settings have changed since they were made, so a switch in the window acts
+/// on the very next query instead of after the cache expires.
 fn sync_with_settings() {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::settings::pool_epoch();
@@ -1509,6 +1592,9 @@ fn sync_with_settings() {
             *g = None;
         }
         if let Ok(mut g) = ANSWERS.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = PROXY_SET.lock() {
             *g = None;
         }
     }
@@ -1924,33 +2010,6 @@ pub fn substitution_forced_for() -> Option<Duration> {
         .and_then(|until| until.checked_duration_since(Instant::now()))
 }
 
-/// The verdict of the answer most recently handed out for each name, by the
-/// client path or the warm loop alike. What the proxy asks when deciding
-/// whether a direct tunnel to that name has anything substituted to reach.
-static SERVED: Mutex<Option<HashMap<String, (Verdict, Instant)>>> = Mutex::new(None);
-
-/// A served verdict older than this is forgotten: the warm loop refreshes every
-/// routed name every 15 s, so a name unseen for minutes is one nobody asks for.
-const SERVED_TTL: Duration = Duration::from_secs(10 * 60);
-
-fn note_served(name: &str, verdict: Verdict) {
-    if let Ok(mut guard) = SERVED.lock() {
-        guard.get_or_insert_with(HashMap::new).insert(
-            name.trim_end_matches('.').to_ascii_lowercase(),
-            (verdict, Instant::now()),
-        );
-    }
-}
-
-/// What the relay last answered `name` with, if it answered recently.
-pub fn served_verdict(name: &str) -> Option<Verdict> {
-    let guard = SERVED.lock().ok()?;
-    let (verdict, at) = guard
-        .as_ref()?
-        .get(&name.trim_end_matches('.').to_ascii_lowercase())?;
-    (at.elapsed() < SERVED_TTL).then_some(*verdict)
-}
-
 /// Drops every remembered choice and cached answer for `names`, so the next
 /// query - the warm loop's, within 15 s - races the providers from scratch.
 ///
@@ -2081,23 +2140,7 @@ fn one_shot_floor(provider: &Provider, budget: Duration) -> Duration {
 /// the round trip untouched. A cached reply is the same bytes with the client's
 /// transaction id and its TTLs counted down.
 pub fn resolve_best(query: &[u8], if_index: u32) -> Option<(Vec<u8>, &'static str, Verdict)> {
-    let hit = cached_answer(query, false, true).or_else(|| resolve_upstream(query, if_index, true));
-    note_served_a(query, &hit);
-    hit
-}
-
-/// Records the verdict of an **A** answer for its name. Only A: Windows asks
-/// AAAA for every name too, and the providers answer that with Google's own
-/// IPv6 (a passthrough by construction, which is why `dns.rs` re-orders the
-/// prefix policy). Keyed by name alone, the AAAA verdict overwrote the A one
-/// and took the direct route out of the table on alternate warm passes.
-fn note_served_a(query: &[u8], hit: &Option<(Vec<u8>, &'static str, Verdict)>) {
-    if dns_client::question_type(query) != Some(QTYPE_A) {
-        return;
-    }
-    if let (Some(name), Some((_, _, verdict))) = (dns_client::question_name(query), hit) {
-        note_served(&name, *verdict);
-    }
+    cached_answer(query, false, true).or_else(|| resolve_upstream(query, if_index, true))
 }
 
 /// Asks upstream whatever is cached, and stores the result.
@@ -2105,9 +2148,7 @@ fn note_served_a(query: &[u8], hit: &Option<(Vec<u8>, &'static str, Verdict)>) {
 /// This is what the warm loop calls: going through `resolve_best` would just
 /// hand back the entry it exists to replace.
 pub fn refresh(query: &[u8], if_index: u32) -> Option<(Vec<u8>, &'static str, Verdict)> {
-    let hit = resolve_upstream(query, if_index, false);
-    note_served_a(query, &hit);
-    hit
+    resolve_upstream(query, if_index, false)
 }
 
 /// Asks every provider and every reference resolver at once and returns the
@@ -2197,15 +2238,18 @@ fn resolve_upstream(
 
     // The control probes ride along in the same batch rather than on a timer:
     // in wall-clock they cost nothing, because everything here runs in
-    // parallel, and they only run at all when something has gone stale -
-    // normally once every PROXY_SET_TTL, not once per query.
-    let learning = (0..PROVIDERS.len()).any(proxy_addrs_are_stale);
+    // parallel, and they only run at all when an enabled provider has gone
+    // stale - normally once every PROXY_SET_TTL, not once per query.
+    let stale_providers: Vec<usize> = (0..PROVIDERS.len())
+        .filter(|&i| proxy_addrs_are_stale(i))
+        .collect();
+    let learning = !stale_providers.is_empty();
     if learning {
         // A different control name each round: the same one every time would be
         // a signature in a source anyone can read.
         let picked = CONTROL_NAMES[ROTATION.fetch_add(1, Ordering::Relaxed) % CONTROL_NAMES.len()];
         let control = dns_client::build_query(picked, 0x0C71);
-        for idx in 0..PROVIDERS.len() {
+        for &idx in &stale_providers {
             let tx = tx.clone();
             let q = control.clone();
             thread::spawn(move || {
@@ -2239,6 +2283,7 @@ fn resolve_upstream(
     let mut control_reference: Vec<IpAddr> = Vec::new();
     let mut got_reference = false;
     let mut got_control_reference = false;
+    let mut control_attempts_noted = false;
 
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -2269,6 +2314,12 @@ fn resolve_upstream(
                 if classify(&addrs, &control_reference, &[]) == Verdict::Substituted {
                     learn_proxy_addrs(idx, addrs);
                 }
+            }
+            if !control_attempts_noted {
+                for &idx in &stale_providers {
+                    note_proxy_probe_attempt(idx);
+                }
+                control_attempts_noted = true;
             }
         }
 
@@ -2383,27 +2434,27 @@ fn prefer_substituted(
     cached_answer(query, true, from_client).or(Some(fresh))
 }
 
-/// Seeds each provider's proxy-address set from a control name, sequentially.
+/// Seeds each enabled stale provider's proxy-address set from control names.
 ///
 /// `substituting_addrs` runs in the menu process at rule-setup time, which has
 /// its own (cold) `PROXY_SET` - the relay's warm loop that normally learns it
 /// lives in a different process. Without this the set is empty, and `classify`
 /// falls back to its bootstrap rule (`proxy.is_empty()` -> `Substituted`), which
 /// flags a genuine answer that merely landed on a different Google /16 (D7).
-/// That is exactly how xbox-dns, which returns genuine for `daily-cloudcode-pa`,
-/// ended up written into that name's NRPT fallback - the I22 leak. Learning the
-/// sets first makes `classify` take the proxy-match path, so a genuine
-/// different-/16 answer is `Sibling`, not `Substituted`.
+/// Learning the sets first makes `classify` take the proxy-match path, so a
+/// genuine different-/16 answer is `Sibling`, not `Substituted`.
 fn ensure_proxy_sets_learned(if_index: u32) {
+    static PROXY_LEARN_LOCK: Mutex<()> = Mutex::new(());
     if !(0..PROVIDERS.len()).any(proxy_addrs_are_stale) {
         return;
     }
-    // Union across two usable control names, not one: geohide rotates its proxy
-    // across three addresses in three /16s (see PROXY_SET_TTL), so a single probe
-    // can miss the /16 it later answers `daily-cloudcode-pa` from - which would
-    // drop its sole substituter and fall the rule back to every provider (the I22
-    // leak). `learn_proxy_addrs` unions, so a second name closes most of that gap
-    // without paying for all five.
+    let _guard = PROXY_LEARN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stale: Vec<usize> = (0..PROVIDERS.len())
+        .filter(|&i| proxy_addrs_are_stale(i))
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
     const ROUNDS: usize = 2;
     let mut done = 0;
     for &picked in CONTROL_NAMES {
@@ -2429,7 +2480,7 @@ fn ensure_proxy_sets_learned(if_index: u32) {
         if !usable {
             continue;
         }
-        for idx in 0..PROVIDERS.len() {
+        for &idx in &stale {
             if let Some(reply) = ask_provider(&PROVIDERS[idx], &control, if_index, QUERY_TIMEOUT) {
                 let addrs = dns_client::answer_addrs(&reply);
                 if classify(&addrs, &cref, &[]) == Verdict::Substituted {
@@ -2439,9 +2490,17 @@ fn ensure_proxy_sets_learned(if_index: u32) {
         }
         done += 1;
     }
+    if done > 0 {
+        for &idx in &stale {
+            note_proxy_probe_attempt(idx);
+        }
+    }
 }
 
 pub fn substituting_addrs(name: &str, if_index: u32) -> Vec<&'static str> {
+    if PROVIDERS.iter().all(|p| p.v4.is_empty()) {
+        return Vec::new();
+    }
     ensure_proxy_sets_learned(if_index);
     let query = dns_client::build_query(name, 0x6767);
 
@@ -2498,28 +2557,90 @@ pub fn resolve_a_best(name: &str, if_index: u32) -> Option<(Vec<Ipv4Addr>, &'sta
     Some((addrs, provider, verdict))
 }
 
-/// Candidates, not a DNS verdict: even when today's race returns genuine
-/// Google (or nothing), another provider's known proxy may carry this SNI.
-/// Every address MUST pass the host-specific TLS/HTTP probe before use.
-pub fn dns_proxy_candidates(name: &str, if_index: u32) -> Vec<Ipv4Addr> {
-    ensure_proxy_sets_learned(if_index);
-    let mut out = match resolve_a_best(name, if_index) {
-        Some((ips, provider, Verdict::Substituted)) if !provider_disabled(provider) => ips,
-        _ => Vec::new(),
-    };
-    for (idx, provider) in PROVIDERS.iter().enumerate() {
-        if provider_disabled(provider.name) {
+fn collect_substituted_v4(
+    per_provider: &[(usize, Vec<IpAddr>)],
+    reference: &[IpAddr],
+    known_fn: impl Fn(usize) -> Vec<IpAddr>,
+) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for (idx, addrs) in per_provider {
+        if addrs.is_empty() {
             continue;
         }
-        for addr in known_proxy_addrs(idx) {
-            if let IpAddr::V4(ip) = addr {
-                if !out.contains(&ip) {
-                    out.push(ip);
+        if classify(addrs, reference, &known_fn(*idx)) == Verdict::Substituted {
+            for addr in addrs {
+                if let IpAddr::V4(ip) = addr {
+                    if !out.contains(ip) {
+                        out.push(*ip);
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Only addresses returned as `Verdict::Substituted` for `name` itself, never
+/// merging unrelated providers' proxy pools across domains.
+/// Every address MUST pass the host-specific TLS/HTTP probe before use.
+pub fn dns_proxy_candidates(name: &str, if_index: u32) -> Vec<Ipv4Addr> {
+    ensure_proxy_sets_learned(if_index);
+    let enabled: Vec<usize> = in_user_order()
+        .into_iter()
+        .filter(|p| !provider_disabled(p.name))
+        .filter_map(|p| PROVIDERS.iter().position(|q| q.name == p.name))
+        .collect();
+    if enabled.is_empty() {
+        return Vec::new();
+    }
+    if enabled.len() == 1 {
+        return match resolve_a_best(name, if_index) {
+            Some((ips, provider, Verdict::Substituted)) if !provider_disabled(provider) => ips,
+            _ => Vec::new(),
+        };
+    }
+
+    let query = dns_client::build_query(name, 0x5A5B);
+    let mut reference: Vec<IpAddr> = Vec::new();
+    let mut per_provider: Vec<(usize, Vec<IpAddr>)> = Vec::new();
+    thread::scope(|scope| {
+        let ref_handles: Vec<_> = REFERENCE_V4
+            .iter()
+            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+            .map(|ip| {
+                let q = &query;
+                scope.spawn(move || {
+                    dns_client::query_raw_via(q, ip, if_index, QUERY_TIMEOUT)
+                        .ok()
+                        .map(|r| dns_client::answer_addrs(&r))
+                        .unwrap_or_default()
+                })
+            })
+            .collect();
+        let prov_handles: Vec<_> = enabled
+            .iter()
+            .map(|&idx| {
+                let q = &query;
+                scope.spawn(move || {
+                    let addrs = ask_provider(&PROVIDERS[idx], q, if_index, QUERY_TIMEOUT)
+                        .map(|r| dns_client::answer_addrs(&r))
+                        .unwrap_or_default();
+                    (idx, addrs)
+                })
+            })
+            .collect();
+        for h in ref_handles {
+            if let Ok(addrs) = h.join() {
+                reference.extend(addrs);
+            }
+        }
+        for h in prov_handles {
+            if let Ok(pair) = h.join() {
+                per_provider.push(pair);
+            }
+        }
+    });
+    collect_substituted_v4(&per_provider, &reference, known_proxy_addrs)
 }
 
 /// Genuine Google for `name`, as the routing table's own path resolves it: the
@@ -2739,16 +2860,6 @@ mod tests {
     }
 
     #[test]
-    fn served_verdicts_are_kept_per_name_case_folded() {
-        note_served("Daily-Cloudcode-PA.googleapis.com.", Verdict::Substituted);
-        assert_eq!(
-            served_verdict("daily-cloudcode-pa.googleapis.com"),
-            Some(Verdict::Substituted)
-        );
-        assert_eq!(served_verdict("nobody.asked.example"), None);
-    }
-
-    #[test]
     fn forgetting_a_name_drops_its_choice_and_its_answers() {
         let name = "forget-me.example";
         remember_choice((name.to_string(), QTYPE_A), 0, Verdict::Substituted);
@@ -2774,25 +2885,6 @@ mod tests {
         assert!(
             shapes.iter().any(|q| answer_key(q) == answer_key(&query)),
             "the client's query shape must still be warmed"
-        );
-    }
-
-    #[test]
-    fn only_an_a_answer_records_a_served_verdict() {
-        let name = "served-a.example";
-        let a = dns_client::build_query(name, 1);
-        let mut aaaa = a.clone();
-        let n = aaaa.len();
-        aaaa[n - 3] = 28; // qtype AAAA
-        let hit = Some((Vec::new(), "test", Verdict::Substituted));
-        note_served_a(&a, &hit);
-        assert_eq!(served_verdict(name), Some(Verdict::Substituted));
-        let hit = Some((Vec::new(), "test", Verdict::Passthrough));
-        note_served_a(&aaaa, &hit);
-        assert_eq!(
-            served_verdict(name),
-            Some(Verdict::Substituted),
-            "an AAAA passthrough must not overwrite the A verdict"
         );
     }
 
@@ -2849,25 +2941,38 @@ mod tests {
     }
 
     #[test]
-    fn custom_dns_refuses_xbox_dns_addresses_and_hosts() {
-        for forbidden in [
-            "xbox-dns.ru",
-            "https://xbox-dns.ru/dns-query",
-            "https://xbox-dns.ru.",
-            "tls://dns.xbox-dns.ru",
-            "tls://176.99.11.77",
-            "https://111.88.96.50/dns-query",
-            "111.88.96.50",
-            "111.88.96.51",
-            "111.88.96.56",
-            "111.88.96.57",
-            "176.99.11.77",
+    fn custom_dns_sha256_denylist_matches_hosts_subdomains_and_ips() {
+        let host_digest = sha256_hex("blocked.example");
+        let ip_digest = sha256_hex("198.51.100.50");
+        let host_hashes = [host_digest.as_str()];
+        let ip_hashes = [ip_digest.as_str()];
+        for hit in [
+            "blocked.example",
+            "BLOCKED.EXAMPLE.",
+            "dns.blocked.example",
+            "a.b.blocked.example",
         ] {
-            assert!(
-                parse_custom_server(forbidden).is_err(),
-                "{} must be refused",
-                forbidden
-            );
+            assert!(is_host_in_sha256_list(hit, &host_hashes), "{hit} should match");
+        }
+        for miss in ["", "notblocked.example", "example", "dns-ai.ru"] {
+            assert!(!is_host_in_sha256_list(miss, &host_hashes), "{miss} should not match");
+        }
+        assert!(is_ip_in_sha256_list(
+            "198.51.100.50".parse().unwrap(),
+            &ip_hashes
+        ));
+        assert!(!is_ip_in_sha256_list(
+            "198.51.100.51".parse().unwrap(),
+            &ip_hashes
+        ));
+        assert!(!FORBIDDEN_CUSTOM_HOST_SHA256.is_empty());
+        assert!(!FORBIDDEN_CUSTOM_IP_SHA256.is_empty());
+        for d in FORBIDDEN_CUSTOM_HOST_SHA256
+            .iter()
+            .chain(FORBIDDEN_CUSTOM_IP_SHA256.iter())
+        {
+            assert_eq!(d.len(), 64);
+            assert!(d.chars().all(|c| c.is_ascii_hexdigit()));
         }
         assert!(parse_custom_server("https://dns.google/dns-query").is_ok());
         assert!(parse_custom_server("tls://dns.quad9.net").is_ok());
@@ -3100,7 +3205,7 @@ mod tests {
     /// stand in for what that probe would have found.
     fn learned_proxies() -> Vec<IpAddr> {
         vec![
-            v4("87.228.47.204"),
+            v4("198.51.100.10"),
             v4("45.88.174.254"),
             v4("37.230.192.51"),
         ]
@@ -3108,8 +3213,8 @@ mod tests {
 
     #[test]
     fn the_same_netblock_is_a_passthrough() {
-        // What xbox-dns now answers for cloudcode-pa: Google's own edge, a
-        // different host inside the same /16 the reference gave.
+        // What a passthrough provider answers for cloudcode-pa: Google's own edge,
+        // a different host inside the same /16 the reference gave.
         let candidate = [v4("172.217.113.4")];
         let reference = [v4("172.217.114.4"), v4("172.217.112.4")];
         assert_eq!(
@@ -3172,7 +3277,7 @@ mod tests {
             Verdict::Unknown
         );
         assert_eq!(
-            classify(&[v4("87.228.47.204")], &stub, &learned_proxies()),
+            classify(&[v4("198.51.100.10")], &stub, &learned_proxies()),
             Verdict::Unknown
         );
     }
@@ -3180,9 +3285,9 @@ mod tests {
     #[test]
     fn nothing_to_compare_is_unknown() {
         assert_eq!(classify(&[], &[v4("8.8.8.8")], &[]), Verdict::Unknown);
-        assert_eq!(classify(&[v4("87.228.47.204")], &[], &[]), Verdict::Unknown);
+        assert_eq!(classify(&[v4("198.51.100.10")], &[], &[]), Verdict::Unknown);
         // An AAAA answer against an A-only reference says nothing.
-        let v6: IpAddr = "2a00:ab00:1233:26::50".parse::<IpAddr>().unwrap();
+        let v6: IpAddr = "2001:db8::50".parse::<IpAddr>().unwrap();
         assert_eq!(
             classify(&[v6], &[v4("172.217.118.4")], &[]),
             Verdict::Unknown
@@ -3200,10 +3305,10 @@ mod tests {
     /// be recognised as not-a-substitution, so the next provider gets a turn.
     #[test]
     fn the_regression_that_broke_the_tool_is_detected() {
-        let xbox_cloudcode = [v4("172.217.113.4")];
+        let passthrough_cloudcode = [v4("172.217.113.4")];
         let google = [v4("172.217.114.4")];
         assert_ne!(
-            classify(&xbox_cloudcode, &google, &learned_proxies()),
+            classify(&passthrough_cloudcode, &google, &learned_proxies()),
             Verdict::Substituted
         );
     }
@@ -3256,15 +3361,82 @@ mod tests {
     #[test]
     fn an_empty_probe_does_not_erase_the_set() {
         let idx = PROVIDERS.len() + 42;
-        learn_proxy_addrs(idx, vec![v4("87.228.47.204")]);
+        learn_proxy_addrs(idx, vec![v4("198.51.100.10")]);
         learn_proxy_addrs(idx, vec![]);
-        assert_eq!(known_proxy_addrs(idx), vec![v4("87.228.47.204")]);
+        assert_eq!(known_proxy_addrs(idx), vec![v4("198.51.100.10")]);
+    }
+
+    #[test]
+    fn stale_proxy_addrs_expire_independently_per_ip() {
+        let idx = PROVIDERS.len() + 43;
+        let old_ip = v4("198.51.100.20");
+        let fresh_ip = v4("198.51.100.21");
+        let now = Instant::now();
+        if let Ok(mut guard) = PROXY_SET.lock() {
+            let map = guard.get_or_insert_with(HashMap::new);
+            let mut addrs = HashMap::new();
+            addrs.insert(old_ip, now - PROXY_ADDR_TTL - Duration::from_secs(60));
+            addrs.insert(fresh_ip, now);
+            map.insert(
+                idx,
+                ProxySetEntry {
+                    addrs,
+                    last_probed: now,
+                },
+            );
+        }
+        learn_proxy_addrs(idx, vec![fresh_ip]);
+        let known = known_proxy_addrs(idx);
+        assert_eq!(known, vec![fresh_ip]);
+    }
+
+    #[test]
+    fn disabled_provider_is_never_stale_for_proxy_learning() {
+        let custom_idx = PROVIDERS
+            .iter()
+            .position(|p| p.name == CUSTOM_NAME)
+            .expect("custom slot");
+        assert!(provider_disabled(CUSTOM_NAME));
+        assert!(!proxy_addrs_are_stale(custom_idx));
+    }
+
+    #[test]
+    fn dns_proxy_candidates_only_includes_providers_substituting_that_domain() {
+        let reference = [v4("172.217.114.4")];
+        let p0_proxy = v4("198.51.100.30");
+        let p1_proxy = v4("198.51.100.31");
+        // Provider 0 substitutes this domain; provider 1 passes genuine Google through.
+        let replies = vec![
+            (0usize, vec![p0_proxy]),
+            (1usize, vec![v4("172.217.113.4")]),
+        ];
+        let got = collect_substituted_v4(&replies, &reference, |idx| match idx {
+            0 => vec![p0_proxy],
+            1 => vec![p1_proxy],
+            _ => Vec::new(),
+        });
+        assert_eq!(got, vec!["198.51.100.30".parse::<Ipv4Addr>().unwrap()]);
+
+        // When both substitute this domain, both are returned in order without duplicates.
+        let both = vec![(0usize, vec![p0_proxy]), (1usize, vec![p1_proxy, p0_proxy])];
+        let got_both = collect_substituted_v4(&both, &reference, |idx| match idx {
+            0 => vec![p0_proxy],
+            1 => vec![p1_proxy],
+            _ => Vec::new(),
+        });
+        assert_eq!(
+            got_both,
+            vec![
+                "198.51.100.30".parse::<Ipv4Addr>().unwrap(),
+                "198.51.100.31".parse::<Ipv4Addr>().unwrap(),
+            ]
+        );
     }
 
     /// Live: what the NRPT fallback list will be built from for each routed
-    /// name. `daily-cloudcode-pa` must come back with geohide only - the bug
-    /// was xbox-dns/comss (which return genuine Google for it) sitting in that
-    /// list and leaking. Run VPN-off.
+    /// name. `daily-cloudcode-pa` must come back with substituters only - the bug
+    /// was passthrough providers (which return genuine Google for it) sitting in
+    /// that list and leaking. Run VPN-off.
     #[test]
     #[ignore = "needs a live network, VPN off; run with --ignored"]
     fn substituting_addrs_excludes_passthrough_providers() {

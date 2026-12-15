@@ -16,8 +16,8 @@ use crate::utils::no_window;
 //
 // The DNS layer can only help with a name some provider still substitutes, and
 // it cannot help with how slow that provider's proxy is. `cloudcode-pa` is
-// substituted by nobody (S9), and `daily-cloudcode-pa` only by geohide, which
-// has been measured taking 1.4-14.8 s over a TLS handshake xbox does in 249 ms
+// substituted by nobody (S9), and `daily-cloudcode-pa` only by slow proxies,
+// which can take 1.4-14.8 s over a TLS handshake vs ~250 ms via a fast relay.
 // (P6). So this is a second route, working at the traffic level rather than at
 // the name.
 //
@@ -1606,6 +1606,14 @@ fn is_wsl_bridge_image(image: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
+fn is_cockpit_tools_image(image: &std::path::Path) -> bool {
+    image
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("cockpit-tools.exe"))
+}
+
+#[cfg(windows)]
 fn classify_paid_image(
     image: &std::path::Path,
     active: &[crate::paid::PaidApp],
@@ -1654,6 +1662,10 @@ fn classify_paid_image(
         Some(ClaudeCode)
     } else if is_gemini_desktop_image(image) {
         Some(GeminiDesktop)
+    } else if is_cockpit_tools_image(image) {
+        [ChatGptDesktop, CodexCli, AntigravityDesktop, AntigravityIde]
+            .into_iter()
+            .find(|app| active.contains(app))
     } else {
         None
     }
@@ -2196,6 +2208,46 @@ fn bind_from_slot(
 /// bypass back within a minute, without a restart (P53).
 pub const REBIND_EVERY: Duration = Duration::from_secs(60);
 
+fn reclassify_wfp_blocker(blocker: &mut crate::gate::Blocker) {
+    #[cfg(windows)]
+    {
+        if blocker.cause != "denied" {
+            return;
+        }
+        let Some(port) = blocker
+            .addr
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+        else {
+            return;
+        };
+        match crate::paid_windows::diagnose_wfp_listener_block(port) {
+            crate::paid_windows::WfpBlockDiagnosis::StaleAppId => {
+                blocker.cause = "wfp_stale".to_string();
+            }
+            crate::paid_windows::WfpBlockDiagnosis::LegacyPolicyOnPort => {
+                blocker.cause = "wfp_or_denied".to_string();
+            }
+            crate::paid_windows::WfpBlockDiagnosis::None => {}
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = blocker;
+}
+
+fn blocker_cause_text(cause: &str, by: &str) -> String {
+    match cause {
+        "held" if !by.is_empty() => format!("порт занят программой {by}"),
+        "held" => "порт занят другой программой".to_string(),
+        "reserved" => "порт зарезервирован Windows".to_string(),
+        "denied" => "доступ запрещён — антивирус или файрвол".to_string(),
+        "wfp_stale" => "устарели правила PAID (сменился том Windows) — нажмите «Починить»".to_string(),
+        "wfp_or_denied" => "доступ запрещён правилами PAID (WFP) или антивирусом — нажмите «Починить»".to_string(),
+        _ => "причина не определена".to_string(),
+    }
+}
+
 /// Runs the proxy until the process ends. Never returns while the socket holds;
 /// while it cannot be had, says why (`gate::set_blocker`) and keeps trying.
 pub fn run(if_index: u32) -> Result<(), String> {
@@ -2212,21 +2264,15 @@ pub fn run(if_index: u32) -> Result<(), String> {
                 }
                 break listener;
             }
-            Err(blocker) => {
+            Err(mut blocker) => {
+                reclassify_wfp_blocker(&mut blocker);
                 // Logged when the reason changes, not every minute.
                 if said.as_ref() != Some(&blocker) {
                     crate::dns_forwarder::log_proxy(&format!(
                         "not started: не занять {} — {} ({})",
                         blocker.addr,
                         blocker.error,
-                        match blocker.cause.as_str() {
-                            "held" if !blocker.by.is_empty() =>
-                                format!("порт занят программой {}", blocker.by),
-                            "held" => "порт занят другой программой".to_string(),
-                            "reserved" => "порт зарезервирован Windows".to_string(),
-                            "denied" => "доступ запрещён — антивирус или файрвол".to_string(),
-                            _ => "причина не определена".to_string(),
-                        }
+                        blocker_cause_text(&blocker.cause, &blocker.by)
                     ));
                     said = Some(blocker.clone());
                 }
@@ -2380,10 +2426,12 @@ pub fn run_paid() -> Result<(), String> {
                         "локальный прокси PAID поднялся на порту {}",
                         paid_port()
                     ));
+                    crate::gate::set_blocker("paid_proxy", None);
                 }
                 break listener;
             }
-            Err(blocker) => {
+            Err(mut blocker) => {
+                reclassify_wfp_blocker(&mut blocker);
                 let wait = if reserved_port.is_some() && blocker.cause == "held" {
                     Duration::from_secs(3)
                 } else {
@@ -2391,11 +2439,14 @@ pub fn run_paid() -> Result<(), String> {
                 };
                 if said.as_ref() != Some(&blocker) {
                     crate::dns_forwarder::log_proxy(&format!(
-                        "paid proxy not started: не занять {} — {}",
-                        blocker.addr, blocker.error
+                        "paid proxy not started: не занять {} — {} ({})",
+                        blocker.addr,
+                        blocker.error,
+                        blocker_cause_text(&blocker.cause, &blocker.by)
                     ));
-                    said = Some(blocker);
+                    said = Some(blocker.clone());
                 }
+                crate::gate::set_blocker("paid_proxy", Some(blocker));
                 thread::sleep(wait);
             }
         }
@@ -2904,6 +2955,27 @@ mod tests {
         assert_eq!(
             authorize_paid_pid_with(102, &[AntigravityIde], |pid| shared_agy.get(&pid).cloned()),
             PaidClientDecision::Allow(AntigravityIde)
+        );
+        // Cockpit Tools helper maps to an active ChatGPT/Codex/Antigravity PAID app.
+        let cockpit_proc = HashMap::from([(
+            103u32,
+            (
+                PathBuf::from(r"C:\Users\User\AppData\Local\Cockpit Tools\cockpit-tools.exe"),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(103, &[ChatGptDesktop], |pid| cockpit_proc.get(&pid).cloned()),
+            PaidClientDecision::Allow(ChatGptDesktop)
+        );
+        assert_eq!(
+            authorize_paid_pid_with(103, &[CodexCli], |pid| cockpit_proc.get(&pid).cloned()),
+            PaidClientDecision::Allow(CodexCli)
+        );
+        assert_eq!(
+            authorize_paid_pid_with(103, &[ClaudeDesktop], |pid| cockpit_proc.get(&pid).cloned()),
+            PaidClientDecision::Deny
         );
 
         // 2. Child & grandchild processes allowed when ancestor is an active PaidApp.
