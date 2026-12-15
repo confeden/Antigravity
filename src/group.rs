@@ -34,8 +34,10 @@ struct Server {
     /// server can answer its status and still fail to reach Google, and a status
     /// answer must not hide that. Only a working probe sets it back.
     tunnel_ok: bool,
-    /// CPU load in percent from its last status answer; None = never answered.
+    /// Composite load from the last signed status. None means unknown.
     cpu: Option<i64>,
+    /// This ingress temporarily could not confirm a lease with its quota owner.
+    capacity_until: Option<Instant>,
     /// Region-400 came back through it: its exit is not in a permitted country.
     /// Kept apart from `tunnel_ok` too — the tunnel to it opens fine and a
     /// passing probe (which never reaches a gate host) must not clear this.
@@ -51,6 +53,7 @@ impl Server {
             ok: true,
             tunnel_ok: true,
             cpu: None,
+            capacity_until: None,
             benched_until: None,
         }
     }
@@ -131,6 +134,21 @@ impl GroupState {
         self.retry_at = Some(now + Duration::from_millis(delay + jitter_ms));
     }
 
+    fn note_limit(&mut self, key: &GroupKey, server: &str, reason: &str, now: Instant, jitter: f64) {
+        if self.parsed.as_ref() != Some(key) || self.paused(key, now) {
+            return;
+        }
+        // All limits pause retries across the pool. Only an authenticated
+        // capacity failure can move the next attempt to a different ingress.
+        if reason == "capacity" {
+            if let Some(s) = self.servers.iter_mut().find(|s| s.name() == server) {
+                s.capacity_until = Some(now + Duration::from_secs(15));
+            }
+        }
+        let delay = if reason == "networks" { 5_000 } else { 1_500 };
+        self.backoff(key, now, delay, jitter);
+    }
+
     fn note_open(&mut self, key: &GroupKey) {
         self.note_accepted(key);
         if self.parsed.as_ref() == Some(key) && !self.paused(key, Instant::now()) {
@@ -174,7 +192,7 @@ fn signed_refusal<'a>(head: &'a str, key: &GroupKey, nonce: &str) -> Option<&'a 
     crate::group_key::ct_eq(want.as_bytes(), proof.as_bytes()).then_some(reason)
 }
 
-fn note_refusal(head: &str, key: &GroupKey, nonce: &str, legacy_core: bool) {
+fn note_refusal(head: &str, key: &GroupKey, server: &str, nonce: &str, legacy_core: bool) {
     match signed_refusal(head, key, nonce) {
         Some("superseded") => {
             let first = group_state().lock().unwrap().retire(key);
@@ -183,8 +201,7 @@ fn note_refusal(head: &str, key: &GroupKey, nonce: &str, legacy_core: bool) {
             }
         }
         Some(reason) => {
-            let delay = if reason == "networks" { 5_000 } else { 1_500 };
-            group_state().lock().unwrap().backoff(key, Instant::now(), delay, unit_random());
+            group_state().lock().unwrap().note_limit(key, server, reason, Instant::now(), unit_random());
         }
         None if legacy_core && head.lines().next().and_then(|l| l.split_ascii_whitespace().nth(1)) == Some("404") => {
             // A legacy 404 remains a UI hint. Only a verified 409 stops the key.
@@ -410,11 +427,16 @@ fn pick_server_from(
         return (!skip.iter().any(|s| s == &bootstrap)).then_some((0, bootstrap));
     }
     let eligible = |server: &Server| !skip.iter().any(|s| s == &server.name());
+    let now = Instant::now();
+    let usable = |s: &Server| eligible(s) && s.ok && s.tunnel_ok && !s.benched();
+    let ready = |s: &Server| !s.capacity_until.is_some_and(|t| t > now);
+    // Keep an isolated member usable after backoff if it is the only choice.
+    let alternative = state.servers.iter().any(|s| usable(s) && ready(s));
     let cands: Vec<Cand> = state
         .servers
         .iter()
         .map(|s| Cand {
-            ok: eligible(s) && s.ok && s.tunnel_ok && !s.benched(),
+            ok: usable(s) && (!alternative || ready(s)),
             cpu: s.cpu,
         })
         .collect();
@@ -664,8 +686,8 @@ fn open_tls(
         }
     }
     let sock = sock.ok_or_else(|| "не удалось подключиться".to_string())?;
-    sock.set_read_timeout(Some(budget)).ok();
-    sock.set_write_timeout(Some(budget)).ok();
+    sock.set_read_timeout(Some(budget)).map_err(|e| e.to_string())?;
+    sock.set_write_timeout(Some(budget)).map_err(|e| e.to_string())?;
     STAGES.with(|c| c.set([dns_ms, t_tcp.elapsed().as_millis() as u64, 0]));
     let name = ServerName::try_from(host).map_err(|_| "недопустимое имя сервера".to_string())?;
     let tls = ClientConnection::new(agu2_config(), name).map_err(|e| e.to_string())?;
@@ -679,6 +701,36 @@ fn fresh_nonce() -> Result<String, String> {
         .fill(&mut nonce)
         .map_err(|_| "генератор случайных чисел отказал")?;
     Ok(hex::encode(nonce))
+}
+
+fn connect_reply(
+    budget: Duration,
+    mut read: impl FnMut(Duration, &mut [u8]) -> io::Result<usize>,
+) -> Result<(Vec<u8>, usize), String> {
+    let deadline = Instant::now() + budget;
+    let mut acc = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("нет ответа вовремя".into());
+        }
+        // A blocking socket timeout may surface as WouldBlock on Unix.
+        // Repeating that read indefinitely leaves a stalled handshake alive.
+        let n = read(left, &mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("сервер группы отказал: соединение закрыто".into());
+        }
+        acc.extend_from_slice(&buf[..n]);
+        if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos + 4 <= 4096 {
+                return Ok((acc, pos + 4));
+            }
+        }
+        if acc.len() >= 4096 {
+            return Err("сервер группы отказал: ответ слишком велик".into());
+        }
+    }
 }
 
 fn open_agu2(
@@ -714,24 +766,10 @@ fn open_agu2(
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
 
-    let mut acc = Vec::new();
-    let mut buf = [0u8; 1024];
-    let hdr_end = loop {
-        match stream.read(&mut buf) {
-            Ok(0) => return Err("сервер группы отказал: соединение закрыто".to_string()),
-            Ok(n) => {
-                acc.extend_from_slice(&buf[..n]);
-                if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-                if acc.len() > 4096 {
-                    return Err("сервер группы отказал: ответ слишком велик".to_string());
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    };
+    let (acc, hdr_end) = connect_reply(budget, |left, buf| {
+        sock.set_read_timeout(Some(left))?;
+        rustls::Stream::new(&mut tls, &mut sock).read(buf)
+    })?;
 
     let status = acc
         .split(|&b| b == b'\r' || b == b'\n')
@@ -740,7 +778,7 @@ fn open_agu2(
         .unwrap_or_default();
 
     if status.split_ascii_whitespace().nth(1) != Some("200") || !status.starts_with("HTTP/") {
-        note_refusal(&String::from_utf8_lossy(&acc[..hdr_end]), key, &nonce_hex,
+        note_refusal(&String::from_utf8_lossy(&acc[..hdr_end]), key, server, &nonce_hex,
             status.starts_with("HTTP/") && crate::proxy::is_gate_host(target_host));
         return Err(format!("сервер группы отказал: {}", status));
     }
@@ -751,8 +789,8 @@ fn open_agu2(
         v[2] = t_connect.elapsed().as_millis() as u64;
         c.set(v);
     });
-    sock.set_read_timeout(None).ok();
-    sock.set_write_timeout(None).ok();
+    sock.set_read_timeout(None).map_err(|e| e.to_string())?;
+    sock.set_write_timeout(None).map_err(|e| e.to_string())?;
 
     Ok((tls, sock, acc[hdr_end..].to_vec()))
 }
@@ -1365,7 +1403,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     let head = String::from_utf8_lossy(&raw[..end]).into_owned();
     let body = &raw[end + 4..];
     if head.lines().next().and_then(|l| l.split_ascii_whitespace().nth(1)) != Some("200") {
-        note_refusal(&head, key, &nonce_hex, head.starts_with("HTTP/"));
+        note_refusal(&head, key, server, &nonce_hex, head.starts_with("HTTP/"));
         return Err("сервер отказал".to_string());
     }
     let sig = head
@@ -1723,6 +1761,8 @@ mod tests {
         assert_eq!(signed_refusal(&make("429", "superseded"), &key, "once"), None);
         assert_eq!(signed_refusal(&(retired + "X-AGU2-Proof: x\r\n"), &key, "once"), None);
         assert_eq!(signed_refusal(&make("429", "connections"), &key, "once"), Some("connections"));
+        assert_eq!(signed_refusal(&make("429", "capacity"), &key, "once"), Some("capacity"));
+        assert_eq!(signed_refusal(&make("429", "capacity"), &key, "another"), None);
         assert_eq!(signed_refusal("HTTP/1.1 404 Not Found\r\n", &key, "once"), None);
 
         let mut state = GroupState { parsed: Some(key.clone()), ..Default::default() };
@@ -1753,6 +1793,91 @@ mod tests {
         assert!(state.paused(&key, now + Duration::from_secs(4)));
         assert!(!state.paused(&key, now + Duration::from_secs(5)));
         assert!(!state.retired && state.refusals == 0);
+    }
+
+    #[test]
+    fn capacity_moves_only_new_attempts_and_only_if_an_alternative_is_ready() {
+        let key = GroupKey {
+            host: "a.example".into(), port: 443, tg: 12, code: "aaaaaaaa".into(),
+            issued: 10, user_key: [7; 32],
+        };
+        let other = GroupKey { issued: 11, ..key.clone() };
+        let mut a = Server::new(key.host.clone(), 443);
+        a.cpu = Some(5);
+        let mut b = Server::new("b.example".into(), 443);
+        b.cpu = Some(85);
+        let mut s = GroupState {
+            parsed: Some(key.clone()), servers: vec![a, b], current: Some(0), ..Default::default()
+        };
+        let now = Instant::now();
+        s.note_limit(&other, "a.example:443", "capacity", now, 0.0);
+        assert!(s.retry_at.is_none() && s.servers[0].capacity_until.is_none());
+        s.note_limit(&key, "a.example:443", "capacity", now, 0.0);
+        s.note_limit(&key, "b.example:443", "capacity", now, 0.0);
+        assert!(s.paused(&key, now) && !s.paused(&key, now + Duration::from_secs(2)));
+        assert_eq!(s.retries, 1);
+        assert!(s.servers[1].capacity_until.is_none());
+        assert!(s.active_key().is_some() && s.servers[0].tunnel_ok && !s.servers[0].benched());
+        let pool = Mutex::new(s);
+        assert_eq!(pick_server_from(&pool, &key, &[]).unwrap().0, 1);
+        assert_eq!(pick_server_from(&pool, &key, &["b.example:443".into()]).unwrap().0, 0);
+        {
+            let mut s = pool.lock().unwrap();
+            s.servers[1].tunnel_ok = false;
+        }
+        assert_eq!(pick_server_from(&pool, &key, &[]).unwrap().0, 0);
+        {
+            let mut s = pool.lock().unwrap();
+            s.servers[0].capacity_until = Some(now);
+            s.servers[1].tunnel_ok = true;
+        }
+        assert_eq!(pick_server_from(&pool, &key, &[]).unwrap().0, 0);
+    }
+
+    #[test]
+    fn account_limits_do_not_trigger_a_server_walk() {
+        let key = GroupKey {
+            host: "a.example".into(), port: 443, tg: 1, code: "aaaaaaaa".into(),
+            issued: 10, user_key: [2; 32],
+        };
+        for reason in ["connections", "networks", "frequency"] {
+            let mut s = GroupState {
+                parsed: Some(key.clone()), current: Some(0),
+                servers: vec![Server::new(key.host.clone(), 443), Server::new("b.example".into(), 443)],
+                ..Default::default()
+            };
+            let now = Instant::now();
+            s.note_limit(&key, "a.example:443", reason, now, 0.0);
+            assert!(s.paused(&key, now));
+            assert_eq!(s.paused(&key, now + Duration::from_secs(2)), reason == "networks");
+            assert!(s.servers.iter().all(|v| v.capacity_until.is_none()));
+            assert_eq!(s.current, Some(0));
+            assert!(s.active_key().is_some() && s.refusals == 0);
+        }
+    }
+
+    #[test]
+    fn connect_response_has_a_single_deadline_and_preserves_leftovers() {
+        let budget = Duration::from_secs(2);
+        let mut parts = [b"HTTP/1.1 200 OK\r\n\r".as_slice(), b"\nnext"].into_iter();
+        let (data, end) = connect_reply(budget, |left, b| {
+            assert!(!left.is_zero() && left <= budget);
+            let part = parts.next().unwrap();
+            b[..part.len()].copy_from_slice(part);
+            Ok(part.len())
+        }).unwrap();
+        assert_eq!(&data[end..], b"next");
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            let mut calls = 0;
+            assert!(connect_reply(budget, |_, _| {
+                calls += 1;
+                assert_eq!(calls, 1);
+                Err(io::Error::from(kind))
+            }).is_err());
+        }
+        assert!(connect_reply(Duration::ZERO, |_, _| panic!("expired read")).is_err());
+        assert!(connect_reply(budget, |_, b| Ok(b.len())).is_err());
+        assert!(connect_reply(budget, |_, _| Ok(0)).is_err());
     }
 
     #[test]
