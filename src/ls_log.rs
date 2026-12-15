@@ -60,6 +60,11 @@ const REGION_403_AICODE: &str = "your location is not eligible for this service"
 const INDIVIDUAL_ACCOUNT: &[u8] =
     b"your current account is not eligible for gemini code assist for individuals";
 const ACCOUNT_LOCATION: &[u8] = b"not currently available in your location";
+const UNIFIED_NO_PLANS: &[u8] = b"plans of the unified session: 0 listed;";
+const PERSONAL_LOOKUP_CLEAN: &[u8] = b"(err=<nil>, refusal=\"\", shown=false)";
+const BUSINESS_LOOKUP_CLEAN: &[u8] = b"(err=<nil>, shown=false)";
+const WORKSPACE_TRUE: &[u8] = b"workspace: true";
+const NO_PAID_TIER: &[u8] = b"loadcodeassist response has no paid tier";
 pub const ACCOUNT_LOCATION_RECENT: Duration = Duration::from_secs(20 * 60);
 pub const ACCOUNT_LOCATION_NOTICE: &str =
     "Google отклонил вход в Antigravity: доступ для личных аккаунтов в текущем регионе ограничен";
@@ -362,7 +367,7 @@ fn tally(
         if contains_ci(line, b"\"message\":") {
             context.account_location_body = is_account_location_message(line);
         }
-        if is_account_location_error(line) {
+        if is_no_subscription_error(line) {
             out.account_location += 1;
             continue;
         }
@@ -500,6 +505,19 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
 
 fn is_account_location_message(line: &[u8]) -> bool {
     contains_ci(line, INDIVIDUAL_ACCOUNT) && contains_ci(line, ACCOUNT_LOCATION)
+}
+
+fn is_no_plan_error(line: &[u8]) -> bool {
+    if contains_ci(line, NO_PAID_TIER) {
+        return true;
+    }
+    contains_ci(line, UNIFIED_NO_PLANS)
+        && contains_ci(line, PERSONAL_LOOKUP_CLEAN)
+        && !(contains_ci(line, WORKSPACE_TRUE) && !contains_ci(line, BUSINESS_LOOKUP_CLEAN))
+}
+
+fn is_no_subscription_error(line: &[u8]) -> bool {
+    is_account_location_error(line) || is_no_plan_error(line)
 }
 
 fn is_account_location_error(line: &[u8]) -> bool {
@@ -812,7 +830,7 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
                 Some(OverloadKind::Capacity | OverloadKind::Quota | OverloadKind::NotFound404)
             ) || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
-            let account_location = is_account_location_error(line.as_bytes());
+            let account_location = is_no_subscription_error(line.as_bytes());
             let direct_blocked = is_direct_blocked_10013(line.as_bytes());
             let third_party_8047 = is_third_party_8047(line.as_bytes());
             if refusals == 0
@@ -1385,6 +1403,80 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert_eq!(hits.refusals, 1);
         assert_eq!(tally(reason.as_bytes(), None, &mut context).refusals, 1);
         assert!(!is_account_location_error(b"Gemini Code Assist for individuals"));
+    }
+
+    #[test]
+    fn unified_no_plans_and_no_paid_tier_trigger_account_location() {
+        let Some(now) = crate::utils::local_clock() else {
+            return;
+        };
+        let stamp = if now.second_of_day >= 30 {
+            let sod = now.second_of_day - 30;
+            format!(
+                "I{:02}{:02} {:02}:{:02}:{:02}.000000 1234",
+                now.month,
+                now.day,
+                sod / 3600,
+                (sod / 60) % 60,
+                sod % 60
+            )
+        } else {
+            format!("I{:02}{:02} 00:00:00.000000 1234", now.month, now.day)
+        };
+
+        let unified_line = format!(
+            "{stamp} unified_plans.go:100] Plans of the unified session: 0 listed; \
+             personal lookup done (err=<nil>, refusal=\"\", shown=false), \
+             business lookup skipped (err=<nil>, shown=false); account known: true (by CCPA: true), \
+             Workspace: false, entitlementOverride: false, preserveFreeTier: false\n"
+        );
+        let no_paid_tier_line = format!(
+            "{stamp} auth_provider.go:200] [AuthProvider] ResolveAuthMode: error getting entitlement: \
+             LoadCodeAssist response has no paid tier\n"
+        );
+
+        let mut context = LogContext::default();
+        let unified_hits = tally(unified_line.as_bytes(), None, &mut context);
+        assert_eq!(unified_hits.account_location, 1);
+        assert_eq!(unified_hits.refusals, 0);
+
+        let paid_tier_hits = tally(no_paid_tier_line.as_bytes(), None, &mut context);
+        assert_eq!(paid_tier_hits.account_location, 1);
+        assert_eq!(paid_tier_hits.refusals, 0);
+
+        let unified_path = temp_log("unified_no_plans");
+        append(&unified_path, &unified_line);
+        let h_unified = history(
+            std::slice::from_ref(&unified_path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        assert!(h_unified.account_location.is_some());
+        assert!(h_unified.refused.is_none());
+        let _ = fs::remove_file(unified_path);
+
+        let paid_path = temp_log("no_paid_tier");
+        append(&paid_path, &no_paid_tier_line);
+        let h_paid = history(
+            std::slice::from_ref(&paid_path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        assert!(h_paid.account_location.is_some());
+        assert!(h_paid.refused.is_none());
+        let _ = fs::remove_file(paid_path);
+
+        let negative_cases = [
+            "Plans of the unified session: 1 listed; personal lookup done (err=<nil>, refusal=\"\", shown=false), business lookup skipped (err=<nil>, shown=false); Workspace: false",
+            "Plans of the unified session: 0 listed; personal lookup failed (err=Post \"https://cloudcode-pa.googleapis.com\": EOF, refusal=\"\", shown=false), business lookup skipped (err=<nil>, shown=false); Workspace: false",
+            "Plans of the unified session: 0 listed; personal lookup done (err=<nil>, refusal=\"UNSUPPORTED_LOCATION\", shown=false), business lookup skipped (err=<nil>, shown=false); Workspace: false",
+            "Plans of the unified session: 0 listed; personal lookup skipped (err=<nil>, refusal=\"\", shown=false), business lookup failed (err=context deadline exceeded, shown=false); account known: true (by CCPA: false), Workspace: true, entitlementOverride: false, preserveFreeTier: false",
+        ];
+        for case in negative_cases {
+            let line = format!("{stamp} unified_plans.go:100] {case}\n");
+            let hits = tally(line.as_bytes(), None, &mut LogContext::default());
+            assert_eq!(hits.account_location, 0, "unexpected match for {case}");
+        }
     }
 
     fn refusals_in(path: &Path, from: Option<u64>) -> (u64, usize) {
