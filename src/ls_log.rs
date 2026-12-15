@@ -592,8 +592,27 @@ pub fn candidate_logs() -> Vec<PathBuf> {
         }
     }
     for app_dir in CLI_APP_DIRS {
-        if let Some(cli) = newest_cli_log(app_dir) {
-            out.push(cli);
+        if let Some(dir) = cli_log_dir(app_dir) {
+            for cli in recent_cli_logs_in(&dir, CLI_LOG_HORIZON, MAX_CLI_LOGS_PER_DIR) {
+                if !out.contains(&cli) {
+                    out.push(cli);
+                }
+            }
+        }
+    }
+    for sub in ORCA_CLI_LOG_SUBDIRS {
+        let dir = root.join(sub);
+        for cli in recent_cli_logs_in(&dir, CLI_LOG_HORIZON, MAX_CLI_LOGS_PER_DIR) {
+            if !out.contains(&cli) {
+                out.push(cli);
+            }
+        }
+    }
+    for dir in orca_session_log_dirs(&root) {
+        for cli in recent_cli_logs_in(&dir, CLI_LOG_HORIZON, MAX_CLI_LOGS_PER_DIR) {
+            if !out.contains(&cli) {
+                out.push(cli);
+            }
         }
     }
     out
@@ -607,24 +626,66 @@ pub fn candidate_logs() -> Vec<PathBuf> {
 /// there, in the same glog format, and nowhere else.
 const CLI_APP_DIRS: [&str; 2] = ["antigravity-cli", "antigravity"];
 
-/// One backend's current session log: the newest `cli-*.log` in its folder.
-fn newest_cli_log(app_dir: &str) -> Option<PathBuf> {
+/// Orca-owned `agy` chat homes (`--gemini-dir <userData>/Orca/<folder> --app-data-dir antigravity-acp`).
+const ORCA_CLI_LOG_SUBDIRS: [&str; 2] = [
+    "Orca/antigravity-agy-chat/antigravity-acp/log",
+    "Orca/antigravity-chat/antigravity-acp/log",
+];
+
+/// Matches `gate::ANSWER_RECENT` so short-lived `agy usage` / discovery runs
+/// cannot push an active long-lived `agy acp` session log out of sight.
+const CLI_LOG_HORIZON: Duration = Duration::from_secs(12 * 60 * 60);
+const MAX_CLI_LOGS_PER_DIR: usize = 16;
+
+const MAX_ORCA_SESSION_SLOTS: usize = 16;
+
+fn orca_session_log_dirs(profile_root: &Path) -> Vec<PathBuf> {
+    let sessions = profile_root.join("Orca").join("agy-sessions");
+    let Ok(entries) = fs::read_dir(sessions) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .take(MAX_ORCA_SESSION_SLOTS)
+        .map(|e| e.path().join("log"))
+        .filter(|log_dir| log_dir.is_dir())
+        .collect()
+}
+
+fn cli_log_dir(app_dir: &str) -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    let dir = PathBuf::from(home)
-        .join(".gemini")
-        .join(app_dir)
-        .join("log");
-    fs::read_dir(dir)
-        .ok()?
+    Some(PathBuf::from(home).join(".gemini").join(app_dir).join("log"))
+}
+
+fn is_agy_log_file_name(name: &str) -> bool {
+    (name.starts_with("cli-") || name.starts_with("acp-server-")) && name.ends_with(".log")
+}
+
+/// Recent `cli-*.log` and `acp-server-*.log` files in `dir`, newest first.
+/// Keeping multiple active logs prevents periodic `agy usage` / discovery
+/// invocations from hiding a long-lived `agy acp` session log that is still
+/// receiving model answers.
+fn recent_cli_logs_in(dir: &Path, max_age: Duration, limit: usize) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut logs: Vec<_> = entries
         .flatten()
         .filter(|e| {
             let n = e.file_name();
-            let n = n.to_string_lossy();
-            n.starts_with("cli-") && n.ends_with(".log")
+            is_agy_log_file_name(&n.to_string_lossy())
         })
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .max_by(|(ma, pa), (mb, pb)| ma.cmp(mb).then_with(|| pa.cmp(pb)))
-        .map(|(_, p)| p)
+        .filter_map(|e| {
+            let modified = e.metadata().ok()?.modified().ok()?;
+            if modified.elapsed().unwrap_or(Duration::ZERO) > max_age {
+                return None;
+            }
+            Some((modified, e.path()))
+        })
+        .collect();
+    logs.sort_by(|(ma, pa), (mb, pb)| mb.cmp(ma).then_with(|| pb.cmp(pa)));
+    logs.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
 /// The most recently modified sub-folder of `logs`, i.e. the IDE's current
@@ -2220,5 +2281,31 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert!(is_third_party_8047(fetch_models));
         assert!(!is_third_party_8047(via_proxy));
         assert!(!is_third_party_8047(ours));
+    }
+
+    #[test]
+    fn recent_cli_logs_in_keeps_parallel_acp_log_alongside_newer_usage_logs() {
+        let dir = std::env::temp_dir().join(format!("ag_unlocker_cli_logs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let acp_log = dir.join("cli-20261214_115325.log");
+        let acp_server_log = dir.join("acp-server-20261215_122155-18292.log");
+        let usage_log = dir.join("cli-20261214_120342.log");
+        let ignored = dir.join("other.log");
+        fs::write(&acp_log, "acp\n").expect("write acp");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&acp_server_log, "acp-server\n").expect("write acp-server");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&usage_log, "usage\n").expect("write usage");
+        fs::write(&ignored, "ignored\n").expect("write ignored");
+
+        let found = recent_cli_logs_in(&dir, Duration::from_secs(60), 16);
+        assert_eq!(found, vec![usage_log.clone(), acp_server_log, acp_log]);
+
+        let limited = recent_cli_logs_in(&dir, Duration::from_secs(60), 1);
+        assert_eq!(limited, vec![usage_log]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

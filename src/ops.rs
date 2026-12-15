@@ -2875,12 +2875,13 @@ const AG_SHELLS: [&str; 2] = ["Antigravity.exe", "Antigravity IDE.exe"];
 /// closed for the user - unsaved work there is not ours to risk. Everything else
 /// started at logon holds the variable too (measured: dozens of processes) and
 /// never reads it, so it is not worth a line.
-const EXTENSION_HOSTS: [&str; 5] = [
+const EXTENSION_HOSTS: [&str; 6] = [
     "Code.exe",
     "Code - Insiders.exe",
     "Cursor.exe",
     "Windsurf.exe",
     "VSCodium.exe",
+    "Orca.exe",
 ];
 
 /// Restarts the Antigravity windows whose environment still names the proxy
