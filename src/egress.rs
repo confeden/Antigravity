@@ -77,15 +77,15 @@ pub fn detect() -> Option<Egress> {
 #[cfg(target_os = "windows")]
 pub fn detect() -> Option<Egress> {
     const SCRIPT: &str = "\
-$vpnRx='Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad|Surfshark|ExpressVPN|Windscribe|WARP|tun2proxy|sing-box|\\bVPN\\b'; \
+$vpnRx='Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad|Surfshark|ExpressVPN|Windscribe|WARP|tun2proxy|sing-box|sing-tun|\\bVPN\\b'; \
 $all=@(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'}); \
 $vpn_if=@($all | Where-Object {$_.InterfaceType -in 23,131 -or \"$($_.Name) $($_.InterfaceDescription)\" -match $vpnRx} | ForEach-Object {$_.ifIndex}); \
 $phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up' -and $vpn_if -notcontains $_.ifIndex} | ForEach-Object {$_.ifIndex}); \
 $bridges=@($all | Where-Object {$_.Virtual -and $_.InterfaceType -eq 6 -and $vpn_if -notcontains $_.ifIndex -and $_.InterfaceDescription -match 'Hyper-V Virtual Ethernet|Network Adapter Multiplexor|MAC Bridge'} | ForEach-Object {$_.ifIndex}); \
 $isp=@($phys + $bridges | Select-Object -Unique); \
 $def=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue); \
-$split=@(Get-NetRoute -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -PolicyStore ActiveStore -ErrorAction SilentlyContinue | \
-  Where-Object {$isp -notcontains $_.ifIndex}); \
+$split=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | \
+  Where-Object {$isp -notcontains $_.ifIndex -and $_.DestinationPrefix -ne '224.0.0.0/4' -and ([int]($_.DestinationPrefix -split '/')[1]) -le 5}); \
 $mine=@($def | Where-Object {$isp -contains $_.ifIndex -and $_.NextHop -ne '0.0.0.0'}); \
 if ($mine.Count -eq 0) { 'none' } else { \
   $best=$mine | Sort-Object {[int]$_.RouteMetric + \
@@ -198,7 +198,7 @@ pub fn read() -> Reading {
          $rid=@(Get-Process -Name '{relay}' -ErrorAction SilentlyContinue | \
            ForEach-Object {{$_.Id}}); \
          if ($ids.Count -eq 0 -and $rid.Count -eq 0) {{ 'none' }} else {{ \
-           $vpnRx='Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad|Surfshark|ExpressVPN|Windscribe|WARP|tun2proxy|sing-box|\\bVPN\\b'; \
+           $vpnRx='Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad|Surfshark|ExpressVPN|Windscribe|WARP|tun2proxy|sing-box|sing-tun|\\bVPN\\b'; \
            $all=@(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | \
              Where-Object {{$_.Status -eq 'Up'}}); \
            $vpn=@($all | \
