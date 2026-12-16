@@ -79,6 +79,16 @@ fn vpn_product(names: &str) -> Option<&'static str> {
     found.next().is_none().then_some(first)
 }
 
+fn is_host_bridge_adapter(names_lower: &str) -> bool {
+    [
+        "hyper-v virtual ethernet",
+        "network adapter multiplexor",
+        "mac bridge",
+    ]
+    .iter()
+    .any(|tag| names_lower.contains(tag))
+}
+
 fn classify(kind: u32, hardware: bool, names: &str) -> Option<Link> {
     if kind == ip::IF_TYPE_SOFTWARE_LOOPBACK {
         return None;
@@ -92,9 +102,13 @@ fn classify(kind: u32, hardware: bool, names: &str) -> Option<Link> {
     let names = names.to_ascii_lowercase();
     let product = vpn_product(&names);
     let known = ["wintun", "wireguard", "openvpn", "tap-windows", "tun2proxy", "sing-box"];
-    (product.is_some() || known.iter().any(|tag| names.contains(tag))
-        || names.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == "vpn"))
-        .then_some(Link::Vpn(product))
+    if product.is_some()
+        || known.iter().any(|tag| names.contains(tag))
+        || names.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == "vpn")
+    {
+        return Some(Link::Vpn(product));
+    }
+    (kind == ip::IF_TYPE_ETHERNET_CSMACD && is_host_bridge_adapter(&names)).then_some(Link::Physical)
 }
 
 fn link(index: u32) -> Option<Link> {
@@ -258,6 +272,18 @@ mod tests {
         assert_eq!(classify(53, false, "Private Office Wintun"), Some(Link::Vpn(None)));
         assert_eq!(classify(53, false, "Unhappy virtual adapter"), None);
         assert_eq!(classify(6, true, "Happ Tunnel"), Some(Link::Physical));
+        assert_eq!(
+            classify(6, false, "vEthernet (External) Hyper-V Virtual Ethernet Adapter"),
+            Some(Link::Physical)
+        );
+        assert_eq!(
+            classify(6, false, "Network Bridge MAC Bridge Miniport"),
+            Some(Link::Physical)
+        );
+        assert_eq!(
+            classify(6, false, "vEthernet (External) Hyper-V Virtual Ethernet Adapter VPN"),
+            Some(Link::Vpn(None))
+        );
         assert_eq!(vpn_product("Tailscale Happ Tunnel"), None);
         assert_eq!(vpn_product("ProtonVPN WireGuard Tunnel"), Some("Proton VPN"));
     }

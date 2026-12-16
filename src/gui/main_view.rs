@@ -2105,6 +2105,30 @@ fn advanced_network(app: &mut App, ui: &mut egui::Ui) {
     if let Some(facts) = facts.as_ref().filter(|f| !f.relay_uses_vpn) {
         vpn_exclusion_button(app, ui, facts);
     }
+    #[cfg(windows)]
+    {
+        ui.separator();
+        let hint = "Использовать таблицу маршрутов Windows вместо привязки к физическому адаптеру (для split tunneling VPN или жёсткого Kill Switch).";
+        let colors = theme::palette(ui);
+        if widgets::switch_row(
+            ui,
+            &mut app.paid_system_route,
+            true,
+            "Системная маршрутизация для PAID",
+            |ui| {
+                control_label(
+                    ui,
+                    widgets::ROUTE,
+                    "Системная маршрутизация для PAID",
+                    hint,
+                );
+                ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
+            },
+        ) {
+            app.worker
+                .send(Cmd::SetPaidSystemRoute(app.paid_system_route));
+        }
+    }
     ui.separator();
     providers_list(app, ui);
 }
@@ -3425,6 +3449,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -3525,6 +3550,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -3642,6 +3668,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -3881,6 +3908,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
             last_icon_dark: None,
         };
         let run_overview = |app: &mut App| {
@@ -4133,6 +4161,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
             last_icon_dark: None,
         };
         let settings_out = ctx.run_ui(
@@ -4230,6 +4259,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
             last_icon_dark: None,
         };
 
@@ -4352,6 +4382,7 @@ mod panel_tests {
             last_paid_restart_check: None,
             frames: 4,
             theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
             last_icon_dark: None,
         };
         let row = InstallRow {

@@ -52,6 +52,8 @@ const STOREFRONT_CONNECT_PATH: &str = "/store/api/device/connect";
 // The gateway can retry each of two Store calls (2 * 4 s + 250 ms per
 // call), and the destination dial between them can take another 5 s.
 const TUNNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+// Matches gateway.py TUNNEL_IDLE_TIMEOUT (300s) so reasoning pauses do not drop active PAID streams at 60s.
+const PAID_TUNNEL_IDLE_LIMIT: Duration = Duration::from_secs(300);
 const ROUTE_DIR_READ_TIMEOUT: Duration = Duration::from_secs(4);
 const ROUTE_DIR_DEFAULT_TTL: Duration = Duration::from_secs(60);
 const ROUTE_DIR_FAIL_BACKOFF: Duration = Duration::from_secs(30);
@@ -89,15 +91,31 @@ impl From<DeviceError> for String {
 
 pub fn connection_note() -> String {
     let message = "Связь с серверами PAID не установлена. Вероятно, ваш провайдер или VPN мешают соединению.";
+    let mut paths = Vec::new();
     match std::env::current_exe() {
-        Ok(exe) => format!(
-            "{message} Отключите VPN или добавьте в его исключения эту программу:\n{}",
-            exe.display()
-        ),
-        Err(error) => format!(
-            "{message} Отключите VPN. Не удалось определить путь к программе: {error}"
-        ),
+        Ok(exe) => paths.push(exe.display().to_string()),
+        Err(error) => {
+            return format!(
+                "{message} Отключите VPN. Не удалось определить путь к программе: {error}"
+            );
+        }
     }
+    #[cfg(windows)]
+    {
+        let relay = crate::background::installed_exe();
+        let relay_str = relay.display().to_string();
+        if !paths.iter().any(|p| p.eq_ignore_ascii_case(&relay_str)) {
+            paths.push(relay_str);
+        }
+    }
+    #[cfg(windows)]
+    let hint = "\nПри раздельном туннелировании VPN можно также включить «Системная маршрутизация для PAID» в «Настройки» → «Дополнительные параметры сети».";
+    #[cfg(not(windows))]
+    let hint = "";
+    format!(
+        "{message} Отключите VPN или добавьте в его исключения:\n{}{hint}",
+        paths.join("\n")
+    )
 }
 
 static CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -650,8 +668,12 @@ impl Device {
         )
         .into_bytes();
         request.extend(body);
-        let mut reply = request_gateway(&request, API_REPLY_TIMEOUT)
-            .map_err(|_| DeviceError::Unreachable)?;
+        let mut reply = request_gateway(&request, API_REPLY_TIMEOUT).map_err(|err| {
+            let msg = format!("PAID API /v1/device/{action} не удался: {err}");
+            crate::dns_forwarder::log_proxy(&msg);
+            crate::portable_log::write("paid-api", &msg);
+            DeviceError::Unreachable
+        })?;
         let length = reply.length.ok_or("Шлюз не указал размер ответа")?;
         if length > 8192 {
             return Err("Слишком большой ответ шлюза".into());
@@ -660,7 +682,12 @@ impl Device {
         reply
             .stream()
             .read_exact(&mut data)
-            .map_err(|_| DeviceError::Unreachable)?;
+            .map_err(|err| {
+                let msg = format!("PAID API /v1/device/{action} оборвался при чтении: {err}");
+                crate::dns_forwarder::log_proxy(&msg);
+                crate::portable_log::write("paid-api", &msg);
+                DeviceError::Unreachable
+            })?;
         let data: serde_json::Value =
             serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         if reply.status == 200 {
@@ -1779,6 +1806,7 @@ fn fetch_routes_from_router() -> Option<ParsedRoutes> {
         .and_then(|d| route_auth_header(&d, crate::gate::now_unix()))
         .map(|tok| format!("X-AIU-Route-Token: {tok}\r\n"))
         .unwrap_or_default();
+    let mut connector = PaidConnector::current();
     for relay in relays {
         let req = format!(
             "GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\n{auth_line}Connection: close\r\n\r\n"
@@ -1788,7 +1816,8 @@ fn fetch_routes_from_router() -> Option<ParsedRoutes> {
                 continue;
             };
             for ip in addrs {
-                let Ok(mut reply) = request_at(
+                let Ok(mut reply) = request_at_with_connector(
+                    &mut connector,
                     SocketAddr::new(ip, port),
                     &format!("{relay}:{port}"),
                     &relay,
@@ -2230,8 +2259,83 @@ fn apply_gateway_outcome(plan: &[RouteHop], idx: usize, status: u16, degraded_ho
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaidConnectPlan {
+    /// Always use the Windows routing table (`if_index = 0`).
+    SystemOnly,
+    /// Try the detected ISP interface first; fall back to system route on connect failure.
+    PinnedThenSystem(u32),
+}
+
+#[cfg(windows)]
+fn choose_paid_connect_plan(
+    system_route_pref: bool,
+    egress: Option<crate::egress::Egress>,
+) -> PaidConnectPlan {
+    if system_route_pref {
+        return PaidConnectPlan::SystemOnly;
+    }
+    match egress {
+        Some(e) if e.vpn_active && e.if_index != 0 => PaidConnectPlan::PinnedThenSystem(e.if_index),
+        // No VPN active -> default route IS the ISP link.
+        // No egress detected -> degrade to system route instead of failing with AddrNotAvailable.
+        _ => PaidConnectPlan::SystemOnly,
+    }
+}
+
+struct PaidConnector {
+    #[cfg(windows)]
+    plan: PaidConnectPlan,
+    #[cfg(windows)]
+    system_fallback_failures: u8,
+}
+
+impl PaidConnector {
+    fn current() -> Self {
+        Self {
+            #[cfg(windows)]
+            plan: choose_paid_connect_plan(
+                crate::settings::paid_system_route(),
+                crate::dns_forwarder::cached_egress(),
+            ),
+            #[cfg(windows)]
+            system_fallback_failures: 0,
+        }
+    }
+
+    fn connect(&mut self, addr: SocketAddr) -> io::Result<TcpStream> {
+        #[cfg(windows)]
+        match self.plan {
+            PaidConnectPlan::SystemOnly => crate::net::connect(addr, CONNECT_TIMEOUT, 0),
+            PaidConnectPlan::PinnedThenSystem(isp) => {
+                match crate::net::connect(addr, CONNECT_TIMEOUT, isp) {
+                    Ok(sock) => Ok(sock),
+                    Err(pin_err) if self.system_fallback_failures < 2 => {
+                        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                            Ok(sock) => Ok(sock),
+                            Err(_) => {
+                                if addr.is_ipv4() {
+                                    self.system_fallback_failures += 1;
+                                }
+                                Err(pin_err)
+                            }
+                        }
+                    }
+                    Err(pin_err) => Err(pin_err),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        }
+    }
+}
+
 fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
     let plan = current_route_plan();
+    let mut connector = PaidConnector::current();
     let (idx, reply, degraded_hosts) = execute_gateway_hops_tracked(
         &plan,
         reply_timeout,
@@ -2240,7 +2344,8 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
             let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
             let mut last_v4_err: Option<io::Error> = None;
             for &ip in &addresses {
-                match request_at(
+                match request_at_with_connector(
+                    &mut connector,
                     SocketAddr::new(ip, hop.port),
                     &hop.label(),
                     &hop.tls_sni,
@@ -2265,6 +2370,19 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
     Ok(reply)
 }
 
+fn request_at_with_connector(
+    connector: &mut PaidConnector,
+    addr: SocketAddr,
+    route_label: &str,
+    tls_sni: &str,
+    request: &[u8],
+    reply_timeout: Duration,
+) -> io::Result<Reply> {
+    let socket = connector.connect(addr)?;
+    request_on_socket(socket, route_label, tls_sni, request, tls_config(), reply_timeout)
+}
+
+#[cfg(test)]
 fn request_at(
     addr: SocketAddr,
     route_label: &str,
@@ -2272,20 +2390,8 @@ fn request_at(
     request: &[u8],
     reply_timeout: Duration,
 ) -> io::Result<Reply> {
-    #[cfg(windows)]
-    let socket = {
-        let isp = crate::dns_forwarder::isp_interface();
-        if isp == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "Нет физического интерфейса для связи со шлюзом PAID",
-            ));
-        }
-        crate::net::connect(addr, CONNECT_TIMEOUT, isp)?
-    };
-    #[cfg(not(windows))]
-    let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    request_on_socket(socket, route_label, tls_sni, request, tls_config(), reply_timeout)
+    let mut connector = PaidConnector::current();
+    request_at_with_connector(&mut connector, addr, route_label, tls_sni, request, reply_timeout)
 }
 
 #[cfg(test)]
@@ -2661,14 +2767,21 @@ fn serve_with_reply_impl(
     reply.socket.set_read_timeout(None).ok();
     reply.socket.set_write_timeout(None).ok();
     let mut verify_at = Instant::now();
-    let outcome = crate::group::tls_pump_report(client, reply.tls, reply.socket, Vec::new(), || {
-        let now = Instant::now();
-        if now < verify_at {
-            return true;
-        }
-        verify_at = now + Duration::from_millis(250);
-        keep_open()
-    });
+    let outcome = crate::group::tls_pump_report_with_idle(
+        client,
+        reply.tls,
+        reply.socket,
+        Vec::new(),
+        PAID_TUNNEL_IDLE_LIMIT,
+        || {
+            let now = Instant::now();
+            if now < verify_at {
+                return true;
+            }
+            verify_at = now + Duration::from_millis(250);
+            keep_open()
+        },
+    );
     let why_code = match outcome.why {
         crate::group::PumpEnd::Client => "client_eof",
         crate::group::PumpEnd::Upstream => "upstream_eof",
@@ -2676,6 +2789,15 @@ fn serve_with_reply_impl(
         crate::group::PumpEnd::NoAnswer => "no_answer_timeout",
         crate::group::PumpEnd::Stopped => "paid_disabled",
     };
+    if outcome.why == crate::group::PumpEnd::Idle && (is_gate || is_logged_paid_ai_host(host)) {
+        on_info(&format!(
+            "PAID таймаут простоя [conn={conn_id}] host={host}:{port} via={} dur={}ms in={}B out={}B",
+            reply.route,
+            outcome.duration.as_millis(),
+            outcome.to_client,
+            outcome.to_upstream
+        ));
+    }
     let dropped_mid_stream = outcome.io_err.is_some()
         || (is_gate
             && (outcome.why == crate::group::PumpEnd::NoAnswer
@@ -4191,5 +4313,48 @@ mod tests {
         assert_eq!(parts[2].len(), 32);
         assert!(parts[2].bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(tok1, tok2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn choose_paid_connect_plan_covers_system_route_and_vpn_modes() {
+        use crate::egress::Egress;
+
+        let vpn_eg = Egress {
+            if_index: 12,
+            vpn_active: true,
+        };
+        assert_eq!(
+            choose_paid_connect_plan(true, Some(vpn_eg)),
+            PaidConnectPlan::SystemOnly
+        );
+        assert_eq!(
+            choose_paid_connect_plan(false, None),
+            PaidConnectPlan::SystemOnly
+        );
+        assert_eq!(
+            choose_paid_connect_plan(
+                false,
+                Some(Egress {
+                    if_index: 12,
+                    vpn_active: false,
+                })
+            ),
+            PaidConnectPlan::SystemOnly
+        );
+        assert_eq!(
+            choose_paid_connect_plan(
+                false,
+                Some(Egress {
+                    if_index: 0,
+                    vpn_active: true,
+                })
+            ),
+            PaidConnectPlan::SystemOnly
+        );
+        assert_eq!(
+            choose_paid_connect_plan(false, Some(vpn_eg)),
+            PaidConnectPlan::PinnedThenSystem(12)
+        );
     }
 }

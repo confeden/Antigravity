@@ -154,6 +154,12 @@ pub struct Settings {
     /// UI color theme preference (`system`, `light`, or `dark`).
     #[serde(default)]
     pub theme: ThemeMode,
+
+    /// Windows PAID only: skip IP_UNICAST_IF pinning and always use the Windows
+    /// routing table for PAID gateway connections (helpful with VPN split
+    /// tunneling or strict kill switches).
+    #[serde(default)]
+    pub paid_system_route: bool,
 }
 
 impl Default for Settings {
@@ -182,6 +188,7 @@ impl Default for Settings {
             own_proxy_enabled: false,
             manual_paths: Vec::new(),
             theme: ThemeMode::System,
+            paid_system_route: false,
         }
     }
 }
@@ -510,6 +517,10 @@ pub fn debug_route() -> String {
     cached().debug_route.clone()
 }
 
+pub fn paid_system_route() -> bool {
+    cached().paid_system_route
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -656,5 +667,20 @@ mod tests {
             let parsed = parse(&json).unwrap();
             assert_eq!(parsed.theme, mode);
         }
+    }
+
+    #[test]
+    fn paid_system_route_defaults_to_false_and_round_trips() {
+        assert!(!Settings::default().paid_system_route);
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.paid_system_route);
+
+        let enabled = Settings {
+            paid_system_route: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.paid_system_route);
     }
 }

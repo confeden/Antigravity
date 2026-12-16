@@ -888,7 +888,14 @@ mod tests {
 
             let note = activation.status_message().unwrap();
             assert!(note.starts_with("Связь с серверами PAID не установлена."));
-            assert_eq!(note.lines().last(), Some(exe.to_string_lossy().as_ref()));
+            assert!(note.lines().any(|line| line == exe.to_string_lossy().as_ref()));
+            #[cfg(windows)]
+            {
+                assert!(note.lines().any(|line| {
+                    line == crate::background::installed_exe().to_string_lossy().as_ref()
+                }));
+                assert!(note.contains("Системная маршрутизация для PAID"));
+            }
             assert!(activation.take_logs().is_empty());
         }
 

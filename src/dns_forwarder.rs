@@ -198,7 +198,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 80 = Add a verified VPN product to Windows forwarding warnings.
 /// 81 = Detect stale Windows WFP relay App IDs after volume-number changes and report PAID proxy bind blockers.
 /// 82 = Cut idle DNS/probe churn: per-IP proxy TTL, per-domain candidates, negative probe cache, and skip unused 15s warm loop.
-pub const RELAY_VERSION: u32 = 83;
+/// 84 = Support Hyper-V/bridge ISP adapters, PAID system routing/fallback, and 300s PAID stream idle timeout.
+pub const RELAY_VERSION: u32 = 84;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -255,8 +256,17 @@ const EGRESS_RETRY: Duration = Duration::from_secs(30);
 const VPN_CHECK_EVERY: Duration = Duration::from_secs(4 * 60);
 const LOG_LIMIT_BYTES: u64 = 64 * 1024;
 
-/// Interface index, when it was learned, and how long that answer is good for.
-static EGRESS_CACHE: Mutex<Option<(u32, Instant, Duration)>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct CachedEgress {
+    egress: Option<egress::Egress>,
+    best_if: Option<u32>,
+    at: Instant,
+    good_for: Duration,
+}
+
+/// Last detected egress, the OS default-route interface at that moment, when it
+/// was learned, and how long that answer is good for.
+static EGRESS_CACHE: Mutex<Option<CachedEgress>> = Mutex::new(None);
 
 /// The log lives under the user profile, not next to the exe: the relay runs
 /// unelevated, and the directory an administrator installed it into is not
@@ -435,37 +445,53 @@ pub fn log_race(name: &str, heard: &[&str], had_reference: bool) {
     ));
 }
 
-fn invalidate_interface() {
+pub(crate) fn invalidate_interface() {
     if let Ok(mut c) = EGRESS_CACHE.lock() {
         *c = None;
     }
 }
 
 fn cache_egress(eg: Option<&egress::Egress>) {
-    let (idx, good_for) = match eg {
-        Some(e) => (e.if_index, EGRESS_TTL),
-        None => (0, EGRESS_RETRY),
+    let good_for = if eg.is_some() { EGRESS_TTL } else { EGRESS_RETRY };
+    let best_if = if cfg!(test) {
+        None
+    } else {
+        net::best_interface(std::net::Ipv4Addr::new(8, 8, 8, 8))
     };
     if let Ok(mut cache) = EGRESS_CACHE.lock() {
-        *cache = Some((idx, Instant::now(), good_for));
+        *cache = Some(CachedEgress {
+            egress: eg.copied(),
+            best_if,
+            at: Instant::now(),
+            good_for,
+        });
     }
 }
 
-pub(crate) fn isp_interface() -> u32 {
+pub(crate) fn cached_egress() -> Option<egress::Egress> {
     if let Ok(cache) = EGRESS_CACHE.lock() {
-        if let Some((idx, at, good_for)) = *cache {
-            if at.elapsed() < good_for {
-                return idx;
+        if let Some(entry) = *cache {
+            if entry.at.elapsed() < entry.good_for {
+                let route_changed = entry.best_if.is_some()
+                    && !cfg!(test)
+                    && net::best_interface(std::net::Ipv4Addr::new(8, 8, 8, 8)) != entry.best_if;
+                if !route_changed {
+                    return entry.egress;
+                }
             }
         }
     }
-    // 0 means "use the routing table" - the right degradation when there is no
-    // physical egress to name, but a poor thing to remember for long: at logon
-    // the network is often simply not up yet, and caching the miss would leave
-    // half an hour of unsubstituted answers.
+    // `None` means "use the routing table" - the right degradation when there is
+    // no ISP egress to name, but a poor thing to remember for long: at logon the
+    // network is often simply not up yet, and caching the miss would leave half
+    // an hour of unsubstituted answers.
     let eg = egress::detect();
     cache_egress(eg.as_ref());
-    eg.map_or(0, |e| e.if_index)
+    eg
+}
+
+pub(crate) fn isp_interface() -> u32 {
+    cached_egress().map_or(0, |e| e.if_index)
 }
 
 /// Relays one query and reports which provider answered and whether that answer
@@ -1861,11 +1887,21 @@ mod tests {
     fn a_detected_interface_is_cached_and_droppable() {
         invalidate_interface();
         assert!(EGRESS_CACHE.lock().unwrap().is_none());
+        let eg = egress::Egress {
+            if_index: 17,
+            vpn_active: true,
+        };
         if let Ok(mut c) = EGRESS_CACHE.lock() {
-            *c = Some((17, Instant::now(), EGRESS_TTL));
+            *c = Some(CachedEgress {
+                egress: Some(eg),
+                best_if: None,
+                at: Instant::now(),
+                good_for: EGRESS_TTL,
+            });
         }
         // Served from the cache: no detection runs, so no process is spawned.
         assert_eq!(isp_interface(), 17);
+        assert_eq!(cached_egress(), Some(eg));
         invalidate_interface();
         assert!(EGRESS_CACHE.lock().unwrap().is_none());
     }
@@ -1877,12 +1913,20 @@ mod tests {
         invalidate_interface();
         if let Ok(mut c) = EGRESS_CACHE.lock() {
             // Learned long ago, and only ever good for a moment.
-            *c = Some((17, Instant::now() - Duration::from_secs(60), EGRESS_RETRY));
+            *c = Some(CachedEgress {
+                egress: Some(egress::Egress {
+                    if_index: 17,
+                    vpn_active: false,
+                }),
+                best_if: None,
+                at: Instant::now() - Duration::from_secs(60),
+                good_for: EGRESS_RETRY,
+            });
         }
         let stale = EGRESS_CACHE
             .lock()
             .unwrap()
-            .map(|(_, at, good_for)| at.elapsed() >= good_for);
+            .map(|entry| entry.at.elapsed() >= entry.good_for);
         assert_eq!(stale, Some(true));
         invalidate_interface();
     }
@@ -1899,12 +1943,14 @@ mod tests {
     fn cache_egress_populates_isp_interface_without_shell() {
         let eg = egress::Egress {
             if_index: 42,
-            vpn_active: false,
+            vpn_active: true,
         };
         cache_egress(Some(&eg));
         assert_eq!(isp_interface(), 42);
+        assert_eq!(cached_egress(), Some(eg));
         cache_egress(None);
         assert_eq!(isp_interface(), 0);
+        assert_eq!(cached_egress(), None);
         invalidate_interface();
     }
 

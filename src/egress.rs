@@ -30,10 +30,10 @@ use crate::utils::{powershell, powershell_within};
 // between them per query. This module has one job: naming the interface those
 // queries must leave through.
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Egress {
     pub if_index: u32,
-    /// True when some non-physical adapter also holds a default route - i.e. a
+    /// True when some non-ISP adapter also holds a default route - i.e. a
     /// tunnel is up and the NRPT path alone cannot work.
     pub vpn_active: bool,
 }
@@ -67,24 +67,31 @@ pub fn detect() -> Option<Egress> {
     })
 }
 
-/// The default route that belongs to real hardware. `Get-NetAdapter -Physical`
-/// drops WireGuard/TAP tunnels and the Hyper-V/VMware virtual switches in one
-/// go, and requiring a real next hop drops host-only adapters, which carry a
-/// gateway address but no default route.
+/// The default route that belongs to the ISP-facing host interface: physical
+/// NICs plus external virtual switches / host bridges (Hyper-V `vEthernet`,
+/// Windows Network Bridge, NIC Teaming), excluding VPN/tunnel adapters.
+///
+/// Requiring a real next hop (`0.0.0.0/0` with `NextHop -ne '0.0.0.0'`) drops
+/// host-only, Internal/Private/Default Hyper-V switches, and WSL/Docker
+/// adapters, which have no host default route.
 #[cfg(target_os = "windows")]
 pub fn detect() -> Option<Egress> {
     const SCRIPT: &str = "\
-$phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
-  Where-Object {$_.Status -eq 'Up'} | ForEach-Object {$_.ifIndex}); \
+$vpnRx='Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad|Surfshark|ExpressVPN|Windscribe|WARP|tun2proxy|sing-box|\\bVPN\\b'; \
+$all=@(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'}); \
+$vpn_if=@($all | Where-Object {$_.InterfaceType -in 23,131 -or \"$($_.Name) $($_.InterfaceDescription)\" -match $vpnRx} | ForEach-Object {$_.ifIndex}); \
+$phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up' -and $vpn_if -notcontains $_.ifIndex} | ForEach-Object {$_.ifIndex}); \
+$bridges=@($all | Where-Object {$_.Virtual -and $_.InterfaceType -eq 6 -and $vpn_if -notcontains $_.ifIndex -and $_.InterfaceDescription -match 'Hyper-V Virtual Ethernet|Network Adapter Multiplexor|MAC Bridge'} | ForEach-Object {$_.ifIndex}); \
+$isp=@($phys + $bridges | Select-Object -Unique); \
 $def=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue); \
 $split=@(Get-NetRoute -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -PolicyStore ActiveStore -ErrorAction SilentlyContinue | \
-  Where-Object {$phys -notcontains $_.ifIndex}); \
-$mine=@($def | Where-Object {$phys -contains $_.ifIndex -and $_.NextHop -ne '0.0.0.0'}); \
+  Where-Object {$isp -notcontains $_.ifIndex}); \
+$mine=@($def | Where-Object {$isp -contains $_.ifIndex -and $_.NextHop -ne '0.0.0.0'}); \
 if ($mine.Count -eq 0) { 'none' } else { \
   $best=$mine | Sort-Object {[int]$_.RouteMetric + \
     [int](Get-NetIPInterface -InterfaceIndex $_.ifIndex -AddressFamily IPv4 \
       -ErrorAction SilentlyContinue).InterfaceMetric} | Select-Object -First 1; \
-  $vpn=(@($def | Where-Object {$phys -notcontains $_.ifIndex}).Count -gt 0) -or ($split.Count -gt 0); \
+  $vpn=(@($def | Where-Object {$isp -notcontains $_.ifIndex}).Count -gt 0) -or ($split.Count -gt 0); \
   '{0}|{1}|{2}' -f $best.ifIndex,$best.NextHop,$vpn }";
 
     let out = powershell(SCRIPT)?;
@@ -191,12 +198,20 @@ pub fn read() -> Reading {
          $rid=@(Get-Process -Name '{relay}' -ErrorAction SilentlyContinue | \
            ForEach-Object {{$_.Id}}); \
          if ($ids.Count -eq 0 -and $rid.Count -eq 0) {{ 'none' }} else {{ \
-           $phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
-             Where-Object {{$_.Status -eq 'Up'}} | ForEach-Object {{$_.ifIndex}}); \
-           $vpn=@(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | \
-             Where-Object {{$_.Status -eq 'Up' -and ($_.InterfaceType -in 23,131 -or \
-               \"$($_.Name) $($_.InterfaceDescription)\" -match 'Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|tun2proxy|sing-box|\\bVPN\\b')}} | \
+           $vpnRx='Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad|Surfshark|ExpressVPN|Windscribe|WARP|tun2proxy|sing-box|\\bVPN\\b'; \
+           $all=@(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | \
+             Where-Object {{$_.Status -eq 'Up'}}); \
+           $vpn=@($all | \
+             Where-Object {{$_.InterfaceType -in 23,131 -or \
+               \"$($_.Name) $($_.InterfaceDescription)\" -match $vpnRx}} | \
              ForEach-Object {{$_.ifIndex}}); \
+           $phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
+             Where-Object {{$_.Status -eq 'Up' -and $vpn -notcontains $_.ifIndex}} | ForEach-Object {{$_.ifIndex}}); \
+           $bridges=@($all | \
+             Where-Object {{$_.Virtual -and $_.InterfaceType -eq 6 -and $vpn -notcontains $_.ifIndex -and \
+               $_.InterfaceDescription -match 'Hyper-V Virtual Ethernet|Network Adapter Multiplexor|MAC Bridge'}} | \
+             ForEach-Object {{$_.ifIndex}}); \
+           $isp=@($phys + $bridges | Select-Object -Unique); \
            $ix=@{{}}; \
            foreach ($a in @(Get-NetIPAddress -ErrorAction SilentlyContinue)) {{ \
              $ix[($a.IPAddress -split '%')[0]]=$a.InterfaceIndex }}; \
@@ -214,7 +229,7 @@ pub fn read() -> Reading {
              if ([System.Net.IPAddress]::IsLoopback($local[0])) {{ continue }}; \
              $i=$ix[$local[0]]; \
              if ($null -eq $i) {{ continue }}; \
-             $hw = $phys -contains $i; \
+             $hw = $isp -contains $i; \
              if ($mine) {{ if ($hw) {{ $p++ }} else {{ $t++ }} }} \
              else {{ if ($vpn -contains $i) {{ $rt++ }} elseif ($hw) {{ $rp++ }} }} }}; \
            '{{0}}|{{1}}|{{2}}|{{3}}|{{4}}' -f $p,$t,$l,$rp,$rt }}",

@@ -296,6 +296,8 @@ pub enum Event {
 pub enum Cmd {
     /// Persist the user's UI theme preference.
     SetTheme(crate::settings::ThemeMode),
+    /// Persist whether PAID gateway connections skip IP_UNICAST_IF pinning.
+    SetPaidSystemRoute(bool),
     /// Ask the system again where the client's traffic leaves.
     ///
     /// Its own command because it is the one measurement that goes stale on its
@@ -508,6 +510,12 @@ fn run_worker(
             Cmd::SetTheme(mode) => {
                 if ctx.settings.theme != mode {
                     ctx.settings.theme = mode;
+                    ctx.settings.save();
+                }
+            }
+            Cmd::SetPaidSystemRoute(on) => {
+                if ctx.settings.paid_system_route != on {
+                    ctx.settings.paid_system_route = on;
                     ctx.settings.save();
                 }
             }

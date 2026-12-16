@@ -798,11 +798,11 @@ fn open_agu2(
 const IDLE_PAYLOAD_LIMIT: Duration = Duration::from_secs(60);
 const AWAITING_LIMIT: Duration = Duration::from_secs(10 * 60);
 
-fn idle_expired(idle: Duration, awaiting: bool) -> bool {
+fn idle_expired(idle: Duration, awaiting: bool, idle_limit: Duration) -> bool {
     idle > if awaiting {
-        AWAITING_LIMIT
+        AWAITING_LIMIT.max(idle_limit)
     } else {
-        IDLE_PAYLOAD_LIMIT
+        idle_limit
     }
 }
 
@@ -883,10 +883,28 @@ impl TunnelClient for std::os::unix::net::UnixStream {
 }
 
 pub(crate) fn tls_pump_report(
+    client: impl TunnelClient,
+    conn: ClientConnection,
+    upstream_sock: TcpStream,
+    leftover: Vec<u8>,
+    keep_open: impl FnMut() -> bool,
+) -> PumpOutcome {
+    tls_pump_report_with_idle(
+        client,
+        conn,
+        upstream_sock,
+        leftover,
+        IDLE_PAYLOAD_LIMIT,
+        keep_open,
+    )
+}
+
+pub(crate) fn tls_pump_report_with_idle(
     mut client: impl TunnelClient,
     mut conn: ClientConnection,
     mut upstream_sock: TcpStream,
     leftover: Vec<u8>,
+    idle_limit: Duration,
     mut keep_open: impl FnMut() -> bool,
 ) -> PumpOutcome {
     #[cfg(windows)]
@@ -1145,7 +1163,7 @@ pub(crate) fn tls_pump_report(
         thread::sleep(backoff);
         idle += backoff;
         backoff = (backoff * 2).min(crate::proxy::PUMP_MAX_SLEEP);
-        if idle_expired(idle, awaiting) {
+        if idle_expired(idle, awaiting, idle_limit) {
             why = if awaiting {
                 PumpEnd::NoAnswer
             } else {
@@ -2096,5 +2114,14 @@ mod tests {
         let second = pick_server_from(&pool, &key, std::slice::from_ref(&first.1)).unwrap();
         assert_ne!(first.1, second.1);
         assert!(pick_server_from(&pool, &key, &[first.1, second.1]).is_none());
+    }
+
+    #[test]
+    fn idle_expired_respects_custom_paid_idle_limit() {
+        let paid_limit = Duration::from_secs(300);
+        assert!(!idle_expired(Duration::from_secs(120), false, paid_limit));
+        assert!(idle_expired(Duration::from_secs(301), false, paid_limit));
+        assert!(idle_expired(Duration::from_secs(61), false, IDLE_PAYLOAD_LIMIT));
+        assert!(!idle_expired(Duration::from_secs(301), true, paid_limit));
     }
 }

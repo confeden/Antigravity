@@ -107,6 +107,7 @@ pub struct App {
     /// (`renderer::confirm`).
     frames: u8,
     theme: crate::settings::ThemeMode,
+    paid_system_route: bool,
     last_icon_dark: Option<bool>,
 }
 
@@ -177,6 +178,7 @@ impl App {
             last_paid_restart_check: None,
             frames: 0,
             theme: settings.theme,
+            paid_system_route: settings.paid_system_route,
             last_icon_dark: None,
         }
     }
