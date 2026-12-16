@@ -2284,6 +2284,31 @@ fn choose_paid_connect_plan(
     }
 }
 
+#[cfg(windows)]
+fn connect_with_fallback<T>(
+    plan: PaidConnectPlan,
+    fallback_failures: &mut u8,
+    is_v4: bool,
+    mut try_if: impl FnMut(u32) -> io::Result<T>,
+) -> io::Result<T> {
+    match plan {
+        PaidConnectPlan::SystemOnly => try_if(0),
+        PaidConnectPlan::PinnedThenSystem(isp) => match try_if(isp) {
+            Ok(val) => Ok(val),
+            Err(pin_err) if *fallback_failures < 2 => match try_if(0) {
+                Ok(val) => Ok(val),
+                Err(_) => {
+                    if is_v4 {
+                        *fallback_failures += 1;
+                    }
+                    Err(pin_err)
+                }
+            },
+            Err(pin_err) => Err(pin_err),
+        },
+    }
+}
+
 struct PaidConnector {
     #[cfg(windows)]
     plan: PaidConnectPlan,
@@ -2304,31 +2329,28 @@ impl PaidConnector {
         }
     }
 
-    fn connect(&mut self, addr: SocketAddr) -> io::Result<TcpStream> {
+    fn connect_tls(
+        &mut self,
+        addr: SocketAddr,
+        tls_sni: &str,
+        config: Arc<ClientConfig>,
+    ) -> io::Result<(ClientConnection, TcpStream)> {
         #[cfg(windows)]
-        match self.plan {
-            PaidConnectPlan::SystemOnly => crate::net::connect(addr, CONNECT_TIMEOUT, 0),
-            PaidConnectPlan::PinnedThenSystem(isp) => {
-                match crate::net::connect(addr, CONNECT_TIMEOUT, isp) {
-                    Ok(sock) => Ok(sock),
-                    Err(pin_err) if self.system_fallback_failures < 2 => {
-                        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                            Ok(sock) => Ok(sock),
-                            Err(_) => {
-                                if addr.is_ipv4() {
-                                    self.system_fallback_failures += 1;
-                                }
-                                Err(pin_err)
-                            }
-                        }
-                    }
-                    Err(pin_err) => Err(pin_err),
-                }
-            }
+        {
+            connect_with_fallback(
+                self.plan,
+                &mut self.system_fallback_failures,
+                addr.is_ipv4(),
+                |if_index| {
+                    let socket = crate::net::connect(addr, CONNECT_TIMEOUT, if_index)?;
+                    open_tls(socket, tls_sni, config.clone())
+                },
+            )
         }
         #[cfg(not(windows))]
         {
-            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+            let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+            open_tls(socket, tls_sni, config)
         }
     }
 }
@@ -2378,8 +2400,8 @@ fn request_at_with_connector(
     request: &[u8],
     reply_timeout: Duration,
 ) -> io::Result<Reply> {
-    let socket = connector.connect(addr)?;
-    request_on_socket(socket, route_label, tls_sni, request, tls_config(), reply_timeout)
+    let (tls, socket) = connector.connect_tls(addr, tls_sni, tls_config())?;
+    request_on_tls(tls, socket, route_label, request, reply_timeout)
 }
 
 #[cfg(test)]
@@ -2402,30 +2424,31 @@ fn request_with_config(
     config: Arc<ClientConfig>,
 ) -> io::Result<Reply> {
     let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    request_on_socket(
-        socket,
-        route_label,
-        DEFAULT_NODES[0],
-        request,
-        config,
-        TUNNEL_REPLY_TIMEOUT,
-    )
+    let (tls, socket) = open_tls(socket, DEFAULT_NODES[0], config)?;
+    request_on_tls(tls, socket, route_label, request, TUNNEL_REPLY_TIMEOUT)
 }
 
-fn request_on_socket(
+fn open_tls(
     mut socket: TcpStream,
-    route_label: &str,
     tls_sni: &str,
-    request: &[u8],
     config: Arc<ClientConfig>,
-    reply_timeout: Duration,
-) -> io::Result<Reply> {
+) -> io::Result<(ClientConnection, TcpStream)> {
     socket.set_read_timeout(Some(CONNECT_TIMEOUT))?;
     socket.set_write_timeout(Some(CONNECT_TIMEOUT))?;
     let name =
         rustls::pki_types::ServerName::try_from(tls_sni.to_string()).map_err(io::Error::other)?;
     let mut tls = ClientConnection::new(config, name).map_err(io::Error::other)?;
     tls.complete_io(&mut socket)?;
+    Ok((tls, socket))
+}
+
+fn request_on_tls(
+    mut tls: ClientConnection,
+    mut socket: TcpStream,
+    route_label: &str,
+    request: &[u8],
+    reply_timeout: Duration,
+) -> io::Result<Reply> {
     socket.set_read_timeout(Some(reply_timeout))?;
     socket.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut stream = rustls::Stream::new(&mut tls, &mut socket);
@@ -4356,5 +4379,77 @@ mod tests {
             choose_paid_connect_plan(false, Some(vpn_eg)),
             PaidConnectPlan::PinnedThenSystem(12)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn connect_with_fallback_recovers_from_isp_failure_and_caps_dead_system_route() {
+        let mut failures = 0u8;
+        let mut tried = Vec::new();
+        let ok = connect_with_fallback(
+            PaidConnectPlan::PinnedThenSystem(20),
+            &mut failures,
+            true,
+            |if_idx| {
+                tried.push(if_idx);
+                Ok("isp")
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, "isp");
+        assert_eq!(tried, [20]);
+        assert_eq!(failures, 0);
+
+        let mut tried = Vec::new();
+        let via_sys = connect_with_fallback(
+            PaidConnectPlan::PinnedThenSystem(20),
+            &mut failures,
+            true,
+            |if_idx| {
+                tried.push(if_idx);
+                if if_idx == 20 {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "isp dpi/tls drop"))
+                } else {
+                    Ok("sys")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(via_sys, "sys");
+        assert_eq!(tried, [20, 0]);
+        assert_eq!(failures, 0);
+
+        // IPv6 failure must not burn the IPv4 fallback cap.
+        let mut tried = Vec::new();
+        let err = connect_with_fallback::<&str>(
+            PaidConnectPlan::PinnedThenSystem(20),
+            &mut failures,
+            false,
+            |if_idx| {
+                tried.push(if_idx);
+                Err(io::Error::new(io::ErrorKind::TimedOut, "v6 fail"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(tried, [20, 0]);
+        assert_eq!(failures, 0);
+
+        // Across 4 IPv4 hops when TUN system route also fails (e.g. TLS timeout),
+        // fallback is tried twice and then skipped on hops 3 and 4.
+        let mut tried = Vec::new();
+        for _ in 0..4 {
+            let _ = connect_with_fallback::<&str>(
+                PaidConnectPlan::PinnedThenSystem(20),
+                &mut failures,
+                true,
+                |if_idx| {
+                    tried.push(if_idx);
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "dead tun"))
+                },
+            );
+        }
+        assert_eq!(failures, 2);
+        assert_eq!(tried, [20, 0, 20, 0, 20, 20]);
     }
 }
