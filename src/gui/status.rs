@@ -169,7 +169,7 @@ pub struct Facts {
     /// The newest time Google asked for the account to be verified: how long
     /// ago, and the page it gave. `headline` decides whether it still stands.
     pub verify: Option<(Duration, String)>,
-    /// The newest 503 "no capacity" or 429 token/credit exhaustion in the last ten minutes:
+    /// The newest non-regional request rejection in the last ten minutes:
     /// how long ago, kind, and the model it named (empty if none).
     pub overloaded: Option<(Duration, crate::ls_log::OverloadKind, String)>,
     /// The newest 401 in the last ten minutes: how long ago, and how many.
@@ -312,7 +312,7 @@ impl Facts {
             overloaded: gate
                 .overloaded
                 .as_ref()
-                .map(|o| (aged(o.ago), o.kind, o.model.clone())),
+                .map(|o| (aged(o.ago), o.kind.clone(), o.model.clone())),
             unauthorized: gate.unauthorized.map(|u| (aged(u.ago), u.count)),
             account_location: gate.account_location.map(|s| aged(s.ago)),
             free_active: matches!(s.group_proxy, crate::ops::State::On),
@@ -613,7 +613,7 @@ pub fn headline(f: &Facts) -> Headline {
             action: None,
         };
     }
-    // A refusal newer than the 503/429 is the news; the 503/429 was an earlier turn.
+    // A newer region refusal or connection drop belongs to a later turn.
     let overloaded = f.overloaded.as_ref().filter(|(ago, _, _)| {
         *ago <= crate::gate::RECENT
             && unanswered(*ago)
@@ -649,6 +649,25 @@ pub fn headline(f: &Facts) -> Headline {
                 ),
                 action: None,
             },
+            crate::ls_log::OverloadKind::MessageTooLarge { bytes, limit_mb } => {
+                let size_mb = format!("{:.3}", *bytes as f64 / 1_000_000.0);
+                let size = size_mb
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .replace('.', ",");
+                let limit = limit_mb.replace('.', ",");
+                Headline {
+                    tone: Tone::Action,
+                    title: "Запрос к модели слишком большой".into(),
+                    detail: format!(
+                        "Google отклонил запрос размером {size} МБ при лимите {limit} МБ \
+                         (ошибка 400, {}). Начните новый чат, сократите сообщение или отправьте \
+                         вложения по частям. Настройки Unlocker менять не нужно.",
+                        ago_text(*ago)
+                    ),
+                    action: None,
+                }
+            }
             crate::ls_log::OverloadKind::Safety => Headline {
                 tone: Tone::Action,
                 title: "Ответ заблокирован фильтром безопасности Google".into(),
@@ -1578,6 +1597,39 @@ mod tests {
             ..quota
         };
         assert_ne!(headline(&refused_after).title, "Закончился лимит токенов");
+    }
+
+    #[test]
+    fn message_size_status_shows_the_google_limit_until_superseded_or_expired() {
+        let view = View {
+            overloaded: Some(crate::ls_log::Overload {
+                ago: secs(30),
+                count: 1,
+                kind: crate::ls_log::OverloadKind::MessageTooLarge {
+                    bytes: 37_529_697,
+                    limit_mb: "31.457".into(),
+                },
+                model: String::new(),
+            }),
+            ..View::default()
+        };
+        let status = status_with_live_relay();
+        let mut f = Facts::read(&status, &view, Duration::ZERO);
+        f.answer = Some(secs(120));
+        let h = headline(&f);
+        assert_eq!(h.tone, Tone::Action);
+        assert_eq!(h.title, "Запрос к модели слишком большой");
+        assert!(h.detail.contains("37,53 МБ при лимите 31,457 МБ"));
+        assert!(h.detail.contains("новый чат"));
+        assert_eq!(h.action, None);
+
+        f.refusal = Some((secs(10), 1));
+        assert_ne!(headline(&f).title, h.title);
+        f.refusal = None;
+        f.answer = Some(secs(5));
+        assert_eq!(headline(&f).tone, Tone::Ok);
+        let expired = Facts::read(&status, &view, crate::gate::RECENT);
+        assert_ne!(headline(&expired).title, h.title);
     }
 
     #[test]

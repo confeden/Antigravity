@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 /// The refusal, as the language server logs it. Matched ASCII-case-insensitively
@@ -728,7 +728,7 @@ pub struct History {
     pub dropped: Option<Sighting>,
     /// The newest account-verification demand inside `horizon`.
     pub verify: Option<Verification>,
-    /// Google out of capacity for the chosen model (503) inside `recent`.
+    /// Latest Google request rejection inside `recent`, separate from region refusals.
     pub overloaded: Option<Overload>,
     /// The account's credentials refused (401) inside `recent`.
     pub unauthorized: Option<Sighting>,
@@ -744,16 +744,16 @@ pub struct History {
     pub third_party_8047: Option<Sighting>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverloadKind {
     Capacity,
     Quota,
+    MessageTooLarge { bytes: u64, limit_mb: String },
     Safety,
     NotFound404,
 }
 
-/// The newest 503 "no capacity", 429 token/credit exhaustion, or Google
-/// content-safety block a client log carries.
+/// The newest non-regional request rejection a client log carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Overload {
     pub ago: Duration,
@@ -763,8 +763,22 @@ pub struct Overload {
     pub model: String,
 }
 
-/// Classifies a line where Google rejected the request due to capacity, quota,
-/// or content-safety filtering.
+/// Both the inline LS error and the JSON body carry the same size diagnostic.
+/// HTTP 400 and FAILED_PRECONDITION alone also occur for region refusals.
+fn message_size_error(line: &[u8]) -> Option<OverloadKind> {
+    static SIZE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(
+            r"(?i-u)\bmessage size \(([0-9]+) bytes\) exceeds ([0-9]{1,10}(?:\.[0-9]{1,6})?)\s*MB limit\b",
+        )
+        .expect("valid message size pattern")
+    });
+    let captures = SIZE.captures(line)?;
+    Some(OverloadKind::MessageTooLarge {
+        bytes: std::str::from_utf8(&captures[1]).ok()?.parse().ok()?,
+        limit_mb: std::str::from_utf8(&captures[2]).ok()?.to_owned(),
+    })
+}
+
 fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
     if [OVERLOAD_503, OVERLOAD_TRAFFIC]
         .iter()
@@ -773,6 +787,8 @@ fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
         Some(OverloadKind::Capacity)
     } else if contains_ci(line, OVERLOAD_429.as_bytes()) {
         Some(OverloadKind::Quota)
+    } else if let Some(size) = message_size_error(line) {
+        Some(size)
     } else if SAFETY_MARKERS
         .iter()
         .any(|n| contains_ci(line, n.as_bytes()))
@@ -845,7 +861,13 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             {
                 continue;
             }
-            let Some(stamp) = parse_stamp(line) else {
+            // Pretty-printed JSON has a stamp only on the entry's opening line.
+            let stamp = if matches!(overload, Some(OverloadKind::MessageTooLarge { .. })) {
+                stamp_before(&text, line.as_ptr().addr() - text.as_ptr().addr())
+            } else {
+                parse_stamp(line)
+            };
+            let Some(stamp) = stamp else {
                 continue;
             };
             let Some(ago) = age_secs(stamp, now) else {
@@ -861,10 +883,10 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             if let Some(kind) = overload {
                 if ago <= recent {
                     let newest = out.overloaded.as_ref().is_none_or(|o| ago <= o.ago);
-                    let o = out.overloaded.get_or_insert(Overload {
+                    let o = out.overloaded.get_or_insert_with(|| Overload {
                         ago,
                         count: 0,
-                        kind,
+                        kind: kind.clone(),
                         model: String::new(),
                     });
                     o.count += 1;
@@ -2052,6 +2074,58 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             overload_kind(b"proxyconnect tcp: HTTP 404 Not Found"),
             None
         );
+    }
+
+    #[test]
+    fn message_size_400_is_distinct_from_region_and_quota_errors() {
+        let line = b"FAILED_PRECONDITION (code 400): The message size (37529697 bytes) exceeds 31.457MB limit.";
+        assert_eq!(
+            overload_kind(line),
+            Some(OverloadKind::MessageTooLarge {
+                bytes: 37_529_697,
+                limit_mb: "31.457".into(),
+            })
+        );
+        assert_eq!(count_refusals(line), 0);
+        assert_eq!(overload_kind(REFUSAL.as_bytes()), None);
+        assert_eq!(
+            overload_kind(b"HTTP 400 Bad Request: FAILED_PRECONDITION"),
+            None
+        );
+        assert_eq!(overload_kind(b"Agent terminated due to error"), None);
+        assert_eq!(overload_kind(b"The message size (123 bytes) exceeds"), None);
+    }
+
+    #[test]
+    fn message_size_in_multiline_json_uses_the_error_entry_stamp() {
+        let now = crate::utils::local_clock().expect("local clock");
+        let path = temp_log("message-size");
+        append(
+            &path,
+            &format!(
+                "E{:02}{:02} {}.123456 1 errorreport.go:282] HTTP 400 Bad Request\n\
+                 {{\n  \"error\": {{\n    \"code\": 400,\n\
+                 \"message\": \"The message size (42000000 bytes) exceeds 32 MB limit.\",\n\
+                 \"status\": \"FAILED_PRECONDITION\"\n  }}\n}}\n",
+                now.month, now.day, now.hms()
+            ),
+        );
+        let h = history(
+            std::slice::from_ref(&path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        fs::remove_file(path).expect("remove test log");
+        let o = h.overloaded.expect("size error in JSON body");
+        assert_eq!(
+            o.kind,
+            OverloadKind::MessageTooLarge {
+                bytes: 42_000_000,
+                limit_mb: "32".into(),
+            }
+        );
+        assert!(h.refused.is_none() && h.refused_recent.is_none());
+        assert!(h.server_errors.is_none() && h.answered.is_none());
     }
 
     #[test]

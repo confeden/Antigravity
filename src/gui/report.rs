@@ -72,13 +72,13 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
         Some(r) => {
             let _ = writeln!(
                 out,
-                "Последняя ошибка 400: {} (строк за 10 мин: {})",
+                "Последняя региональная ошибка 400: {} (строк за 10 мин: {})",
                 super::status::ago_text(r.ago),
                 view.seen.map_or(0, |s| s.count)
             );
         }
         None => {
-            let _ = writeln!(out, "Ошибок 400 за 12 ч в логах нет.");
+            let _ = writeln!(out, "Региональных ошибок 400 за 12 ч в логах нет.");
         }
     }
     if let Some(o) = &view.overloaded {
@@ -90,6 +90,9 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
         let label = match o.kind {
             crate::ls_log::OverloadKind::Capacity => "Ошибка 503 (нет мощностей у Google",
             crate::ls_log::OverloadKind::Quota => "Ошибка 429 (исчерпан лимит токенов",
+            crate::ls_log::OverloadKind::MessageTooLarge { .. } => {
+                "Ошибка 400 (превышен лимит размера запроса к модели"
+            }
             crate::ls_log::OverloadKind::Safety => {
                 "Фильтр безопасности Google (unsafe / prohibited content"
             }
