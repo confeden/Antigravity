@@ -211,7 +211,8 @@ impl Panel {
                     self.copied = None;
                     match browser_web::prepare(app) {
                         Ok(dir) => {
-                            if crate::utils::set_clipboard_text(&dir.display().to_string()) {
+                            let masked = crate::utils::mask_path(&dir.to_string_lossy());
+                            if crate::utils::set_clipboard_text(&masked) {
                                 self.copied = Some((CopyTarget::Folder, Instant::now()));
                             }
                             self.setup = Some((app, dir));
@@ -233,7 +234,8 @@ impl Panel {
                 .setup
                 .clone()
                 .unwrap_or_else(|| (self.installed[0], browser_web::root().join("chromium")));
-            self.instructions(ui, app, &folder.to_string_lossy());
+            let masked = crate::utils::mask_path(&folder.to_string_lossy());
+            self.instructions(ui, app, &masked);
         }
         if let Some(error) = &self.error {
             ui.colored_label(colors.bad, error);
@@ -453,7 +455,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(links.len(), 2);
         assert!(links[0].starts_with(setup_page(Browser::Chrome)));
-        assert!(links[1].starts_with(&*browser_web::root().join("chromium").to_string_lossy()));
+        let expected_folder =
+            crate::utils::mask_path(&browser_web::root().join("chromium").to_string_lossy());
+        assert!(links[1].starts_with(&expected_folder));
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("LOCALAPPDATA").is_some() {
+            assert!(links[1].starts_with("%LOCALAPPDATA%"));
+        }
     }
 
     #[test]
