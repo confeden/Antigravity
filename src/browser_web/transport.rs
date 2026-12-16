@@ -2,10 +2,11 @@
 //! loopback listener. OFF and route changes revoke existing tunnels as well.
 use super::{mode, network, sites, Browser, Mode, Site};
 use crate::paid_windows::browsers;
+use mio::{Events, Interest, Poll, Token, Waker};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
@@ -115,16 +116,22 @@ impl Sockets {
 struct Route {
     port: u16,
     sockets: Arc<Sockets>,
+    stop: Waker,
+    listener: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for Route {
     fn drop(&mut self) {
         self.sockets.revoke();
-        // Wake a blocked accept. No remote connect and no steady-state polling.
-        let _ = TcpStream::connect_timeout(
-            &([127, 0, 0, 1], self.port).into(),
-            Duration::from_millis(100),
-        );
+        // A self-connect can be denied by Windows. Wake the poller directly
+        // and release the port before reporting a route change to Chromium.
+        if let Err(e) = self.stop.wake() {
+            eprintln!("Could not wake browser listener: {e}");
+            return;
+        }
+        if self.listener.take().is_some_and(|t| t.join().is_err()) {
+            eprintln!("Browser listener panicked");
+        }
     }
 }
 
@@ -163,22 +170,45 @@ fn serve(
 
 impl Route {
     fn start(browser: Browser, mode: Mode, events: mpsc::SyncSender<Event>) -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut listener = mio::net::TcpListener::bind(([127, 0, 0, 1], 0).into())?;
         let port = listener.local_addr()?.port();
+        let mut poll = Poll::new()?;
+        poll.registry()
+            .register(&mut listener, Token(0), Interest::READABLE)?;
+        let stop = Waker::new(poll.registry(), Token(1))?;
         let sockets = Arc::new(Sockets::default());
         let pool = sockets.clone();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("web-listener".into())
             .spawn(move || {
-                for accepted in listener.incoming() {
-                    if !pool.open() {
+                let mut ready = Events::with_capacity(2);
+                while pool.open() {
+                    // Drain accepts to WouldBlock. A wake also rechecks the
+                    // pool, including when revocation races with the first poll.
+                    let client = match listener.accept() {
+                        Ok((tcp, _)) => Arc::new(TcpStream::from(tcp)),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            match poll.poll(&mut ready, None) {
+                                Ok(()) => continue,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    eprintln!("Browser listener wait failed: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            eprintln!("Browser listener accept failed: {e}");
+                            break;
+                        }
+                    };
+                    // Only the listener is asynchronous. CONNECT and the tunnel
+                    // continue to use blocking sockets and their own timeouts.
+                    if let Err(e) = client.set_nonblocking(false) {
+                        eprintln!("Could not configure browser socket: {e}");
                         break;
                     }
-                    let client = match accepted {
-                        Ok(tcp) => Arc::new(tcp),
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    };
                     if !pool.track(&client) {
                         continue;
                     }
@@ -197,7 +227,12 @@ impl Route {
                 }
                 pool.revoke();
             })?;
-        Ok(Self { port, sockets })
+        Ok(Self {
+            port,
+            sockets,
+            stop,
+            listener: Some(handle),
+        })
     }
 }
 
@@ -347,6 +382,7 @@ pub(super) fn watch() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn native_frames_accept_only_the_local_protocol() {
@@ -400,6 +436,18 @@ mod tests {
             "a".repeat(16_384)
         );
         assert!(request(&mut large.as_bytes(), Mode::Paid).is_none());
+    }
+
+    #[test]
+    fn dropping_an_idle_route_releases_its_port_without_a_client() {
+        let (events, _rx) = mpsc::sync_channel(1);
+        for mode in [Mode::Free, Mode::Paid] {
+            let route = Route::start(Browser::Yandex, mode, events.clone()).unwrap();
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], route.port));
+            assert!(TcpListener::bind(addr).is_err());
+            drop(route);
+            TcpListener::bind(addr).expect("the idle listener must close before drop returns");
+        }
     }
 
     #[test]

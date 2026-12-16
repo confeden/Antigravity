@@ -183,6 +183,7 @@ dependencies = [
  "hex",
  "jsonc-parser",
  "libc",
+ "mio",
  "obfstr",
  "ratatui",
  "regex",
