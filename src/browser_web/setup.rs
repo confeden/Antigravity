@@ -77,7 +77,7 @@ fn manifest() -> Value {
         "background": { "service_worker": "worker.js" },
         "key": PUBLIC_KEY.trim(),
         "name": "AI Unlocker",
-        "description": "FREE и PAID для Gemini и Google AI Studio. PAID также для ChatGPT, Claude, NotebookLM и Google Flow.",
+        "description": "FREE и PAID для Gemini и Google AI Studio. PAID также для ChatGPT, Claude, Notebook и Google Flow.",
         "version": crate::update::current_version(),
         "manifest_version": 3,
         "icons": icons,

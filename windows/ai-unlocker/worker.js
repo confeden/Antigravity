@@ -292,7 +292,7 @@ function popupState(tabId) {
     mode: state.mode, text: reasonText(reason, affected), warning: warning(reason), unavailable: reason === "unavailable",
     google: google ? "stop" : check ? "start" : "",
     services: sites.map(site => ({
-      name: site.name, url: site.url, paidOnly: !site.free && state.mode !== "PAID",
+      key: site.key, name: site.name, url: site.url, paidOnly: !site.free && state.mode !== "PAID",
       enabled: state.reason === "ready" && allowed(site, state.mode)
     }))
   };

@@ -80,7 +80,7 @@
   },
   {
     "key": "notebooklm",
-    "name": "NotebookLM",
+    "name": "Notebook",
     "url": "https://notebook.google.com/",
     "free": false,
     "hosts": [

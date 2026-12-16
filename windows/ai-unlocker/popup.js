@@ -1,7 +1,19 @@
 "use strict";
 
 const api = chrome;
+const svgNs = "http://www.w3.org/2000/svg";
 const port = api.runtime.connect({ name: "popup" });
+
+function iconFor(key) {
+  const svg = document.createElementNS(svgNs, "svg");
+  svg.setAttribute("class", "svc-icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(svgNs, "use");
+  use.setAttribute("href", "#ic-" + key);
+  svg.append(use);
+  return svg;
+}
+
 port.onMessage.addListener(state => {
   document.body.dataset.mode = state.mode;
   document.body.dataset.warning = String(!!state.warning);
@@ -20,22 +32,25 @@ port.onMessage.addListener(state => {
   }
   for (const site of state.services) {
     const item = document.createElement("li");
-    const label = document.createElement(site.enabled ? "a" : "span");
-    label.textContent = site.name;
+    const main = document.createElement("span");
+    main.className = site.enabled ? "svc-main" : "svc-main svc-off";
+    const name = document.createElement("span");
+    name.textContent = site.name;
+    main.append(iconFor(site.key), name);
     if (site.enabled) {
+      const label = document.createElement("a");
       label.href = site.url;
       label.target = "_blank";
       label.rel = "noopener noreferrer";
       const arrow = document.createElement("span");
       arrow.textContent = "↗";
       arrow.setAttribute("aria-hidden", "true");
-      label.append(arrow);
-    }
-    item.append(label);
-    if (!site.enabled) {
+      label.append(main, arrow);
+      item.append(label);
+    } else {
       const note = document.createElement("small");
       note.textContent = site.paidOnly ? "Только PAID" : "Нет маршрута";
-      item.append(note);
+      item.append(main, note);
     }
     services.append(item);
   }

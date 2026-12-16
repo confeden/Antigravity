@@ -189,8 +189,12 @@ test("Chromium routes only tier-eligible HTTPS/WSS hosts and never gives matched
 
 test("PAID service origins, redirects, file hosts and streaming stay within their DNS boundaries", async () => {
   const h = await start();
-  const services = ["Gemini", "Google AI Studio", "ChatGPT", "Claude", "NotebookLM", "Google Flow"];
+  const services = ["Gemini", "Google AI Studio", "ChatGPT", "Claude", "Notebook", "Google Flow"];
   assert.deepEqual(sites.map(s => s.name), services);
+  const popupHtml = asset("popup.html");
+  for (const site of sites) {
+    assert.ok(popupHtml.includes(`id="ic-${site.key}"`), `missing icon symbol for ${site.key}`);
+  }
   assert.deepEqual(sites.filter(s => s.free).map(s => s.key), ["gemini", "studio"]);
   const paid = [
     "https://notebooklm.google.com/notebook/1", "https://notebook.google.com/",
@@ -225,6 +229,7 @@ test("PAID service origins, redirects, file hosts and streaming stay within thei
     const view = h.run("popupState(9)");
     assert.equal(view.services.length, 6);
     for (const [i, item] of view.services.entries()) {
+      assert.equal(item.key, sites[i].key);
       assert.equal(item.enabled, i < 2 || mode === "PAID");
       assert.equal(item.paidOnly, !item.enabled);
       assert.equal(new URL(item.url).hostname, sites[i].hosts[0]);

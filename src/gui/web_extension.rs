@@ -180,7 +180,7 @@ impl Panel {
         widgets::hint(ui, "FREE: Gemini + Google AI Studio.");
         widgets::hint(
             ui,
-            "PAID: всё из FREE, а также ChatGPT, Claude, NotebookLM и Google Flow.",
+            "PAID: всё из FREE, а также ChatGPT, Claude, Notebook и Google Flow.",
         );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -434,7 +434,7 @@ mod tests {
             "PAID",
             "Расширение в браузере",
             "FREE: Gemini + Google AI Studio.",
-            "PAID: всё из FREE, а также ChatGPT, Claude, NotebookLM и Google Flow.",
+            "PAID: всё из FREE, а также ChatGPT, Claude, Notebook и Google Flow.",
             "Подключить Chrome",
             "Подключить Яндекс Браузер",
             "Подключить Edge",

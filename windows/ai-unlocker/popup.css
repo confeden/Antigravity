@@ -14,6 +14,10 @@ li, a { justify-content: space-between }
 li { color: var(--muted); min-height: 41px; border-bottom: 1px solid var(--line) }
 a { flex: 1; text-decoration: none; font-weight: 600; padding: 9px 3px }
 a:hover, a:focus-visible { text-decoration: underline }
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none }
+.svc-main { display: flex; align-items: center; gap: 10px; min-width: 0 }
+.svc-icon { width: 18px; height: 18px; flex: 0 0 18px; display: block; color: var(--text) }
+.svc-off .svc-icon { opacity: .6 }
 small { font-size: 12px }
 button { width: 100%; margin: 5px 0 10px; padding: 9px; border: 0; border-radius: 8px; background: #204fae; color: white; font: 600 14px "Segoe UI", sans-serif; cursor: pointer }
 button:hover { background: #143b86 }
