@@ -46,7 +46,7 @@
       "Выходной адрес **закрепляется за вами**, даже если вы переключаете VPN или вовсе им не пользуетесь.",
       "На **Windows 10 и 11** для десктопных и CLI-приложений включается жёсткая фильтрация (**WFP**), блокирующая прямые запросы и IPv6-утечки — это защищает в регионах, где даже единичная утечка реального IP приводит к отказу.",
       "Поддерживает **все приложения из FREE**, плюс **Claude Code**, **Claude Desktop**, **Codex CLI** и **ChatGPT Desktop** — одна лицензия может работать сразу на нескольких устройствах.",
-      "**Браузерный режим:** расширение **AI Unlocker** для **Chrome, Edge и Яндекс Браузера** (Windows) открывает **Gemini, Google AI Studio, ChatGPT и Claude** в обычных вкладках без системного VPN; на Linux доступен **Gemini Web** в Chrome (изолированное окно или обычная вкладка).",
+      "**Браузерный режим:** расширение **AI Unlocker** для **Chrome, Edge и Яндекс Браузера** (Windows) открывает **Gemini, Google AI Studio, ChatGPT, Claude, NotebookLM и Google Flow** в обычных вкладках без системного VPN. На Linux доступен **Gemini Web** в Chrome (изолированное окно или обычная вкладка).",
       "PAID постепенно расширяет возможности и список поддерживаемых приложений без ущерба для режима FREE."
     ],
     "os_note": "Работает на **Windows 10/11** и **Linux**. Для **macOS** поддержка PAID пока в разработке.",
@@ -72,6 +72,8 @@
           { "label": "Google AI Studio", "icon": "gemini" },
           { "label": "ChatGPT", "icon": "codex" },
           { "label": "Claude", "icon": "claude" },
+          { "label": "NotebookLM", "icon": "gemini" },
+          { "label": "Google Flow", "icon": "gemini" },
           { "label": "Chrome / Edge / Яндекс (Win)", "icon": "browsers" },
           { "label": "Chrome · Gemini Web (Linux)", "icon": "browsers" }
         ]

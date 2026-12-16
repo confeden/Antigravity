@@ -25,6 +25,14 @@ const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../windows/ai-unlocker/notice.js"),
     ),
     (
+        "flow.js",
+        include_bytes!("../../windows/ai-unlocker/flow.js"),
+    ),
+    (
+        "flow-lifetime.js",
+        include_bytes!("../../windows/ai-unlocker/flow-lifetime.js"),
+    ),
+    (
         "popup.html",
         include_bytes!("../../windows/ai-unlocker/popup.html"),
     ),
@@ -61,11 +69,7 @@ fn manifest() -> Value {
         .collect();
     let pages: Vec<_> = sites()
         .iter()
-        .map(|s| format!("https://{}/*", s.hosts[0]))
-        .collect();
-    let hosts: Vec<_> = sites()
-        .iter()
-        .flat_map(|s| s.hosts.iter())
+        .flat_map(|s| std::iter::once(&s.hosts[0]).chain(&s.aliases))
         .map(|host| format!("https://{host}/*"))
         .collect();
     json!({
@@ -73,15 +77,18 @@ fn manifest() -> Value {
         "background": { "service_worker": "worker.js" },
         "key": PUBLIC_KEY.trim(),
         "name": "AI Unlocker",
-        "description": "Gemini и Google AI Studio через FREE или PAID. ChatGPT и Claude через PAID. Управление в AI Unlocker для Windows.",
+        "description": "FREE и PAID для Gemini и Google AI Studio. PAID также для ChatGPT, Claude, NotebookLM и Google Flow.",
         "version": crate::update::current_version(),
         "manifest_version": 3,
         "icons": icons,
         "action": { "default_popup": "popup.html", "default_title": "AI Unlocker", "default_icon": icons },
         "incognito": "not_allowed",
-        "permissions": ["nativeMessaging", "proxy", "webRequest", "alarms"],
-        "host_permissions": hosts,
-        "content_scripts": [{ "matches": pages, "js": ["notice.js"], "run_at": "document_start" }]
+        "permissions": ["nativeMessaging", "proxy", "webRequest", "alarms", "scripting"],
+        "host_permissions": pages,
+        "content_scripts": [
+            { "matches": pages, "js": ["notice.js"], "run_at": "document_start" },
+            { "matches": ["https://www.google.com/sorry/*"], "js": ["notice.js"], "run_at": "document_start" }
+        ]
     })
 }
 
@@ -263,8 +270,7 @@ pub(crate) fn prepare(app: Browser) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn install_is_repeatable_and_keeps_user_edits_and_unrelated_files() {
+    fn test_directory() -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "aiu-web-files-{}-{}",
             std::process::id(),
@@ -274,8 +280,30 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    #[ignore = "requires installed Chrome, Edge, Yandex, Node and playwright-core"]
+    fn offline_browser_profiles() {
+        let root = test_directory();
+        let dir = install_files(&root, &root.join("fixture.exe")).unwrap();
+        let result = std::process::Command::new("node")
+            .arg("tests/windows_web_offline.mjs")
+            .arg(dir)
+            .status();
+        fs::remove_dir_all(root).unwrap();
+        assert!(result.unwrap().success());
+    }
+
+    #[test]
+    fn install_is_repeatable_and_keeps_user_edits_and_unrelated_files() {
+        let root = test_directory();
         let exe = root.join("AI Unlocker.exe");
         let dir = install_files(&root, &exe).unwrap();
+        for &(name, bytes) in FILES {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+        }
         for &(size, bytes) in ICONS {
             assert_eq!(fs::read(dir.join(icon_name(size))).unwrap(), bytes);
         }
@@ -310,10 +338,27 @@ mod tests {
             assert_eq!(&bytes[16..20], &size.to_be_bytes());
             assert_eq!(&bytes[20..24], &size.to_be_bytes());
         }
+        assert_eq!(m["content_scripts"][0]["matches"], m["host_permissions"]);
         assert_eq!(
-            m["content_scripts"][0]["matches"].as_array().unwrap().len(),
-            4
+            m["content_scripts"][1]["matches"],
+            json!(["https://www.google.com/sorry/*"])
         );
+        let pages = m["host_permissions"].as_array().unwrap();
+        for host in [
+            "flow.google.com",
+            "notebook.google.com",
+            "notebooklm.google.com",
+        ] {
+            assert!(pages.contains(&json!(format!("https://{host}/*"))));
+        }
+        for host in [
+            "auth.openai.com",
+            "api.anthropic.com",
+            "accounts.google.com",
+            "www.google.com",
+        ] {
+            assert!(!pages.contains(&json!(format!("https://{host}/*"))));
+        }
         for host in m["host_permissions"].as_array().unwrap() {
             let pattern = host.as_str().unwrap();
             assert!(!pattern.contains("*.") && !pattern.contains("<all_urls>"));
@@ -326,7 +371,13 @@ mod tests {
         );
         assert_eq!(
             m["permissions"],
-            json!(["nativeMessaging", "proxy", "webRequest", "alarms"])
+            json!([
+                "nativeMessaging",
+                "proxy",
+                "webRequest",
+                "alarms",
+                "scripting"
+            ])
         );
     }
 }

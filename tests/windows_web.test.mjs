@@ -50,16 +50,29 @@ async function start({ foreign = system() } = {}) {
     if (current() !== old) settings.onChange.fire(current());
   };
   const n = port();
+  const registered = new Map();
   const api = {
     proxy: { settings },
+    scripting: {
+      async registerContentScripts(scripts) {
+        for (const script of scripts) {
+          assert.ok(!registered.has(script.id));
+          registered.set(script.id, script);
+        }
+      },
+      async getRegisteredContentScripts({ ids }) { return [...registered.values()].filter(s => ids.includes(s.id)); },
+      async unregisterContentScripts({ ids }) { for (const name of ids) registered.delete(name); }
+    },
     runtime: {
       id, getURL: name => "chrome-extension://" + id + "/" + name,
-      getManifest: () => ({ content_scripts: [{ matches: sites.map(s => "https://" + s.hosts[0] + "/*") }] }),
+      getManifest: () => ({ content_scripts: [{ matches: sites.flatMap(s =>
+        [s.hosts[0], ...s.aliases || []].map(h => "https://" + h + "/*")) }] }),
       connectNative: name => { assert.equal(name, "eu.nova_app.ai_unlocker.web"); return n; },
       onConnect: event(), onStartup: event(), onInstalled: event()
     },
     webRequest: { onBeforeRequest: event(), onResponseStarted: event(), onErrorOccurred: event() },
-    tabs: { onRemoved: event(), onUpdated: event(), query: async () => [{ id: 9 }] },
+    tabs: { onRemoved: event(), onUpdated: event(), query: async () => [{ id: 9 }],
+      reload: async (tab, options) => calls.push(["reload", tab, options.bypassCache]) },
     alarms: { onAlarm: event(), create: () => {} },
     action: {
       setBadgeText: () => {}, setBadgeBackgroundColor: () => {},
@@ -88,11 +101,17 @@ async function start({ foreign = system() } = {}) {
   assert.equal(JSON.stringify(n.sent), '[{"op":"watch","version":1}]');
   async function send(data) { n.onMessage.fire(data); await flush(); }
   async function route(mode, reason = mode === "OFF" ? "off" : "ready", port = 48191) {
-    await send({ type: "state", version: 1, mode, reason, port: reason === "ready" ? port : 0 });
+    await send({ type: "state", version: 1, mode, reason, port: reason === "ready" ? port : 0, googleCheck: true });
   }
   function page(url, tab = 9) {
     const p = port("page", { id, url, tab: { id: tab }, frameId: 0 });
     api.runtime.onConnect.fire(p);
+    return p;
+  }
+  async function popup() {
+    const p = port("popup", { id, url: api.runtime.getURL("popup.html") });
+    api.runtime.onConnect.fire(p);
+    await flush();
     return p;
   }
   function pac() {
@@ -106,7 +125,7 @@ async function start({ foreign = system() } = {}) {
     settings.onChange.fire(current());
     await flush();
   }
-  return { api, run, flush, native: n, send, route, page, current, calls, pac, external, layer: () => layer };
+  return { api, registered, run, flush, native: n, send, route, page, popup, current, calls, pac, external, layer: () => layer };
 }
 
 test("unpacked Chromium public key and native origin have the same stable ID", () => {
@@ -166,6 +185,263 @@ test("Chromium routes only tier-eligible HTTPS/WSS hosts and never gives matched
   await h.route("OFF");
   assert.deepEqual(h.current(), system());
   assert.ok(h.calls.every(([, scope]) => scope === "regular_only"));
+});
+
+test("PAID service origins, redirects, file hosts and streaming stay within their DNS boundaries", async () => {
+  const h = await start();
+  const services = ["Gemini", "Google AI Studio", "ChatGPT", "Claude", "NotebookLM", "Google Flow"];
+  assert.deepEqual(sites.map(s => s.name), services);
+  assert.deepEqual(sites.filter(s => s.free).map(s => s.key), ["gemini", "studio"]);
+  const paid = [
+    "https://notebooklm.google.com/notebook/1", "https://notebook.google.com/",
+    "https://notebooklm.google/", "https://notebook.google/", "https://notebooklm-pa.googleapis.com/",
+    "https://labs.google/fx/tools/flow", "https://flow.google.com/",
+    "https://aisandbox-pa-webchannel.clients6.google.com/", "https://auth.openai.com/",
+    "https://api.chatgpt.com/", "wss://realtime.chatgpt.com/", "https://files.eu.oaiusercontent.com/",
+    "https://static-42.oaistatic.com/", "https://api.anthropic.com/",
+    "wss://bridge.claudeusercontent.com/", "https://random-artifact.claudeusercontent.com/",
+    "https://s-cdn.anthropic.com/", "https://assets-proxy.anthropic.com/"
+  ];
+  for (const mode of ["FREE", "PAID"]) {
+    await h.route(mode);
+    const choose = h.pac();
+    const proxy = "PROXY 127.0.0.1:48191";
+    for (const url of paid) assert.equal(choose(url), mode === "PAID" ? proxy : "DIRECT", url);
+    for (const site of sites) {
+      for (const host of site.hosts) {
+        assert.equal(choose("https://" + host + "/"), mode === "PAID" || site.free ? proxy : "DIRECT", host);
+      }
+    }
+    assert.equal(choose("https://aisandbox-pa.googleapis.com/"), proxy, "existing Studio backend");
+    for (const url of ["https://www.google.com/", "https://accounts.google.com/", "https://drive.google.com/",
+      "https://other.googleapis.com/", "https://www.gstatic.com/", "https://openai.com/",
+      "https://fakenotebook.google.com/", "https://notebook.google.com.evil.example/",
+      "https://other.claude.ai/", "https://notclaudeusercontent.com/", "https://x..claudeusercontent.com/",
+      "https://a.oaiusercontent.com.example.org/", "http://x.oaistatic.com/", "https://a.oaistatic.com:8443/",
+      "https://-bad.oaistatic.com/", "https://bad-.claudeusercontent.com/",
+      "https://" + "a".repeat(64) + ".oaiusercontent.com/", "https://" + "a.".repeat(122) + "oaistatic.com/"]) {
+      assert.equal(choose(url), "DIRECT", url);
+    }
+    const view = h.run("popupState(9)");
+    assert.equal(view.services.length, 6);
+    for (const [i, item] of view.services.entries()) {
+      assert.equal(item.enabled, i < 2 || mode === "PAID");
+      assert.equal(item.paidOnly, !item.enabled);
+      assert.equal(new URL(item.url).hostname, sites[i].hosts[0]);
+    }
+  }
+});
+
+test("NotebookLM navigation warnings follow the old and current web origins, never the API", async () => {
+  const h = await start();
+  await h.route("FREE", "system");
+  const pages = ["notebook.google.com", "notebooklm.google.com", "notebooklm.google", "notebook.google",
+    "notebooklm-pa.googleapis.com"].map((host, i) => h.page("https://" + host + "/", i + 1));
+  assert.ok(pages.every(p => !p.sent.at(-1).warning));
+  await h.route("PAID", "system");
+  for (const page of pages.slice(0, -1)) assert.match(page.sent.at(-1).warning, /прокси/);
+  assert.equal(pages.at(-1).sent.at(-1).warning, "");
+});
+
+const challenge = "https://www.google.com/sorry/index?continue=https%3A%2F%2Fgemini.google.com%2Fapp&q=not-for-native";
+
+test("Flow bootstrap and frame lifetimes are tied to the active PAID route", async () => {
+  const h = await start();
+  await h.route("FREE");
+  assert.equal(h.registered.size, 0);
+  for (const stop of ["FREE", "OFF", "system", "conflict", "disconnect"]) {
+    await h.route("PAID");
+    assert.equal(h.registered.size, 2);
+    for (const script of h.registered.values()) {
+      assert.deepEqual([...script.matches], ["https://flow.google.com/*"]);
+      assert.equal(script.runAt, "document_start");
+      assert.equal(script.persistAcrossSessions, false);
+      assert.equal(script.allFrames, true);
+      assert.equal(script.world, script.js[0] === "flow.js" ? "MAIN" : "ISOLATED");
+    }
+    const connection = port("flow", { id, url: "https://flow.google.com/project", frameId: 7, tab: { id: 9 } });
+    let closed = false;
+    connection.onDisconnect.addListener(() => { closed = true; });
+    h.api.runtime.onConnect.fire(connection);
+    assert.equal(closed, false);
+    if (stop === "system") await h.route("PAID", "system");
+    else if (stop === "disconnect") h.native.disconnect();
+    else if (stop === "conflict") await h.external({ levelOfControl: "not_controllable", value: { mode: "direct" } }, true);
+    else await h.route(stop);
+    await h.flush();
+    assert.equal(h.registered.size, 0, stop);
+    assert.ok(closed, stop);
+    if (stop === "conflict") await h.external(system(), false);
+  }
+});
+
+test("Flow changes only a known writable UI flag and restores the current data on disconnect", () => {
+  const script = asset("flow.js");
+  const window = new EventTarget();
+  const document = new EventTarget();
+  const context = vm.createContext({ window, document, location: { origin: "https://flow.google.com" } });
+  vm.runInContext(script, context);
+  const first = { awbSEf: false, other: 12, isAgeSupported: false, availabilityState: "UNAVAILABLE" };
+  window.WIZ_global_data = first;
+  assert.equal(first.awbSEf, true);
+  assert.equal(first.isAgeSupported, false);
+  assert.equal(first.availabilityState, "UNAVAILABLE");
+  first.awbSEf = false;
+  assert.equal(first.awbSEf, true);
+  const next = { awbSEf: false, other: "untouched" };
+  window.WIZ_global_data = next;
+  assert.equal(first.awbSEf, false);
+  assert.equal(next.awbSEf, true);
+  assert.equal(next.other, "untouched");
+  document.dispatchEvent(new Event("aiu-flow-stop"));
+  assert.equal(next.awbSEf, false);
+  assert.equal(window.WIZ_global_data, next);
+  window.WIZ_global_data = first;
+  assert.equal(first.awbSEf, false);
+  assert.doesNotMatch(script, /XMLHttpRequest|\.fetch\b|document\.cookie|chrome\./);
+});
+
+test("unrecognized Flow builds and denied script permissions leave other PAID routes usable", async () => {
+  for (const data of [{}, { awbSEf: "unknown" }, Object.freeze({ awbSEf: false })]) {
+    const window = Object.assign(new EventTarget(), { WIZ_global_data: data });
+    const before = JSON.stringify(data);
+    vm.runInNewContext(asset("flow.js"), { window, document: new EventTarget(), location: { origin: "https://flow.google.com" } });
+    assert.equal(JSON.stringify(window.WIZ_global_data), before);
+    window.dispatchEvent(new Event("pagehide"));
+    assert.equal(window.WIZ_global_data, data);
+  }
+  const h = await start();
+  h.api.scripting.registerContentScripts = async () => { throw new Error("site access withheld"); };
+  await h.route("PAID");
+  assert.match(h.page("https://flow.google.com/").sent.at(-1).warning, /модуль Google Flow/);
+  assert.match(h.run("popupState(9).text"), /модуль Google Flow/);
+  assert.equal(h.pac()("https://chatgpt.com/"), "PROXY 127.0.0.1:48191");
+  assert.equal(h.page("https://notebook.google.com/").sent.at(-1).warning, "");
+});
+
+test("Google check requires an eligible top-level page, a ready PAID host and an explicit active popup click", async () => {
+  const h = await start();
+  await h.route("PAID");
+  const popup = await h.popup();
+  for (const url of ["https://www.google.com/search?q=normal", challenge.replace("www.", "evil."),
+    challenge.replace("gemini.google.com", "gemini.google.com.fake"), challenge.replace("gemini.", "accounts."),
+    challenge.replace("https%3A", "http%3A"), challenge.replace("gemini.", "other%40gemini."),
+    challenge.replace("gemini.google.com", "gemini.google.com%3A444"), challenge + "&continue=https://flow.google.com",
+    challenge.replace("index?", "index-alt?"), challenge.replace("https://www.", "http://www.")]) {
+    const page = h.page(url);
+    assert.equal(page.sent.at(-1).warning, "", url);
+    assert.equal(popup.sent.at(-1).google, "");
+    popup.onMessage.fire({ op: "googleStart" });
+    await h.flush();
+    assert.equal(h.native.sent.length, 1);
+    page.disconnect();
+  }
+  const other = h.page(challenge, 10);
+  other.onMessage.fire({ op: "googleStart" });
+  popup.onMessage.fire({ op: "googleStart" });
+  await h.flush();
+  assert.equal(h.native.sent.length, 1);
+  const page = h.page(challenge);
+  assert.match(page.sent.at(-1).warning, /проверку/);
+  assert.equal(popup.sent.at(-1).google, "start");
+  assert.match(popup.sent.at(-1).text, /включая поиск/);
+  assert.equal(h.pac()(challenge), "DIRECT");
+  for (const [mode, reason] of [["FREE", "ready"], ["PAID", "system"], ["OFF", "off"]]) {
+    await h.route(mode, reason);
+    assert.equal(popup.sent.at(-1).google, "");
+    popup.onMessage.fire({ op: "googleStart" });
+    await h.flush();
+    assert.equal(h.native.sent.length, 1);
+  }
+  await h.send({ type: "state", version: 1, mode: "PAID", reason: "ready", port: 48191 });
+  assert.equal(popup.sent.at(-1).google, "", "do not send a new operation to an old native host");
+});
+
+test("Google check replaces only our PAC, reloads once, and restores search on completion, stop, expiry or tab close", async () => {
+  for (const end of ["leave", "stop", "expire", "close", "switch", "disconnect", "conflict"]) {
+    const h = await start();
+    await h.route("PAID");
+    const page = h.page(challenge);
+    const popup = await h.popup();
+    const original = h.current().value.pacScript.data;
+    const clears = () => h.calls.filter(c => c[0] === "clear").length;
+    const before = clears();
+    popup.onMessage.fire({ op: "googleStart" });
+    await h.flush();
+    assert.equal(JSON.stringify(h.native.sent.at(-1)), '{"op":"google","id":1,"port":48191,"enable":true}');
+    assert.ok(!JSON.stringify(h.native.sent).includes("not-for-native"));
+    assert.equal(h.pac()(challenge), "DIRECT", "wait for native confirmation");
+    await h.send({ type: "google", id: 1, route: 40000, port: 49400 });
+    assert.equal(h.pac()(challenge), "DIRECT");
+    await h.send({ type: "google", id: 1, route: 48191, port: 49400 });
+    await h.send({ type: "google", id: 1, route: 48191, port: 49400 });
+    const choose = h.pac();
+    assert.equal(choose(challenge), "PROXY 127.0.0.1:49400");
+    assert.equal(choose("https://www.google.com/search"), "PROXY 127.0.0.1:49400");
+    assert.equal(choose("https://gemini.google.com/app"), "PROXY 127.0.0.1:48191");
+    for (const url of ["https://accounts.google.com/", "https://www.google.com:8443/", "wss://www.google.com/",
+      "https://www.google.com.evil.example/", "https://www.google.ru/"]) assert.equal(choose(url), "DIRECT");
+    assert.deepEqual(h.calls.filter(c => c[0] === "reload"), [["reload", 9, true]]);
+    assert.equal(popup.sent.at(-1).google, "stop");
+    assert.equal(clears(), before);
+    const expired = { Date: { now: () => Date.now() + 181000 } };
+    vm.runInNewContext(h.current().value.pacScript.data, expired);
+    assert.equal(expired.FindProxyForURL("https://www.google.com/", "www.google.com"), "DIRECT");
+    if (end === "leave") {
+      page.disconnect();
+      h.api.tabs.onUpdated.fire(9, { status: "complete" }, {});
+    } else if (end === "stop") popup.onMessage.fire({ op: "googleStop" });
+    else if (end === "expire") await h.send({ type: "google", id: 1, route: 48191, port: 0 });
+    else if (end === "close") h.api.tabs.onRemoved.fire(9);
+    else if (end === "switch") await h.route("FREE", "ready", 49300);
+    else if (end === "disconnect") h.native.disconnect();
+    else await h.external({ levelOfControl: "not_controllable", value: { mode: "fixed_servers" } }, true);
+    await h.flush();
+    assert.equal(h.run("google"), undefined);
+    if (["conflict", "disconnect"].includes(end)) assert.equal(h.layer(), undefined);
+    else {
+      assert.equal(h.pac()(challenge), "DIRECT");
+      if (end !== "switch") {
+        assert.equal(h.current().value.pacScript.data, original);
+        assert.equal(clears(), before);
+      }
+    }
+  }
+});
+
+test("Google check startup and reload failures restore the normal routes and show a useful recovery", async () => {
+  for (const port of [0, 49400]) {
+    const h = await start();
+    await h.route("PAID");
+    const page = h.page(challenge);
+    const popup = await h.popup();
+    h.api.tabs.reload = async () => { throw new Error("tab no longer available"); };
+    popup.onMessage.fire({ op: "googleStart" });
+    await h.flush();
+    await h.send({ type: "google", id: 1, route: 48191, port });
+    assert.match(page.sent.at(-1).warning, /Не удалось/);
+    assert.equal(h.pac()(challenge), "DIRECT");
+    assert.equal(h.pac()("https://gemini.google.com/app"), "PROXY 127.0.0.1:48191");
+  }
+});
+
+test("a late Google reply cannot enable or end a later check on the same route", async () => {
+  const h = await start();
+  await h.route("PAID");
+  h.page(challenge);
+  const popup = await h.popup();
+  for (const op of ["googleStart", "googleStop", "googleStart"]) {
+    popup.onMessage.fire({ op });
+    await h.flush();
+  }
+  const current = h.native.sent.at(-1).id;
+  assert.equal(current, 2);
+  await h.send({ type: "google", id: 1, route: 48191, port: 49400 });
+  assert.equal(h.pac()(challenge), "DIRECT");
+  await h.send({ type: "google", id: current, route: 48191, port: 49401 });
+  await h.send({ type: "google", id: 1, route: 48191, port: 0 });
+  assert.equal(h.pac()(challenge), "PROXY 127.0.0.1:49401");
+  assert.equal(h.calls.filter(c => c[0] === "reload").length, 1);
 });
 
 test("a third-party PAC, fixed proxy, automatic proxy or policy remains intact", async () => {

@@ -178,7 +178,10 @@ impl Panel {
             });
         });
         widgets::hint(ui, "FREE: Gemini + Google AI Studio.");
-        widgets::hint(ui, "PAID: Gemini + Google AI Studio + ChatGPT + Claude.");
+        widgets::hint(
+            ui,
+            "PAID: всё из FREE, а также ChatGPT, Claude, NotebookLM и Google Flow.",
+        );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for app in Browser::ALL {
@@ -431,7 +434,7 @@ mod tests {
             "PAID",
             "Расширение в браузере",
             "FREE: Gemini + Google AI Studio.",
-            "PAID: Gemini + Google AI Studio + ChatGPT + Claude.",
+            "PAID: всё из FREE, а также ChatGPT, Claude, NotebookLM и Google Flow.",
             "Подключить Chrome",
             "Подключить Яндекс Браузер",
             "Подключить Edge",

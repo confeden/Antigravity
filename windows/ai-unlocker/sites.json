@@ -34,11 +34,26 @@
       "www.chatgpt.com",
       "chat.openai.com",
       "ab.chatgpt.com",
+      "api.chatgpt.com",
+      "realtime.chatgpt.com",
       "ws.chatgpt.com",
+      "webrtc.chatgpt.com",
+      "chatgpt.livekit.cloud",
+      "api.openai.com",
+      "auth.openai.com",
+      "auth0.openai.com",
+      "setup.auth.openai.com",
+      "tcr9i.chat.openai.com",
+      "cdn.openai.com",
+      "cdn.openaimerge.com",
+      "cdn.platform.openai.com",
+      "oaistatic.com",
       "cdn.oaistatic.com",
       "persistent.oaistatic.com",
+      "oaiusercontent.com",
       "files.oaiusercontent.com"
-    ]
+    ],
+    "subdomains": ["oaistatic.com", "oaiusercontent.com"]
   },
   {
     "key": "claude",
@@ -49,7 +64,43 @@
       "claude.ai",
       "www.claude.ai",
       "api.claude.ai",
-      "claudeusercontent.com"
+      "a.claude.ai",
+      "assets.claude.ai",
+      "claude.site",
+      "api.anthropic.com",
+      "console.anthropic.com",
+      "mcp-proxy.anthropic.com",
+      "s-cdn.anthropic.com",
+      "assets-proxy.anthropic.com",
+      "platform.claude.com",
+      "claudeusercontent.com",
+      "bridge.claudeusercontent.com"
+    ],
+    "subdomains": ["claudeusercontent.com"]
+  },
+  {
+    "key": "notebooklm",
+    "name": "NotebookLM",
+    "url": "https://notebook.google.com/",
+    "free": false,
+    "hosts": [
+      "notebook.google.com",
+      "notebooklm.google.com",
+      "notebooklm-pa.googleapis.com",
+      "notebook.google",
+      "notebooklm.google"
+    ],
+    "aliases": ["notebooklm.google.com", "notebook.google", "notebooklm.google"]
+  },
+  {
+    "key": "flow",
+    "name": "Google Flow",
+    "url": "https://flow.google.com/",
+    "free": false,
+    "hosts": [
+      "flow.google.com",
+      "labs.google",
+      "aisandbox-pa-webchannel.clients6.google.com"
     ]
   }
 ]

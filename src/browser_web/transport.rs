@@ -1,6 +1,6 @@
 //! One native port per extension profile. Each enabled generation owns a fresh
 //! loopback listener. OFF and route changes revoke existing tunnels as well.
-use super::{mode, network, sites, Browser, Mode, Site};
+use super::{mode, network, sites, Browser, Mode, GOOGLE_CHECK};
 use crate::paid_windows::browsers;
 use mio::{Events, Interest, Poll, Token, Waker};
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_SOCKETS: usize = 96;
+const CHECK_DURATION: Duration = Duration::from_secs(180);
 const DENIED: &[u8] = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 const FAILED: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
@@ -21,6 +22,7 @@ const FAILED: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent
 enum Request {
     Watch { version: u8 },
     Observe { id: u32, site: String, ip: IpAddr },
+    Google { id: u32, port: u16, enable: bool },
 }
 
 fn receive(input: &mut impl Read) -> io::Result<Request> {
@@ -45,13 +47,19 @@ fn send(output: &mut impl Write, value: Value) -> io::Result<()> {
 enum Event {
     Closed,
     Frame(Request),
-    Failed(u16, &'static Site),
+    Failed(u16, &'static str),
     Proxy(u64, network::SystemProxy),
 }
 
-fn request(input: &mut impl Read, route: Mode) -> Option<(&'static Site, String)> {
+#[derive(Clone, Copy)]
+enum Scope {
+    Sites(Mode),
+    GoogleCheck,
+}
+
+fn request(input: &mut impl Read, scope: Scope) -> Option<(&'static str, String)> {
     // Leave the TLS stream exactly where the browser starts it. No plain HTTP,
-    // implicit ports, URL-style targets, IPv4/IPv6 literals or wildcard suffixes.
+    // implicit ports, URL-style targets or IPv4/IPv6 literals.
     let mut header = Vec::new();
     let mut byte = [0; 1];
     while !header.ends_with(b"\r\n\r\n") {
@@ -77,7 +85,12 @@ fn request(input: &mut impl Read, route: Mode) -> Option<(&'static Site, String)
         .strip_suffix('.')
         .unwrap_or(target)
         .to_ascii_lowercase();
-    Some((route.site(&host)?, host))
+    let key = match scope {
+        Scope::Sites(mode) => mode.site(&host)?.key.as_str(),
+        Scope::GoogleCheck if host == GOOGLE_CHECK => "google",
+        Scope::GoogleCheck => return None,
+    };
+    Some((key, host))
 }
 
 #[derive(Default)]
@@ -120,6 +133,12 @@ struct Route {
     listener: Option<thread::JoinHandle<()>>,
 }
 
+struct GoogleCheck {
+    id: u32,
+    route: Route,
+    until: Instant,
+}
+
 impl Drop for Route {
     fn drop(&mut self) {
         self.sockets.revoke();
@@ -138,7 +157,7 @@ impl Drop for Route {
 fn serve(
     mut client: &TcpStream,
     browser: Browser,
-    mode: Mode,
+    scope: Scope,
     sockets: &Sockets,
     events: &mpsc::SyncSender<Event>,
     port: u16,
@@ -147,7 +166,7 @@ fn serve(
     if browsers::client(client) != Some(browser) {
         return client.write_all(DENIED);
     }
-    let Some((site, host)) = request(&mut client, mode) else {
+    let Some((site, host)) = request(&mut client, scope) else {
         return client.write_all(DENIED);
     };
     if !sockets.open() {
@@ -155,10 +174,14 @@ fn serve(
     }
     client.set_read_timeout(None)?;
     let stream = client.try_clone()?;
-    let ok = match mode {
-        Mode::Free => crate::group::tunnel_browser(stream, &host, || sockets.open()).is_ok(),
-        Mode::Paid => crate::paid::serve_browser(stream, &host, || sockets.open()).is_ok(),
-        Mode::Off => false,
+    let ok = match scope {
+        Scope::Sites(Mode::Free) => {
+            crate::group::tunnel_browser(stream, &host, || sockets.open()).is_ok()
+        }
+        Scope::Sites(Mode::Paid) | Scope::GoogleCheck => {
+            crate::paid::serve_browser(stream, &host, || sockets.open()).is_ok()
+        }
+        Scope::Sites(Mode::Off) => false,
     };
     if !ok && sockets.open() {
         // Only a group identifier crosses the pipe, never a request, header or URL.
@@ -169,7 +192,7 @@ fn serve(
 }
 
 impl Route {
-    fn start(browser: Browser, mode: Mode, events: mpsc::SyncSender<Event>) -> io::Result<Self> {
+    fn start(browser: Browser, scope: Scope, events: mpsc::SyncSender<Event>) -> io::Result<Self> {
         let mut listener = mio::net::TcpListener::bind(([127, 0, 0, 1], 0).into())?;
         let port = listener.local_addr()?.port();
         let mut poll = Poll::new()?;
@@ -218,7 +241,7 @@ impl Route {
                         .name("web-tunnel".into())
                         .spawn(move || {
                             // A closed browser socket or cancelled request ends this tunnel only.
-                            let _ = serve(&client, browser, mode, &sockets, &events, port);
+                            let _ = serve(&client, browser, scope, &sockets, &events, port);
                         })
                         .is_err()
                     {
@@ -276,6 +299,10 @@ pub(super) fn watch() -> io::Result<()> {
     let mut generation = 0u64;
     let mut selected = Mode::Off;
     let mut route: Option<Route> = None;
+    // Chromium strips HTTPS paths before calling PAC. A separate listener
+    // limits the user-requested exception to one origin and revokes live
+    // sockets on timeout even if the extension stops sending messages.
+    let mut google_check: Option<GoogleCheck> = None;
     let mut reported: Option<State> = None;
     let mut proxy = None;
     let mut probing = false;
@@ -323,7 +350,7 @@ pub(super) fn watch() -> io::Result<()> {
                 route = None;
             }
             let reason = if reason == "ready" && route.is_none() {
-                match Route::start(browser, selected, sender.clone()) {
+                match Route::start(browser, Scope::Sites(selected), sender.clone()) {
                     Ok(new_route) => {
                         route = Some(new_route);
                         "ready"
@@ -335,18 +362,55 @@ pub(super) fn watch() -> io::Result<()> {
             };
             let state = State(selected, reason, route.as_ref().map_or(0, |r| r.port));
             if reported != Some(state) {
+                google_check = None;
                 send(
                     &mut output,
                     json!({"type":"state", "version":1, "mode":selected.label(),
-                    "reason":reason, "port":state.2}),
+                    "reason":reason, "port":state.2, "googleCheck":true}),
                 )?;
                 reported = Some(state);
+            }
+            if let Some(expired) =
+                google_check.take_if(|g| now >= g.until || !g.route.sockets.open())
+            {
+                let id = expired.id;
+                drop(expired);
+                send(
+                    &mut output,
+                    json!({"type":"google","id":id,"route":state.2,"port":0}),
+                )?;
             }
         }
         match events.recv_timeout(read_at.saturating_duration_since(Instant::now())) {
             Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Ok(Event::Frame(Request::Watch { .. })) => {
                 return Err(io::ErrorKind::InvalidData.into())
+            }
+            Ok(Event::Frame(Request::Google { id, port, enable })) => {
+                if selected != Mode::Paid
+                    || !route
+                        .as_ref()
+                        .is_some_and(|r| r.port == port && r.sockets.open())
+                {
+                    continue;
+                }
+                if !enable {
+                    drop(google_check.take_if(|g| g.id == id));
+                    continue;
+                }
+                // Port zero also reports a failed start so the popup can offer a retry.
+                google_check = Route::start(browser, Scope::GoogleCheck, sender.clone())
+                    .ok()
+                    .map(|route| GoogleCheck {
+                        id,
+                        route,
+                        until: Instant::now() + CHECK_DURATION,
+                    });
+                let check_port = google_check.as_ref().map_or(0, |g| g.route.port);
+                send(
+                    &mut output,
+                    json!({"type":"google","id":id,"route":port,"port":check_port}),
+                )?;
             }
             Ok(Event::Frame(Request::Observe { id, site, ip })) => {
                 if sites().iter().any(|s| s.key == site && selected.allows(s)) {
@@ -364,7 +428,7 @@ pub(super) fn watch() -> io::Result<()> {
             Ok(Event::Failed(port, site)) if route.as_ref().is_some_and(|r| r.port == port) => {
                 send(
                     &mut output,
-                    json!({"type":"failed","site":site.key,"port":port}),
+                    json!({"type":"failed","site":site,"port":port}),
                 )?;
             }
             Ok(Event::Failed(..)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -392,9 +456,27 @@ mod tests {
             receive(&mut frame.as_slice()).unwrap(),
             Request::Watch { version: 1 }
         ));
+        frame.clear();
+        send(
+            &mut frame,
+            json!({"op":"google","id":9,"enable":true,"port":48191}),
+        )
+        .unwrap();
+        assert!(matches!(
+            receive(&mut frame.as_slice()).unwrap(),
+            Request::Google {
+                id: 9,
+                port: 48191,
+                enable: true
+            }
+        ));
         for msg in [
             json!({"op":"watch", "version":1, "url":"https://example.org/"}),
             json!({"op":"route", "host":"example.org"}),
+            json!({"op":"google","id":9,"enable":true,"port":48191,"host":"example.org"}),
+            json!({"op":"google","id":9,"enable":true,"port":48191,"url":"https://www.google.com/sorry/"}),
+            json!({"op":"google","id":9,"enable":true,"port":65536}),
+            json!({"op":"google","enable":true,"port":48191}),
             json!({"op":"observe", "id":1, "site":"gemini", "ip":"example.org"}),
         ] {
             frame.clear();
@@ -409,13 +491,29 @@ mod tests {
         let mut good =
             &b"CONNECT GEMINI.GOOGLE.COM.:443 HTTP/1.1\r\nHost: gemini.google.com:443\r\n\r\nTLS"[..];
         assert_eq!(
-            request(&mut good, Mode::Free).unwrap().1,
+            request(&mut good, Scope::Sites(Mode::Free)).unwrap().1,
             "gemini.google.com"
         );
         assert_eq!(good, b"TLS");
         for (addr, free, paid) in [
             ("claude.ai:443", false, true),
             ("chatgpt.com:443", false, true),
+            ("auth.openai.com:443", false, true),
+            ("id-42.claudeusercontent.com:443", false, true),
+            ("files.eu.oaiusercontent.com:443", false, true),
+            ("notebook.google.com:443", false, true),
+            ("notebooklm-pa.googleapis.com:443", false, true),
+            ("flow.google.com:443", false, true),
+            (
+                "aisandbox-pa-webchannel.clients6.google.com:443",
+                false,
+                true,
+            ),
+            ("aisandbox-pa.googleapis.com:443", true, true),
+            ("x.claudeusercontent.com.evil.org:443", false, false),
+            ("evil@cdn.oaistatic.com:443", false, false),
+            ("x:443.foo.oaiusercontent.com:443", false, false),
+            ("www.google.com:443", false, false),
             ("aistudio.google.com:443", true, true),
             ("example.org:443", false, false),
             ("gemini.google.com:80", false, false),
@@ -425,24 +523,36 @@ mod tests {
             ("gemini.google.com:443 extra", false, false),
         ] {
             let header = format!("CONNECT {addr} HTTP/1.1\r\n\r\n");
-            assert_eq!(request(&mut header.as_bytes(), Mode::Free).is_some(), free);
-            assert_eq!(request(&mut header.as_bytes(), Mode::Paid).is_some(), paid);
-            assert!(request(&mut header.as_bytes(), Mode::Off).is_none());
+            assert_eq!(
+                request(&mut header.as_bytes(), Scope::Sites(Mode::Free)).is_some(),
+                free,
+                "{addr}"
+            );
+            assert_eq!(
+                request(&mut header.as_bytes(), Scope::Sites(Mode::Paid)).is_some(),
+                paid,
+                "{addr}"
+            );
+            assert!(request(&mut header.as_bytes(), Scope::Sites(Mode::Off)).is_none());
+            assert_eq!(
+                request(&mut header.as_bytes(), Scope::GoogleCheck).is_some(),
+                addr == "www.google.com:443"
+            );
         }
         let http = b"GET https://chatgpt.com/ HTTP/1.1\r\n\r\n";
-        assert!(request(&mut http.as_slice(), Mode::Paid).is_none());
+        assert!(request(&mut http.as_slice(), Scope::Sites(Mode::Paid)).is_none());
         let large = format!(
             "CONNECT chatgpt.com:443 HTTP/1.1\r\nX: {}\r\n\r\n",
             "a".repeat(16_384)
         );
-        assert!(request(&mut large.as_bytes(), Mode::Paid).is_none());
+        assert!(request(&mut large.as_bytes(), Scope::Sites(Mode::Paid)).is_none());
     }
 
     #[test]
     fn dropping_an_idle_route_releases_its_port_without_a_client() {
         let (events, _rx) = mpsc::sync_channel(1);
-        for mode in [Mode::Free, Mode::Paid] {
-            let route = Route::start(Browser::Yandex, mode, events.clone()).unwrap();
+        for scope in [Scope::Sites(Mode::Paid), Scope::GoogleCheck] {
+            let route = Route::start(Browser::Yandex, scope, events.clone()).unwrap();
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], route.port));
             assert!(TcpListener::bind(addr).is_err());
             drop(route);
@@ -466,7 +576,7 @@ mod tests {
         serve(
             &peer,
             Browser::Chrome,
-            Mode::Free,
+            Scope::Sites(Mode::Free),
             &Sockets::default(),
             &tx,
             0,

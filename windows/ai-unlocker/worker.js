@@ -20,6 +20,12 @@ const messages = {
   vpn: "Трафик этой страницы идёт через ваш VPN. AI Unlocker не используется. Добавьте браузер в исключения VPN или отключите VPN и обновите страницу.",
   vpnProxy: "Трафик этой страницы идёт через ваш VPN, без AI Unlocker. Настройки прокси сохранены. Отключите VPN или проверьте прокси и обновите страницу.",
   refresh: "Маршрут изменился. Обновите страницу, чтобы использовать AI Unlocker.",
+  google: "Google запросил проверку на другом адресе. Нажмите значок AI, чтобы открыть проверку через PAID.",
+  googleStart: "На время проверки через PAID пойдёт весь www.google.com в этом профиле, включая поиск. Срок — до 3 минут.",
+  googleWait: "Подключаем проверку Google через PAID…",
+  googleOn: "Проверка Google активна. Весь www.google.com, включая поиск, идёт через PAID до выхода со страницы или не дольше 3 минут.",
+  googleError: "Не удалось подключить проверку Google. Повторите попытку в меню AI.",
+  flowSetup: "Маршрут включён, но модуль Google Flow не запустился. Проверьте доступ расширения к flow.google.com и перезагрузите расширение.",
   setup: "Не удалось применить маршрут. Проверьте доступ расширения к сайтам и настройки прокси браузера."
 };
 const ports = new Map();
@@ -37,6 +43,16 @@ let state = { ...requested };
 let pac = "";
 let sequence = 0;
 let initialized = false;
+let google;
+const flowPorts = new Set();
+const flowScripts = [
+  { id: "aiu-flow", js: ["flow.js"], world: "MAIN" },
+  { id: "aiu-flow-lifetime", js: ["flow-lifetime.js"], world: "ISOLATED" }
+].map(script => ({
+  ...script, matches: ["https://flow.google.com/*"], runAt: "document_start",
+  allFrames: true, persistAcrossSessions: false
+}));
+let flowEnabled = false;
 
 function allowed(site, mode) {
   return mode === "PAID" || (mode === "FREE" && site.free);
@@ -53,24 +69,55 @@ function pageHost(url) {
 }
 
 function siteFor(url) {
-  const host = pageHost(url);
-  return sites.find(s => s.hosts[0] === host);
+  return pageSite(pageHost(url));
+}
+
+function pageSite(host) {
+  return sites.find(s => s.hosts[0] === host || s.aliases?.includes(host));
+}
+
+// Keep only a yes/no verdict. Never store or relay the challenge URL or token.
+function googlePage(url) {
+  try {
+    const page = new URL(url);
+    if (page.origin !== "https://www.google.com" || page.username || page.password ||
+        !["/sorry/", "/sorry/index"].includes(page.pathname)) return false;
+    const targets = page.searchParams.getAll("continue");
+    if (targets.length !== 1) return false;
+    const target = new URL(targets[0]);
+    return !target.username && !target.password && target.protocol === "https:" && !target.port &&
+      ["gemini.google.com", "aistudio.google.com", "notebooklm.google.com", "notebook.google.com",
+        "flow.google.com"].includes(target.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function hostsFor(groups, mode) {
   return groups.filter(s => allowed(s, mode)).flatMap(s => s.hosts);
 }
 
-function buildPac(groups, mode, port) {
+function buildPac(groups, mode, port, check) {
   const hosts = hostsFor(groups, mode);
+  const suffixes = groups.filter(s => allowed(s, mode)).flatMap(s => s.subdomains || []);
   if (!Number.isInteger(port) || port < 1024 || port > 65535 ||
-      !hosts.length || hosts.some(h => !/^[a-z0-9.-]+$/.test(h))) throw new Error("Invalid route");
+      !hosts.length || hosts.some(h => !/^[a-z0-9.-]+$/.test(h)) ||
+      suffixes.some(s => !hosts.includes(s)) ||
+      (check && (mode !== "PAID" || !Number.isInteger(check.port) || check.port < 1024 ||
+        check.port > 65535 || !Number.isSafeInteger(check.until)))) throw new Error("Invalid route");
   // Chromium sanitizes paths for HTTPS, but preserves non-default ports.
   // Never include a direct fallback for a matched destination.
   return "function FindProxyForURL(url,host){\n" +
     "host=host.toLowerCase().replace(/\\.$/,'');\n" +
     "if (!/^(https|wss):\\/\\/[^\\/:?#]+(:443)?([\\/?#]|$)/i.test(url)) return 'DIRECT';\n" +
-    "return " + JSON.stringify(hosts) + ".indexOf(host)!==-1?'PROXY 127.0.0.1:" + port + "':'DIRECT';\n}";
+    (check ? "if (host==='www.google.com' && /^https:/i.test(url) && Date.now()<" + check.until +
+      ") return 'PROXY 127.0.0.1:" + check.port + "';\n" : "") +
+    "var match=" + JSON.stringify(hosts) + ".indexOf(host)!==-1;\n" +
+    (suffixes.length ?
+      "if (!match && host.length<=253 && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$/.test(host))\n" +
+      "  match=" + JSON.stringify(suffixes.map(s => "." + s)) +
+      ".some(function(s){return host.slice(-s.length)===s;});\n" : "") +
+    "return match?'PROXY 127.0.0.1:" + port + "':'DIRECT';\n}";
 }
 
 function setting(method, details) {
@@ -92,17 +139,40 @@ function available(value) {
     ["direct", "system"].includes(value.value?.mode);
 }
 
+async function setFlow(enabled) {
+  flowEnabled = false;
+  for (const port of flowPorts) port.disconnect();
+  flowPorts.clear();
+  try {
+    if (enabled) {
+      await api.scripting.registerContentScripts(flowScripts);
+      flowEnabled = true;
+    } else {
+      const scripts = await api.scripting.getRegisteredContentScripts({ ids: flowScripts.map(s => s.id) });
+      if (scripts.length) await api.scripting.unregisterContentScripts({ ids: scripts.map(s => s.id) });
+    }
+  } catch {
+    // Flow compatibility is independent of the PAC for the other services.
+    console.warn("AI Unlocker: could not update Google Flow integration.");
+  }
+}
+
 async function release() {
   // Remove only this extension's regular-profile layer, including one hidden
   // under a higher-priority policy. Never restore a snapshot over a user edit.
+  cancelGoogle();
   pac = "";
-  await setting("clear", { scope });
+  try {
+    await setting("clear", { scope });
+  } finally {
+    await setFlow(false);
+  }
 }
 
-async function activate(next) {
+async function activate(next, replace = false) {
   const current = await setting("get", { incognito: false });
-  if (!available(current)) return "conflict";
-  const script = buildPac(sites, next.mode, next.port);
+  if (replace ? !owns(current, pac) : !available(current)) return "conflict";
+  const script = buildPac(sites, next.mode, next.port, google?.port ? google : undefined);
   await setting("set", { scope, value: { mode: "pac_script", pacScript: { data: script, mandatory: true } } });
   pac = script;
   if (!owns(await setting("get", { incognito: false }), pac)) {
@@ -111,11 +181,84 @@ async function activate(next) {
   }
 }
 
+function googleTab(tab) {
+  return state.mode === "PAID" && state.reason === "ready" && state.googleCheck === true &&
+    [...ports.values()].find(p => p.check && p.tab === tab);
+}
+
+function cancelGoogle(notify = true) {
+  if (!google) return;
+  const { id } = google;
+  google = undefined;
+  if (notify && channel) {
+    try {
+      channel.postMessage({ op: "google", id, port: state.port, enable: false });
+    } catch {
+      // Disconnection also drops the native listener. Always restore the PAC.
+      console.warn("AI Unlocker: Google check channel closed.");
+    }
+  }
+}
+
+async function replaceGooglePac() {
+  // Replace our PAC in place. Clearing it first would briefly expose all AI tabs.
+  const reason = await activate(state, true);
+  if (reason) {
+    await release();
+    state = { ...state, reason };
+  }
+  await display();
+}
+
+async function stopGoogle(notify = true) {
+  if (!google) return;
+  const active = google.port;
+  cancelGoogle(notify);
+  if (active) await replaceGooglePac();
+  else await display();
+}
+
+async function startGoogle(tab) {
+  const page = googleTab(tab);
+  if (!page || google || !channel) return;
+  page.checkError = false;
+  const id = sequence = (sequence + 1) >>> 0;
+  google = { id, tab, port: 0, until: Date.now() + 180000 };
+  channel.postMessage({ op: "google", id, port: state.port, enable: true });
+  await display();
+}
+
+async function googleReply(msg) {
+  if (!google || msg.id !== google.id || msg.route !== state.port || !Number.isInteger(msg.port)) return;
+  const page = googleTab(google.tab);
+  if (msg.port === 0) {
+    if (page && !google.port) page.checkError = true;
+    return stopGoogle(false);
+  }
+  if (google.port) return;
+  if (!page || msg.port < 1024 || msg.port > 65535 || msg.port === state.port) return stopGoogle();
+  google.port = msg.port;
+  await replaceGooglePac();
+  if (google && (!googleTab(google.tab) || Date.now() >= google.until)) return stopGoogle();
+  if (google) {
+    try {
+      await api.tabs.reload(google.tab, { bypassCache: true });
+    } catch {
+      page.checkError = true;
+      await stopGoogle();
+    }
+  }
+}
+
 function warning(reason) {
   return !["pending", "off", "ready"].includes(reason);
 }
 
 function pageReason(entry) {
+  if (entry.check && googleTab(entry.tab)) {
+    if (google) return google.port ? "googleOn" : "googleWait";
+    return entry.checkError ? "googleError" : "google";
+  }
   if (!entry.site || !allowed(entry.site, state.mode)) return "";
   const result = evidence.get(entry.tab);
   if (result?.site === entry.site.key && result.reason === "vpn") {
@@ -123,6 +266,7 @@ function pageReason(entry) {
   }
   if (warning(state.reason)) return state.reason;
   if (state.reason !== "ready") return "";
+  if (entry.site.key === "flow" && !flowEnabled) return "flowSetup";
   if (result?.site === entry.site.key && result.reason) return result.reason;
   return failures.get(entry.tab) === entry.site.key ? "failed" : "";
 }
@@ -138,10 +282,15 @@ function reasonText(reason, entry) {
 function popupState(tabId) {
   const affected = [...ports.values()].find(entry => ["vpn", "vpnProxy"].includes(pageReason(entry))) ||
     [...ports.values()].find(entry => pageReason(entry) === "bypass");
-  const reason = state.reason === "ready" && failures.has(tabId) ? "failed" :
-    affected ? pageReason(affected) : state.reason;
+  const check = googleTab(tabId);
+  const reason = google ? (google.port ? "googleOn" : "googleWait") :
+    check ? (check.checkError ? "googleError" : "googleStart") :
+    state.reason === "ready" && failures.has(tabId) ? "failed" :
+    affected ? pageReason(affected) :
+    state.mode === "PAID" && state.reason === "ready" && !flowEnabled ? "flowSetup" : state.reason;
   return {
     mode: state.mode, text: reasonText(reason, affected), warning: warning(reason), unavailable: reason === "unavailable",
+    google: google ? "stop" : check ? "start" : "",
     services: sites.map(site => ({
       name: site.name, url: site.url, paidOnly: !site.free && state.mode !== "PAID",
       enabled: state.reason === "ready" && allowed(site, state.mode)
@@ -189,6 +338,7 @@ async function apply(next) {
   if (reason === "ready") {
     reason = await activate(next) || "ready";
     if (reason === "ready") {
+      if (next.mode === "PAID") await setFlow(true);
       for (const entry of ports.values()) {
         if (entry.site && allowed(entry.site, next.mode)) {
           evidence.set(entry.tab, { site: entry.site.key, reason: "refresh" });
@@ -208,6 +358,7 @@ function validState(msg) {
 }
 
 function onNative(msg) {
+  if (msg.type === "google") return enqueue(() => googleReply(msg));
   if (msg.type === "settings") {
     // A user clicked Connect in the app. No URL from IPC and no tab access.
     api.tabs.create({ url: "chrome://extensions/" }).catch(() => {
@@ -258,10 +409,17 @@ function connect() {
 api.runtime.onConnect.addListener(port => {
   const sender = port.sender;
   if (sender?.id !== api.runtime.id || sender.tab?.incognito) return port.disconnect();
+  if (port.name === "flow") {
+    if (!flowEnabled || !sender.tab || pageHost(sender.url) !== "flow.google.com") return port.disconnect();
+    flowPorts.add(port);
+    port.onDisconnect.addListener(() => flowPorts.delete(port));
+    return;
+  }
   const popup = port.name === "popup" && sender.url === api.runtime.getURL("popup.html");
   if (!popup && (port.name !== "page" || sender.frameId !== 0 || !sender.tab)) return port.disconnect();
   const host = popup ? undefined : pageHost(sender.url);
-  const entry = { popup, tab: sender.tab?.id, site: sites.find(s => s.hosts[0] === host), host };
+  const entry = { popup, tab: sender.tab?.id, site: pageSite(host), host,
+    check: host === "www.google.com" && googlePage(sender.url) };
   ports.set(port, entry);
   port.onDisconnect.addListener(() => {
     ports.delete(port);
@@ -282,7 +440,14 @@ api.runtime.onConnect.addListener(port => {
       entry.activeTab = tab?.id;
       publish();
     }).catch(() => console.warn("AI Unlocker: active tab unavailable."));
-    port.onMessage.addListener(msg => { if (msg.op === "retry") connect(); });
+    port.onMessage.addListener(msg => {
+      if (msg.op === "retry") connect();
+      if (msg.op === "googleStart") enqueue(async () => {
+        const [active] = await api.tabs.query({ active: true, currentWindow: true });
+        if (ports.has(port) && active?.id === entry.activeTab) await startGoogle(entry.activeTab);
+      });
+      if (msg.op === "googleStop") enqueue(() => stopGoogle());
+    });
     connect();
   }
   // The main-frame response can precede the document_start port. Refresh
@@ -298,10 +463,14 @@ function clearFailure(tabId) {
 }
 
 api.tabs.onRemoved.addListener(tabId => {
+  if (google?.tab === tabId) enqueue(() => stopGoogle());
   navigations.delete(tabId);
   clearFailure(tabId);
 });
 api.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (change.status === "complete" && google?.tab === tabId && !googleTab(tabId)) {
+    enqueue(() => stopGoogle());
+  }
   // Chromium also emits "loading" for its own error page, keeping the
   // failed URL. Clear only when leaving the site. Its own retries use onBeforeRequest.
   if (change.status === "loading" && failures.has(tabId) &&
@@ -370,7 +539,7 @@ enqueue(async () => {
   await api.action.setBadgeText({ text: "" });
   sites = await (await fetch(api.runtime.getURL("sites.json"))).json();
   for (const entry of ports.values()) {
-    if (!entry.popup) entry.site = sites.find(s => s.hosts[0] === entry.host);
+    if (!entry.popup) entry.site = pageSite(entry.host);
   }
   initialized = true;
   connect();

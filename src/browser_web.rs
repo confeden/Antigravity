@@ -19,6 +19,7 @@ pub(crate) use setup::prepare;
 const HOST: &str = "eu.nova_app.ai_unlocker.web";
 const CHROME_ID: &str = "diceibfolnibbacmljalbdofmnagfcoo";
 const SITES: &str = include_str!("../windows/ai-unlocker/sites.json");
+const GOOGLE_CHECK: &str = "www.google.com";
 
 // User-session events are only for UI signalling, never authorization. There
 // is no stale marker when the last profile disconnects. One auto-reset signal
@@ -88,6 +89,33 @@ struct Site {
     key: String,
     free: bool,
     hosts: Vec<String>,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    subdomains: Vec<String>,
+}
+
+impl Site {
+    fn matches(&self, host: &str) -> bool {
+        if self.hosts.iter().any(|allowed| allowed == host) {
+            return true;
+        }
+        // Content and artifact hosts have generated labels. Check the DNS
+        // boundary and every label before forwarding an untrusted CONNECT.
+        host.len() <= 253
+            && self
+                .subdomains
+                .iter()
+                .any(|suffix| host.strip_suffix(suffix).is_some_and(|s| s.ends_with('.')))
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            })
+    }
 }
 
 fn sites() -> &'static [Site] {
@@ -127,7 +155,7 @@ impl Mode {
     fn site(self, host: &str) -> Option<&'static Site> {
         sites()
             .iter()
-            .find(|site| self.allows(site) && site.hosts.iter().any(|allowed| allowed == host))
+            .find(|site| self.allows(site) && site.matches(host))
     }
 
     fn available(self) -> bool {
@@ -140,7 +168,8 @@ impl Mode {
 }
 
 pub(crate) fn paid_host(host: &str) -> bool {
-    Mode::Paid.site(host).is_some()
+    // The transport admits GOOGLE_CHECK only on its separate, expiring listener.
+    host == GOOGLE_CHECK || Mode::Paid.site(host).is_some()
 }
 
 pub(crate) fn free_host(host: &str) -> bool {
@@ -306,6 +335,16 @@ mod tests {
         );
         for group in sites() {
             assert!(!group.hosts.is_empty());
+            for alias in &group.aliases {
+                assert!(group.hosts.contains(alias) && alias != &group.hosts[0]);
+            }
+            for suffix in &group.subdomains {
+                assert!(!group.free && group.hosts.contains(suffix));
+                assert!(matches!(
+                    suffix.as_str(),
+                    "oaistatic.com" | "oaiusercontent.com" | "claudeusercontent.com"
+                ));
+            }
             for host in &group.hosts {
                 assert!(unique.insert(host));
                 assert!(host.bytes().all(|c| c.is_ascii_lowercase()
@@ -314,7 +353,11 @@ mod tests {
                 assert!(Mode::Off.site(host).is_none());
                 assert_eq!(free_host(host), group.free);
                 assert_eq!(Mode::Paid.site(host).unwrap().key, group.key);
-                assert!(Mode::Paid.site(&format!("other.{host}")).is_none());
+                let dynamic = group
+                    .subdomains
+                    .iter()
+                    .any(|zone| host == zone || host.ends_with(&format!(".{zone}")));
+                assert_eq!(paid_host(&format!("other.{host}")), dynamic);
                 assert!(Mode::Paid.site(&format!("{host}.invalid")).is_none());
             }
         }
@@ -324,6 +367,17 @@ mod tests {
             "fonts.gstatic.com",
             "www.youtube.com",
             "openai.com",
+            "other.claude.ai",
+            "fakeclaudeusercontent.com",
+            "a..claudeusercontent.com",
+            "-bad.oaiusercontent.com",
+            "bad-.oaistatic.com",
+            "bad@cdn.oaistatic.com",
+            "bad/path.oaiusercontent.com",
+            "bad:443.oaistatic.com",
+            "claudeusercontent.com.example.org",
+            "drive.google.com",
+            "accounts.google.com.evil.example",
             "example.org",
             "localhost",
             "127.0.0.1",
@@ -336,10 +390,25 @@ mod tests {
             "ws.chatgpt.com",
             "cdn.oaistatic.com",
             "api.claude.ai",
+            "auth.openai.com",
+            "webrtc.chatgpt.com",
+            "files-1.eu.oaiusercontent.com",
+            "a.claude.ai",
+            "api.anthropic.com",
+            "bridge.claudeusercontent.com",
+            "random-artifact.claudeusercontent.com",
+            "notebooklm.google.com",
+            "notebook.google.com",
+            "flow.google.com",
+            "labs.google",
+            "aisandbox-pa-webchannel.clients6.google.com",
         ] {
             assert!(!free_host(host));
             assert!(Mode::Paid.site(host).is_some());
         }
+        assert!(free_host("aisandbox-pa.googleapis.com")); // Existing AI Studio backend.
+        assert!(!paid_host(&format!("{}.oaistatic.com", "x".repeat(64))));
+        assert!(!paid_host(&format!("{}oaistatic.com", "a.".repeat(122))));
         assert_eq!(Mode::from_label("PAID?"), Mode::Off);
     }
 }

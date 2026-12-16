@@ -9,6 +9,15 @@ port.onMessage.addListener(state => {
   document.getElementById("status").textContent = state.text;
   const services = document.getElementById("services");
   services.replaceChildren();
+  if (state.google) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    const start = state.google === "start";
+    button.textContent = start ? "Проверка через PAID" : "Завершить проверку Google";
+    button.addEventListener("click", () => port.postMessage({ op: start ? "googleStart" : "googleStop" }));
+    item.append(button);
+    services.append(item);
+  }
   for (const site of state.services) {
     const item = document.createElement("li");
     const label = document.createElement(site.enabled ? "a" : "span");
