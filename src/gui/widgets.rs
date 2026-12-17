@@ -423,3 +423,28 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fill: egui::Color32, ink: egui::Colo
             ui.label(egui::RichText::new(text).size(11.0).strong().color(ink));
         });
 }
+
+/// Compact pill badge marking features still in beta testing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn beta_badge(ui: &mut egui::Ui) {
+    let colors = theme::palette(ui);
+    let fill = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(0x46, 0x37, 0x24)
+    } else {
+        egui::Color32::from_rgb(0xfd, 0xf2, 0xe2)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("BETA")
+                    .size(11.0)
+                    .strong()
+                    .color(colors.warn),
+            );
+        })
+        .response
+        .on_hover_text("Функция недавно портирована на Linux и находится в стадии тестирования");
+}

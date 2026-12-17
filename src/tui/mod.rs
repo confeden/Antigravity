@@ -1022,7 +1022,12 @@ impl App {
                 } else {
                     State::Off
                 };
-                switch_line("    ", &format!("PAID: {name}"), &state, busy, width)
+                let tag = matches!(
+                    app,
+                    crate::paid::PaidApp::ClaudeCode | crate::paid::PaidApp::CodexCli
+                )
+                .then_some("BETA");
+                switch_line_tagged("    ", &format!("PAID: {name}"), tag, &state, busy, width)
             }
             Row::Advanced => ListItem::new(Line::styled(
                 format!(
@@ -1099,9 +1104,10 @@ impl App {
                 } else {
                     State::Off
                 };
-                switch_line(
+                switch_line_tagged(
                     "      ",
                     "Системная маршрутизация для PAID",
+                    cfg!(target_os = "linux").then_some("BETA"),
                     &state,
                     busy,
                     width,
@@ -1111,15 +1117,20 @@ impl App {
             Row::PaidLicenseStatus => {
                 let summary = crate::paid_linux::cached_license_summary();
                 ListItem::new(Line::from(vec![
-                    Span::raw("      Лицензия PAID: "),
+                    Span::raw("      Лицензия PAID"),
+                    Span::styled(" [BETA]", Style::new().fg(Color::Yellow)),
+                    Span::raw(": "),
                     Span::styled(summary, Style::new().fg(Color::Gray)),
                 ]))
             }
             #[cfg(target_os = "linux")]
-            Row::PaidConnectPin => ListItem::new(Line::from(vec![Span::styled(
-                "      > Подключить устройство по коду (8 цифр)",
-                Style::new().fg(Color::Cyan),
-            )])),
+            Row::PaidConnectPin => ListItem::new(Line::from(vec![
+                Span::styled(
+                    "      > Подключить устройство по коду (8 цифр)",
+                    Style::new().fg(Color::Cyan),
+                ),
+                Span::styled(" [BETA]", Style::new().fg(Color::Yellow)),
+            ])),
             #[cfg(target_os = "linux")]
             Row::PaidOpenStorefront => ListItem::new(Line::from(vec![Span::styled(
                 "      > Открыть Витрину PAID",
@@ -1132,9 +1143,10 @@ impl App {
                     .as_ref()
                     .is_some_and(|s| s.paid_linux_direct_net);
                 let state = if on { State::On } else { State::Off };
-                switch_line(
+                switch_line_tagged(
                     "      ",
                     "Прямая сеть для инструментов PAID (без bwrap)",
+                    Some("BETA"),
                     &state,
                     busy,
                     width,
@@ -1461,6 +1473,18 @@ fn switch_line(
     busy: bool,
     width: u16,
 ) -> ListItem<'static> {
+    switch_line_tagged(indent, title, None, state, busy, width)
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn switch_line_tagged(
+    indent: &str,
+    title: &str,
+    tag: Option<&str>,
+    state: &State,
+    busy: bool,
+    width: u16,
+) -> ListItem<'static> {
     let (badge, color) = match state {
         State::On => ("[вкл ]", Color::Green),
         State::Partial(_) => ("[вкл~]", Color::Yellow),
@@ -1473,8 +1497,13 @@ fn switch_line(
         Span::styled(badge, Style::new().fg(color)),
         Span::raw(format!(" {title}")),
     ];
+    if let Some(tag) = tag {
+        let tag_color = if busy { Color::DarkGray } else { Color::Yellow };
+        spans.push(Span::styled(format!(" [{tag}]"), Style::new().fg(tag_color)));
+    }
     if let Some(note) = state.note() {
-        let used = (indent.chars().count() + 7 + title.chars().count() + 3) as u16;
+        let tag_len = tag.map_or(0, |t| t.chars().count() + 3);
+        let used = (indent.chars().count() + 7 + title.chars().count() + tag_len + 3) as u16;
         let room = width.saturating_sub(used + 2) as usize;
         if room > 8 {
             let note: String = if note.chars().count() > room {

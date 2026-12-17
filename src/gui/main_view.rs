@@ -1082,6 +1082,7 @@ fn paid_license_block(
     {
         let idle = !app.is_busy() && !app.paid_activation.busy();
         ui.horizontal_wrapped(|ui| {
+            let show_beta = paid || app.paid_activation.eligible();
             if paid {
                 if ui
                     .add_enabled(idle, egui::Button::new("Отключить PAID"))
@@ -1102,6 +1103,9 @@ fn paid_license_block(
             {
                 let _ = found_paid;
                 app.worker.send(Cmd::SetAllLinuxPaidRoutes(true));
+            }
+            if show_beta {
+                widgets::beta_badge(ui);
             }
             app.paid_activation.view_storefront(ui);
         });
@@ -2083,6 +2087,14 @@ fn paid_group_section(
         } else {
             widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
         }
+        if cfg!(target_os = "linux")
+            && matches!(
+                group,
+                crate::paid::PaidGroup::Claude | crate::paid::PaidGroup::Codex
+            )
+        {
+            widgets::beta_badge(ui);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("Найдено {found} из {}", items.len()))
@@ -2102,6 +2114,14 @@ fn paid_group_section(
                 let label = ui.label(if web { "Gemini Web" } else { item.app.label() });
                 if let Some(hint) = &item.path_hint {
                     label.on_hover_text(hint);
+                }
+                if cfg!(target_os = "linux")
+                    && matches!(
+                        item.app,
+                        crate::paid::PaidApp::ClaudeCode | crate::paid::PaidApp::CodexCli
+                    )
+                {
+                    widgets::beta_badge(ui);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut on = item.active;
@@ -2228,12 +2248,16 @@ fn advanced_network(app: &mut App, ui: &mut egui::Ui) {
             true,
             "Системная маршрутизация для PAID",
             |ui| {
-                control_label(
-                    ui,
-                    widgets::ROUTE,
-                    "Системная маршрутизация для PAID",
-                    hint,
-                );
+                ui.horizontal(|ui| {
+                    control_label(
+                        ui,
+                        widgets::ROUTE,
+                        "Системная маршрутизация для PAID",
+                        hint,
+                    );
+                    #[cfg(target_os = "linux")]
+                    widgets::beta_badge(ui);
+                });
                 ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
             },
         ) {
@@ -2777,12 +2801,15 @@ fn paid_network_settings(app: &mut App, ui: &mut egui::Ui) {
             enabled,
             "Прямая сеть для инструментов PAID",
             |ui| {
-                control_label(
-                    ui,
-                    widgets::ROUTE,
-                    "Прямая сеть для инструментов PAID",
-                    hint,
-                );
+                ui.horizontal(|ui| {
+                    control_label(
+                        ui,
+                        widgets::ROUTE,
+                        "Прямая сеть для инструментов PAID",
+                        hint,
+                    );
+                    widgets::beta_badge(ui);
+                });
                 ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
             },
         ) {
@@ -3388,6 +3415,10 @@ mod panel_tests {
             texts.iter().any(|t| t.contains("ChatGPT (PAID)")),
             "{texts:?}"
         );
+        #[cfg(target_os = "linux")]
+        assert!(texts.iter().any(|t| t == "BETA"), "{texts:?}");
+        #[cfg(windows)]
+        assert!(!texts.iter().any(|t| t == "BETA"), "{texts:?}");
     }
 
     #[test]
