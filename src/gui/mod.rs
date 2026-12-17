@@ -50,9 +50,12 @@ pub struct App {
     paid_activation: paid_activation::PaidActivation,
     #[cfg(debug_assertions)]
     store_test: Option<store_test::Activation>,
-    /// Raised when a newer release is on GitHub.
+    /// Raised when a newer release is available.
     update: Option<ReleaseInfo>,
-    update_rx: Receiver<Option<ReleaseInfo>>,
+    update_watcher: update::UpdateWatcher,
+    update_rx: Receiver<update::UpdateEvent>,
+    update_status: update::CheckStatus,
+    last_update_error: Option<String>,
     app_update: update_controls::Update,
     #[cfg(windows)]
     startup: windows_controls::Startup,
@@ -123,7 +126,7 @@ impl App {
 
         let (up_tx, update_rx) = channel();
         let up_ctx = cc.egui_ctx.clone();
-        update::spawn_watch(up_tx, Box::new(move || up_ctx.request_repaint()));
+        let update_watcher = update::spawn_watch_events(up_tx, Box::new(move || up_ctx.request_repaint()));
 
         // The worker wakes the UI itself: egui sleeps until something asks it to
         // repaint, so an event that only lands in a channel is an event the user
@@ -152,7 +155,10 @@ impl App {
             #[cfg(any(windows, target_os = "linux"))]
             paid_activation: paid_activation::PaidActivation::new(),
             update: None,
+            update_watcher,
             update_rx,
+            update_status: update::CheckStatus::Checking,
+            last_update_error: None,
             app_update: update_controls::Update::default(),
             #[cfg(windows)]
             startup: windows_controls::Startup::default(),
@@ -221,8 +227,25 @@ impl App {
     }
 
     fn drain_events(&mut self) {
-        while let Ok(rel) = self.update_rx.try_recv() {
-            self.update = rel;
+        while let Ok(ev) = self.update_rx.try_recv() {
+            self.update = ev.release;
+            match &ev.status {
+                update::CheckStatus::Failed(msg) => {
+                    if self.last_update_error.as_deref() != Some(msg.as_str()) {
+                        self.last_update_error = Some(msg.clone());
+                        if self.log.len() >= LOG_LIMIT {
+                            self.log.remove(0);
+                        }
+                        self.log
+                            .push((Level::Warn, format!("Проверка обновлений: {msg}")));
+                    }
+                }
+                update::CheckStatus::UpToDate | update::CheckStatus::Available(_) => {
+                    self.last_update_error = None;
+                }
+                update::CheckStatus::Checking => {}
+            }
+            self.update_status = ev.status;
         }
         while let Ok(signal) = self.gate_rx.try_recv() {
             match signal {

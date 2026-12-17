@@ -111,6 +111,9 @@ mod windows_impl {
         if tasks.join(task_name).exists() {
             return true;
         }
+        if let Some(exists) = task_tree_key_exists(task_name) {
+            return exists;
+        }
         let mut cmd = Command::new("schtasks");
         cmd.args(["/Query", "/TN", task_name]);
         bounded_output(no_window(&mut cmd), HELPER_LIMIT).is_some_and(|o| o.status.success())
@@ -543,7 +546,9 @@ mod windows_impl {
     }
 
     const RUN_KEY_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const TASK_TREE_PREFIX: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree";
     const HKEY_CURRENT_USER: *mut c_void = (-2147483647i32 as isize) as *mut c_void;
+    const HKEY_LOCAL_MACHINE: *mut c_void = (-2147483646i32 as isize) as *mut c_void;
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
@@ -605,6 +610,28 @@ mod windows_impl {
 
     fn wide_nul(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn task_tree_key_exists(task_name: &str) -> Option<bool> {
+        let subkey = wide_nul(&format!(r"{TASK_TREE_PREFIX}\{task_name}"));
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc == 0 && !hkey.is_null() {
+            let _guard = RegKeyHandle(hkey);
+            return Some(true);
+        }
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Some(false);
+        }
+        None
     }
 
     fn run_key_exists_in(subkey: &str, value_name: &str) -> bool {

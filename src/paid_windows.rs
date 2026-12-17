@@ -236,8 +236,14 @@ fn antigravity_paid_programs(installs: &[PathBuf], label: &str) -> Vec<PathBuf> 
 }
 
 pub fn discover_apps(installs: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
+    discover_apps_with_msix(installs, discover_msix_packages())
+}
+
+pub(crate) fn discover_apps_with_msix(
+    installs: &[crate::ops::InstallRow],
+    msix: MsixPackages,
+) -> Vec<PaidAppStatus> {
     let active = crate::paid::active_apps();
-    let msix = discover_msix_packages();
     let find_ag = |label: &str| -> (bool, Option<String>) {
         match installs
             .iter()
@@ -1230,7 +1236,7 @@ fn configure_codex_cli(enabled: bool) -> Result<(), String> {
 }
 
 #[derive(Default)]
-struct MsixPackages {
+pub(crate) struct MsixPackages {
     claude: Option<String>,
     claude_all: Vec<String>,
     chatgpt: Option<String>,
@@ -1250,34 +1256,67 @@ fn is_claude_msix_package(full_name: &str) -> bool {
     })
 }
 
-fn discover_msix_packages() -> MsixPackages {
-    let mut cmd = std::process::Command::new("reg");
-    cmd.args([
-        "query",
-        r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
-    ]);
-    let Some(output) = crate::utils::bounded_output(
-        crate::utils::no_window(&mut cmd),
-        Duration::from_secs(5),
-    ) else {
-        return MsixPackages::default();
+pub(crate) fn discover_msix_packages() -> MsixPackages {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ,
     };
-    if !output.status.success() {
+
+    let subkey: Vec<u16> =
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+    let mut hkey = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != ERROR_SUCCESS || hkey.is_null() {
         return MsixPackages::default();
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut out = MsixPackages::default();
-    for line in stdout.lines() {
-        let Some(pkg) = line.trim().rsplit('\\').next() else {
-            continue;
-        };
-        if is_claude_msix_package(pkg) {
-            if out.claude.is_none() {
-                out.claude = Some(pkg.to_string());
+    struct Guard(windows_sys::Win32::System::Registry::HKEY);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
             }
-            out.claude_all.push(pkg.to_string());
-        } else if out.chatgpt.is_none() && chatgpt_desktop::desktop_full_name(pkg) {
-            out.chatgpt = Some(pkg.to_string());
+        }
+    }
+    let _guard = Guard(hkey);
+
+    let mut out = MsixPackages::default();
+    let mut index = 0u32;
+    let mut name_buf = vec![0u16; 512];
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        index += 1;
+        if rc == ERROR_MORE_DATA {
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            break;
+        }
+        let pkg = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        if is_claude_msix_package(&pkg) {
+            if out.claude.is_none() {
+                out.claude = Some(pkg.clone());
+            }
+            out.claude_all.push(pkg);
+        } else if out.chatgpt.is_none() && chatgpt_desktop::desktop_full_name(&pkg) {
+            out.chatgpt = Some(pkg);
         }
     }
     out

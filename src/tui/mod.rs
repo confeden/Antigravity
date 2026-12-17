@@ -744,25 +744,29 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn rows(&self) -> Vec<Row> {
+        let ag_paid = crate::paid::antigravity_enabled();
         let mut rows = Vec::new();
         if let Some(a) = self.facts().and_then(|f| status::headline(&f).action) {
             rows.push(Row::Action(a));
         }
         rows.push(Row::Cap(Cap::ClientPatch));
-        rows.push(Row::Bypass);
+        if !ag_paid {
+            rows.push(Row::Bypass);
+        }
         rows.push(Row::Cap(Cap::Watchdog));
         let installs = self.status.as_ref().map_or(0, |s| s.installs.len());
         rows.extend((0..installs).map(Row::Install));
         rows.push(Row::Advanced);
         if self.advanced {
-            rows.push(Row::Cap(Cap::Dns));
+            if !ag_paid {
+                rows.push(Row::Cap(Cap::Dns));
+            }
             let providers = self.status.as_ref().map_or(0, |s| s.providers.len());
             rows.extend((0..providers).map(Row::Provider));
             if providers > 0 {
                 rows.push(Row::Cap(Cap::DnsRotation));
             }
             rows.push(Row::CustomDnsText);
-            rows.push(Row::Cap(Cap::LocalProxy));
             rows.push(Row::Cap(Cap::GroupProxy));
             rows.push(Row::GroupProxyText);
             rows.push(Row::GroupProxyOpenRoom);

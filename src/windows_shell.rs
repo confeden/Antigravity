@@ -91,13 +91,6 @@ fn run(cmd: &mut Command, timeout: Duration) -> Result<String, String> {
     Err(format!("Windows: {detail} ({})", out.status))
 }
 
-const DOWNLOAD: &str = r#"
-$ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Invoke-WebRequest -UseBasicParsing -TimeoutSec 90 -MaximumRedirection 4 `
-  -Uri $env:AI_UNLOCKER_DOWNLOAD_URL -OutFile $env:AI_UNLOCKER_UPDATE_FILE
-"#;
-
 const INSTALL_ERROR_HELPER: &str = r#"
 function Format-SetupError {
   param(
@@ -215,11 +208,17 @@ fn installer_asset(release: &ReleaseInfo) -> Option<(&ReleaseAsset, &str)> {
     None
 }
 
+fn same_exe_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+        return ca == cb;
+    }
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
 pub fn can_install(release: &ReleaseInfo) -> bool {
     installed_exe()
-        .and_then(|path| path.canonicalize().ok())
-        .zip(std::env::current_exe().ok().and_then(|path| path.canonicalize().ok()))
-        .is_some_and(|(installed, running)| installed == running)
+        .zip(std::env::current_exe().ok())
+        .is_some_and(|(installed, running)| same_exe_path(&installed, &running))
         && installer_asset(release).is_some()
 }
 
@@ -263,7 +262,10 @@ impl Drop for PreparedUpdate {
     }
 }
 
-pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
+pub fn prepare_with_progress(
+    release: &ReleaseInfo,
+    on_progress: impl Fn(update::DownloadProgress),
+) -> Result<PreparedUpdate, String> {
     let (asset, digest) =
         installer_asset(release).ok_or("Для версии нет проверяемого установщика Windows")?;
     let folder = update::staging_path_in(&std::env::temp_dir())?;
@@ -273,14 +275,14 @@ pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
         digest: digest.to_owned(),
         handed_off: false,
     };
-    let mut download = powershell(DOWNLOAD);
-    download
-        .env("AI_UNLOCKER_DOWNLOAD_URL", &asset.browser_download_url)
-        .env("AI_UNLOCKER_UPDATE_FILE", update.package());
-    run(&mut download, Duration::from_secs(105))?;
-    if !update::valid_package(&update.package(), asset.size, digest, b"MZ").map_err(|err| err.to_string())? {
-        return Err("Размер или SHA-256 установщика не совпадает с GitHub Releases".into());
-    }
+    update::download_verified_asset(
+        release,
+        asset,
+        digest,
+        b"MZ",
+        &update.package(),
+        on_progress,
+    )?;
     Ok(update)
 }
 
@@ -364,7 +366,7 @@ mod tests {
     #[test]
     fn update_scripts_parse_in_windows_powershell() {
         let install = install_script();
-        for script in [DOWNLOAD, install.as_str(), SHORTCUT] {
+        for script in [install.as_str(), SHORTCUT] {
             let mut command = powershell(
                 r#"
                 $tokens = $null; $errorsFound = $null

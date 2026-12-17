@@ -416,7 +416,10 @@ pub(crate) fn write_atomic(bin_path: &Path, data: &[u8]) -> std::io::Result<()> 
         crate::macos::strip_quarantine(&tmp);
     }
     match fs::rename(&tmp, bin_path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            invalidate_inspect_cache(bin_path);
+            Ok(())
+        }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             Err(e)
@@ -2398,11 +2401,144 @@ fn contains_subslice(data: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+const INSPECT_CACHE_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum CachedVerdict {
+    Patched,
+    Unpatched,
+    SignatureMissing,
+}
+
+impl From<CachedVerdict> for FileState {
+    fn from(v: CachedVerdict) -> Self {
+        match v {
+            CachedVerdict::Patched => FileState::Patched,
+            CachedVerdict::Unpatched => FileState::Unpatched,
+            CachedVerdict::SignatureMissing => FileState::SignatureMissing,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedInspect {
+    size: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    verdict: CachedVerdict,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct InspectCacheData {
+    entries: std::collections::HashMap<String, CachedInspect>,
+}
+
+fn inspect_cache_path() -> Option<PathBuf> {
+    let dir = crate::dns_forwarder::log_dir();
+    (!dir.as_os_str().is_empty()).then(|| dir.join("inspect-cache.json"))
+}
+
+fn inspect_cache() -> &'static std::sync::Mutex<InspectCacheData> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<InspectCacheData>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let data = inspect_cache_path()
+            .and_then(|p| fs::read(&p).ok())
+            .and_then(|bytes| serde_json::from_slice::<InspectCacheData>(&bytes).ok())
+            .unwrap_or_default();
+        std::sync::Mutex::new(data)
+    })
+}
+
+fn save_inspect_cache(data: &InspectCacheData) {
+    let Some(path) = inspect_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(data) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn invalidate_inspect_cache(bin_path: &Path) {
+    let key = bin_path.to_string_lossy().into_owned();
+    if let Ok(mut guard) = inspect_cache().lock() {
+        if guard.entries.remove(&key).is_some() {
+            save_inspect_cache(&guard);
+        }
+    }
+}
+
+fn settled_stamp(bin_path: &Path, now: std::time::SystemTime) -> Option<(u64, u64, u32)> {
+    let meta = fs::metadata(bin_path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let age = now.duration_since(mtime).ok()?;
+    if age < INSPECT_CACHE_SETTLE {
+        return None;
+    }
+    let since_epoch = mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((meta.len(), since_epoch.as_secs(), since_epoch.subsec_nanos()))
+}
+
+fn inspect_file_cached_in(
+    bin_path: &Path,
+    cache: &mut InspectCacheData,
+    now: std::time::SystemTime,
+    persist: bool,
+) -> FileState {
+    let key = bin_path.to_string_lossy().into_owned();
+    let stamp = settled_stamp(bin_path, now);
+    if let Some((size, secs, nanos)) = stamp {
+        if let Some(hit) = cache.entries.get(&key) {
+            if hit.size == size && hit.mtime_secs == secs && hit.mtime_nanos == nanos {
+                return hit.verdict.into();
+            }
+        }
+    }
+    let state = inspect_file_stream(bin_path, INSPECT_CHUNK_SIZE);
+    if let Some((size, secs, nanos)) = stamp {
+        let verdict = match state {
+            FileState::Patched => Some(CachedVerdict::Patched),
+            FileState::Unpatched => Some(CachedVerdict::Unpatched),
+            FileState::SignatureMissing => Some(CachedVerdict::SignatureMissing),
+            FileState::Unreadable(_) => None,
+        };
+        if let Some(verdict) = verdict {
+            cache.entries.insert(
+                key,
+                CachedInspect {
+                    size,
+                    mtime_secs: secs,
+                    mtime_nanos: nanos,
+                    verdict,
+                },
+            );
+            if cache.entries.len() > 128 {
+                cache.entries.clear();
+            }
+            if persist {
+                save_inspect_cache(cache);
+            }
+        }
+    }
+    state
+}
+
 /// Inspects one binary file on disk in a streaming manner using a 1 MiB buffer
-/// with overlap to prevent missing matches at buffer boundaries.
+/// with overlap to prevent missing matches at buffer boundaries, using a safe
+/// settled `(size, mtime)` cache for unchanged files.
 #[allow(dead_code)]
 pub fn inspect_file(bin_path: &Path) -> FileState {
-    inspect_file_stream(bin_path, INSPECT_CHUNK_SIZE)
+    let now = std::time::SystemTime::now();
+    if let Ok(mut guard) = inspect_cache().lock() {
+        inspect_file_cached_in(bin_path, &mut guard, now, true)
+    } else {
+        inspect_file_stream(bin_path, INSPECT_CHUNK_SIZE)
+    }
 }
 
 fn inspect_file_stream(bin_path: &Path, chunk_size: usize) -> FileState {
@@ -3410,5 +3546,36 @@ mod plugin_proxy_tests {
             );
             assert_eq!(data, baseline, "unpatch must be byte-exact for {}", src.display());
         }
+    }
+
+    #[test]
+    fn inspect_file_cache_hits_settled_file_and_invalidates_on_change() {
+        let path = std::env::temp_dir().join(format!("ag_inspect_cache_{}.bin", std::process::id()));
+        fs::write(&path, b"..ineligible..https_proxy..").unwrap();
+        let mut cache = InspectCacheData::default();
+        let future_now = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+
+        // Freshly written relative to real now -> unsettled, not cached.
+        assert_eq!(
+            inspect_file_cached_in(&path, &mut cache, std::time::SystemTime::now(), false),
+            FileState::Unpatched
+        );
+        assert!(cache.entries.is_empty());
+
+        // Settled relative to future_now -> populates cache.
+        assert_eq!(
+            inspect_file_cached_in(&path, &mut cache, future_now, false),
+            FileState::Unpatched
+        );
+        assert_eq!(cache.entries.len(), 1);
+
+        // Overwrite with different length containing patched marker -> cache misses and updates.
+        fs::write(&path, b"extra..inexigible..https_proxy..").unwrap();
+        assert_eq!(
+            inspect_file_cached_in(&path, &mut cache, future_now, false),
+            FileState::Patched
+        );
+
+        let _ = fs::remove_file(&path);
     }
 }

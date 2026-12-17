@@ -27,6 +27,14 @@ impl Startup {
         self.applying
     }
 
+    #[cfg(test)]
+    pub(super) fn with_enabled(enabled: bool) -> Self {
+        Self {
+            enabled: Some(enabled),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn tick(&mut self) {
         if let Some(result) = self.task.as_ref().and_then(ready) {
             self.task = None;

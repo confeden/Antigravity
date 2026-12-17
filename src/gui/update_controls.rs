@@ -1,8 +1,10 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
 use super::{widgets, App};
+use crate::update::DownloadProgress;
 #[cfg(not(windows))]
 use crate::unix_update as installer;
 #[cfg(windows)]
@@ -10,13 +12,14 @@ use crate::windows_shell as installer;
 use installer::PreparedUpdate;
 
 pub(super) type Task<T> = Receiver<Result<T, String>>;
+pub(super) type ProgressSlot = Arc<Mutex<Option<DownloadProgress>>>;
 
 #[derive(Default)]
 pub(super) enum Update {
     #[default]
     Idle,
     Manual,
-    Preparing(Task<PreparedUpdate>),
+    Preparing(Task<PreparedUpdate>, ProgressSlot),
     Error(String),
     Restarting,
 }
@@ -24,7 +27,7 @@ pub(super) enum Update {
 impl Update {
     pub(super) fn progress(&self) -> Option<&'static str> {
         match self {
-            Self::Preparing(_) => Some("Скачиваем и проверяем обновление…"),
+            Self::Preparing(_, _) => Some("Скачиваем и проверяем обновление…"),
             Self::Restarting => Some("Перезапускаем AI Unlocker…"),
             _ => None,
         }
@@ -66,8 +69,18 @@ pub(super) fn update_button(app: &mut App, ui: &mut egui::Ui) {
     if response.clicked() {
         if installer::can_install(release) {
             let release = release.clone();
-            app.app_update = match work(ui.ctx(), move || installer::prepare(&release)) {
-                Ok(task) => Update::Preparing(task),
+            let slot: ProgressSlot = Arc::new(Mutex::new(None));
+            let slot_bg = Arc::clone(&slot);
+            let ctx = ui.ctx().clone();
+            app.app_update = match work(ui.ctx(), move || {
+                installer::prepare_with_progress(&release, move |p| {
+                    if let Ok(mut guard) = slot_bg.lock() {
+                        *guard = Some(p);
+                    }
+                    ctx.request_repaint();
+                })
+            }) {
+                Ok(task) => Update::Preparing(task, slot),
                 Err(error) => Update::Error(error),
             };
         } else {
@@ -77,7 +90,7 @@ pub(super) fn update_button(app: &mut App, ui: &mut egui::Ui) {
 }
 
 pub(super) fn update_dialog(app: &mut App, ctx: &egui::Context) {
-    if let Update::Preparing(rx) = &app.app_update {
+    if let Update::Preparing(rx, _) = &app.app_update {
         if let Some(result) = ready(rx) {
             if app.is_busy() && result.is_ok() {
                 app.app_update = Update::Error(
@@ -97,23 +110,79 @@ pub(super) fn update_dialog(app: &mut App, ctx: &egui::Context) {
     match &app.app_update {
         Update::Idle => {}
         Update::Manual => {
-            let modal = egui::Modal::new(egui::Id::new("manual-update")).show(ctx, |ui| {
-                ui.heading("Обновление AI Unlocker");
-                ui.label("Скачайте установщик для своей системы со страницы релизов.");
-                ui.button("Открыть релизы").clicked()
-            });
-            if modal.inner {
-                crate::utils::open_url(crate::update::RELEASES_LATEST_URL);
+            enum Choice {
+                None,
+                Nova,
+                GitHub,
+                Close,
             }
-            if modal.inner || modal.should_close() {
-                app.app_update = Update::Idle;
+            let modal = egui::Modal::new(egui::Id::new("manual-update")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading("Обновление AI Unlocker");
+                ui.label("Автоматическое обновление для этой копии недоступно (например, при запуске вне установленной папки). Скачайте установщик вручную:");
+                ui.add_space(6.0);
+                let mut choice = Choice::None;
+                ui.horizontal(|ui| {
+                    if ui.button("Скачать с nova.gratis").clicked() {
+                        choice = Choice::Nova;
+                    }
+                    if ui.button("Открыть GitHub Releases").clicked() {
+                        choice = Choice::GitHub;
+                    }
+                    if ui.button("Закрыть").clicked() {
+                        choice = Choice::Close;
+                    }
+                });
+                choice
+            });
+            match modal.inner {
+                Choice::Nova => {
+                    crate::utils::open_url_as_user(crate::update::NOVA_DOWNLOAD_URL);
+                    app.app_update = Update::Idle;
+                }
+                Choice::GitHub => {
+                    crate::utils::open_url_as_user(crate::update::RELEASES_LATEST_URL);
+                    app.app_update = Update::Idle;
+                }
+                Choice::Close => {
+                    app.app_update = Update::Idle;
+                }
+                Choice::None if modal.should_close() => {
+                    app.app_update = Update::Idle;
+                }
+                Choice::None => {}
             }
         }
-        Update::Preparing(_) | Update::Restarting => {
+        Update::Preparing(_, progress) => {
+            let snap = progress.lock().ok().and_then(|g| g.clone());
+            egui::Modal::new(egui::Id::new("preparing-update")).show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    if let Some(p) = &snap {
+                        let dl_mb = p.downloaded as f64 / (1024.0 * 1024.0);
+                        let total_mb = p.total.max(1) as f64 / (1024.0 * 1024.0);
+                        let pct = ((p.downloaded as f64 / p.total.max(1) as f64) * 100.0).min(100.0);
+                        ui.label(format!(
+                            "Скачиваем ({})… {dl_mb:.1} / {total_mb:.1} МБ ({pct:.0}%)",
+                            p.source
+                        ));
+                    } else {
+                        ui.label("Подготовка обновления AI Unlocker…");
+                    }
+                });
+                if let Some(p) = snap {
+                    let frac = (p.downloaded as f32 / p.total.max(1) as f32).clamp(0.0, 1.0);
+                    ui.add_space(6.0);
+                    ui.add(egui::ProgressBar::new(frac));
+                }
+            });
+        }
+        Update::Restarting => {
             egui::Modal::new(egui::Id::new("preparing-update")).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Подготовка обновления AI Unlocker…");
+                    ui.label("Перезапускаем AI Unlocker…");
                 });
             });
         }

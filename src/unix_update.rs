@@ -130,7 +130,10 @@ fn run(command: &mut Command, timeout: Duration) -> Result<(), String> {
     }
 }
 
-pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
+pub fn prepare_with_progress(
+    release: &ReleaseInfo,
+    on_progress: impl Fn(update::DownloadProgress),
+) -> Result<PreparedUpdate, String> {
     let (asset, digest, bundle) = installer_asset(release)
         .ok_or("Для версии нет проверяемого установщика для этой системы")?;
     let parent = install_parent().ok_or("Не найден каталог установленного AI Unlocker")?;
@@ -145,37 +148,14 @@ pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
         handed_off: false,
     };
     let archive = prepared.staging.join("update.tar.gz");
-    run(
-        Command::new("curl")
-            .args([
-                "-q",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--max-redirs",
-                "4",
-            ])
-            .args([
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "120",
-            ])
-            .arg("--max-filesize")
-            .arg(asset.size.to_string())
-            .arg("--output")
-            .arg(&archive)
-            .arg(&asset.browser_download_url),
-        Duration::from_secs(125),
+    update::download_verified_asset(
+        release,
+        asset,
+        digest,
+        b"\x1f\x8b",
+        &archive,
+        on_progress,
     )?;
-    if !update::valid_package(&archive, asset.size, digest, b"\x1f\x8b")
-        .map_err(|error| error.to_string())?
-    {
-        return Err("Размер или SHA-256 установщика не совпадает с GitHub Releases".into());
-    }
     run(
         Command::new("tar")
             .arg("-xzf")

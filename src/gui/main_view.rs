@@ -465,20 +465,22 @@ fn render_inline_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Col
                     }
                 }
                 InlineSegment::Link { label, url } => {
-                    let resp = ui
-                        .add(
-                            egui::Label::new(
-                                egui::RichText::new(label)
-                                    .size(size)
-                                    .color(colors.accent_text)
-                                    .underline(),
+                    for token in split_word_tokens(label) {
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(token)
+                                        .size(size)
+                                        .color(colors.accent_text)
+                                        .underline(),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .sense(egui::Sense::click()),
                             )
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .sense(egui::Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        crate::utils::open_url_as_user(url);
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            crate::utils::open_url_as_user(url);
+                        }
                     }
                 }
             }
@@ -498,6 +500,78 @@ fn tariff_chip_group(icon: &str) -> Option<crate::paid::PaidGroup> {
     }
 }
 
+fn tariff_chip(
+    ui: &mut egui::Ui,
+    chip: &TariffChip,
+    fill: egui::Color32,
+    icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
+) {
+    let colors = theme::palette(ui);
+    let pad_x = 8.0;
+    let pad_y = 3.0;
+    let icon_size = 14.0;
+    let icon_gap = 5.0;
+    let paid_group = tariff_chip_group(&chip.icon);
+
+    let galley = egui::WidgetText::from(
+        egui::RichText::new(&chip.label)
+            .size(12.0)
+            .strong()
+            .color(colors.text),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+
+    let text_size = galley.size();
+    let icon_w = if paid_group.is_some() {
+        icon_size + icon_gap
+    } else {
+        0.0
+    };
+    let content_h = text_size.y.max(if paid_group.is_some() { icon_size } else { 0.0 });
+    let chip_size = egui::vec2(pad_x * 2.0 + icon_w + text_size.x, pad_y * 2.0 + content_h);
+    let (rect, _) = ui.allocate_exact_size(chip_size, egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(12),
+        fill,
+        egui::Stroke::new(1.0, colors.line),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut x = rect.left() + pad_x;
+    if let Some(group) = paid_group {
+        let texture_id = product_icon_texture(icons, ui.ctx(), group);
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - icon_size * 0.5),
+            egui::vec2(icon_size, icon_size),
+        );
+        let tint = if group == crate::paid::PaidGroup::Codex {
+            colors.text
+        } else {
+            egui::Color32::WHITE
+        };
+        ui.painter().image(
+            texture_id,
+            icon_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            tint,
+        );
+        x += icon_size + icon_gap;
+    }
+
+    let text_pos = egui::pos2(x, rect.center().y - text_size.y * 0.5);
+    ui.painter().galley(text_pos, galley, colors.text);
+}
+
 fn tariff_card(
     ui: &mut egui::Ui,
     section: &TariffSection,
@@ -514,7 +588,7 @@ fn tariff_card(
         .corner_radius(egui::CornerRadius::same(theme::RADIUS))
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_width(ui.available_width());
             ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                 ui.horizontal(|ui| {
                     if let Some(badge) = &section.badge {
@@ -580,25 +654,7 @@ fn tariff_card(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         for chip in &group.items {
-                            egui::Frame::new()
-                                .fill(chip_fill)
-                                .stroke(egui::Stroke::new(1.0, colors.line))
-                                .corner_radius(egui::CornerRadius::same(12))
-                                .inner_margin(egui::Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        if let Some(paid_group) = tariff_chip_group(&chip.icon) {
-                                            product_icon_sized(icons, ui, paid_group, 14.0);
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(&chip.label)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(colors.text),
-                                        );
-                                    });
-                                });
+                            tariff_chip(ui, chip, chip_fill, icons);
                         }
                     });
                     ui.add_space(6.0);
@@ -619,7 +675,7 @@ fn tariff_card(
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
+                            ui.set_width(ui.available_width());
                             render_inline_text(ui, os_note, 12.5, colors.text);
                         });
                 }
@@ -758,13 +814,15 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
             free_license_block(app, ui, saved, group.as_ref());
 
             if !saved || free_rejected {
+                let free_status_checked =
+                    app.status.is_some() && app.main_view.saving_proxy != Some(Cap::GroupProxy);
                 let free_msg = match &app.main_view.proxy_saved {
                     Some((Cap::GroupProxy, Err(error))) => Some((colors.bad, error.as_str())),
                     _ if app.main_view.free_cmd_copied => Some((
                         colors.ok,
                         "Команда скопирована: вставьте и отправьте её в группе Telegram, затем нажмите кнопку в ответе бота — FREE активируется сам.",
                     )),
-                    _ if !app.main_view.free_manual_activate => Some((
+                    _ if free_status_checked && !app.main_view.free_manual_activate => Some((
                         colors.muted,
                         "Откроется группа Telegram — вставьте команду и нажмите кнопку бота.",
                     )),
@@ -1452,28 +1510,31 @@ fn section_title(ui: &mut egui::Ui, label: &str) {
 }
 
 fn account_controls(app: &mut App, ui: &mut egui::Ui) {
+    account_controls_for(app, ui, crate::paid::antigravity_enabled());
+}
+
+fn account_controls_for(app: &mut App, ui: &mut egui::Ui, ag_paid: bool) {
     section_title(ui, "Управление");
     cap_row(app, ui, Cap::ClientPatch);
-    ui.separator();
-    bypass_master(app, ui);
+    if !ag_paid {
+        ui.separator();
+        bypass_master(app, ui);
+    }
     ui.separator();
     cap_row(app, ui, Cap::Watchdog);
-    #[cfg(windows)]
-    {
-        ui.separator();
-        app.startup.view(ui);
-    }
 }
 
 fn network_controls(app: &mut App, ui: &mut egui::Ui) {
+    network_controls_for(app, ui, crate::paid::antigravity_enabled());
+}
+
+fn network_controls_for(app: &mut App, ui: &mut egui::Ui, ag_paid: bool) {
     section_title(ui, "Сеть и прокси");
-    let caps = [Cap::Dns, Cap::LocalProxy, Cap::OwnProxy];
-    for (index, cap) in caps.into_iter().enumerate() {
-        if index > 0 {
-            ui.separator();
-        }
-        cap_row(app, ui, cap);
+    if !ag_paid {
+        cap_row(app, ui, Cap::Dns);
+        ui.separator();
     }
+    cap_row(app, ui, Cap::OwnProxy);
 }
 
 fn control_label(ui: &mut egui::Ui, icon: &str, title: &str, hint: &str) {
@@ -1902,20 +1963,31 @@ fn product_icon(state: &mut ViewState, ui: &mut egui::Ui, group: crate::paid::Pa
     product_icon_sized(&mut state.product_icons, ui, group, 20.0);
 }
 
+fn product_icon_texture(
+    icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
+    ctx: &egui::Context,
+    group: crate::paid::PaidGroup,
+) -> egui::TextureId {
+    icons
+        .entry(group)
+        .or_insert_with(|| {
+            ctx.load_texture(
+                format!("{group:?}-group-icon"),
+                super::icon::product_image(group),
+                egui::TextureOptions::LINEAR,
+            )
+        })
+        .id()
+}
+
 fn product_icon_sized(
     icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
     ui: &mut egui::Ui,
     group: crate::paid::PaidGroup,
     size: f32,
 ) {
-    let texture = icons.entry(group).or_insert_with(|| {
-        ui.ctx().load_texture(
-            format!("{group:?}-group-icon"),
-            super::icon::product_image(group),
-            egui::TextureOptions::LINEAR,
-        )
-    });
-    let mut icon = egui::Image::new((texture.id(), egui::vec2(size, size)));
+    let texture_id = product_icon_texture(icons, ui.ctx(), group);
+    let mut icon = egui::Image::new((texture_id, egui::vec2(size, size)));
     if group == crate::paid::PaidGroup::Codex {
         icon = icon.tint(theme::palette(ui).text);
     }
@@ -2402,7 +2474,77 @@ fn providers_list(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+fn update_settings_section(app: &mut App, ui: &mut egui::Ui) {
+    let colors = theme::palette(ui);
+    section_title(ui, "Обновления");
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(format!(
+                "Текущая версия: {}",
+                crate::update::current_version()
+            ))
+            .size(12.5)
+            .color(colors.muted),
+        );
+        ui.label(egui::RichText::new("·").size(12.5).color(colors.muted));
+        match &app.update_status {
+            crate::update::CheckStatus::Checking => {
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label(
+                    egui::RichText::new("Проверяем обновления…")
+                        .size(12.5)
+                        .color(colors.muted),
+                );
+            }
+            crate::update::CheckStatus::UpToDate => {
+                ui.label(
+                    egui::RichText::new("Установлена актуальная версия")
+                        .size(12.5)
+                        .color(colors.ok),
+                );
+            }
+            crate::update::CheckStatus::Available(ver) => {
+                ui.label(
+                    egui::RichText::new(format!("Доступна версия {ver}"))
+                        .size(12.5)
+                        .color(colors.ok),
+                );
+            }
+            crate::update::CheckStatus::Failed(err) => {
+                ui.label(
+                    egui::RichText::new(format!("Не удалось проверить ({err})"))
+                        .size(12.0)
+                        .color(colors.warn),
+                );
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let can_check = !app.is_busy()
+            && !matches!(app.update_status, crate::update::CheckStatus::Checking);
+        if ui
+            .add_enabled(can_check, egui::Button::new("Проверить обновления"))
+            .clicked()
+        {
+            app.update_status = crate::update::CheckStatus::Checking;
+            app.update_watcher.check_now();
+        }
+        super::update_controls::update_button(app, ui);
+    });
+}
+
 fn settings(app: &mut App, ui: &mut egui::Ui) {
+    #[cfg(windows)]
+    {
+        section_title(ui, "Автозапуск");
+        app.startup.view(ui);
+        ui.add_space(4.0);
+        ui.separator();
+    }
+    update_settings_section(app, ui);
+    ui.add_space(4.0);
+    ui.separator();
     #[cfg(any(windows, target_os = "linux"))]
     {
         let color = theme::palette(ui);
@@ -3499,7 +3641,10 @@ mod panel_tests {
             #[cfg(debug_assertions)]
             store_test: None,
             update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
             update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             #[cfg(windows)]
             startup: super::super::windows_controls::Startup::default(),
@@ -3605,7 +3750,10 @@ mod panel_tests {
             #[cfg(debug_assertions)]
             store_test: None,
             update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
             update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
             worker,
@@ -3733,7 +3881,10 @@ mod panel_tests {
             #[cfg(debug_assertions)]
             store_test: None,
             update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
             update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
             worker,
@@ -3977,7 +4128,10 @@ mod panel_tests {
             #[cfg(debug_assertions)]
             store_test: None,
             update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
             update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
             worker,
@@ -4053,6 +4207,27 @@ mod panel_tests {
             })
         };
 
+        // Unchecked state: do not show the Telegram hint before status/license check finishes.
+        let saved_status = app.status.take();
+        let (out_unchecked, unchecked_texts, _, _) = run_overview(&mut app);
+        let unchecked_joined = unchecked_texts.join("\n");
+        assert!(
+            !unchecked_joined.contains("Откроется группа Telegram — вставьте команду и нажмите кнопку бота."),
+            "{unchecked_joined}"
+        );
+        out_unchecked.drop_without_applying_deltas();
+
+        app.status = saved_status;
+        app.main_view.saving_proxy = Some(Cap::GroupProxy);
+        let (out_verifying, verifying_texts, _, _) = run_overview(&mut app);
+        let verifying_joined = verifying_texts.join("\n");
+        assert!(
+            !verifying_joined.contains("Откроется группа Telegram — вставьте команду и нажмите кнопку бота."),
+            "{verifying_joined}"
+        );
+        out_verifying.drop_without_applying_deltas();
+        app.main_view.saving_proxy = None;
+
         // Initial state: "Получить FREE", no code input field or manual button.
         let (out_init, init_texts, _, _) = run_overview(&mut app);
         let init_joined = init_texts.join("\n");
@@ -4063,6 +4238,8 @@ mod panel_tests {
             init_joined.contains("Откроется группа Telegram — вставьте команду и нажмите кнопку бота."),
             "{init_joined}"
         );
+        assert!(!init_joined.contains("Локальный прокси"), "{init_joined}");
+        assert!(!init_joined.contains("Автозапуск оболочки AI Unlocker"), "{init_joined}");
         assert!(!init_joined.contains("вставьте код из ТГ"), "{init_joined}");
         assert!(!init_joined.contains("Подключить по коду"), "{init_joined}");
         assert!(!init_joined.contains("Активировать лицензию"), "{init_joined}");
@@ -4223,7 +4400,10 @@ mod panel_tests {
             #[cfg(debug_assertions)]
             store_test: None,
             update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
             update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
             worker,
@@ -4334,7 +4514,10 @@ mod panel_tests {
             #[cfg(debug_assertions)]
             store_test: None,
             update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
             update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
             worker,
@@ -4459,7 +4642,10 @@ mod panel_tests {
             #[cfg(debug_assertions)]
             store_test: None,
             update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
             update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
             worker,
@@ -4569,37 +4755,263 @@ mod panel_tests {
         theme::apply(&ctx);
         let mut page = Page::Tariffs;
         let mut icons = std::collections::HashMap::new();
+        let panel_w = 768.0; // WIN_W (940) - nav (172)
+        let margin_x = 24;
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(820.0, 560.0),
+                    egui::vec2(panel_w, 1600.0),
+                )),
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(root, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("main-page", page))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin::symmetric(margin_x, 14))
+                                    .show(ui, |ui| {
+                                        tariffs_page(ui, &mut page, &mut icons);
+                                    });
+                            });
+                    });
+            },
+        );
+
+        let mut output = output;
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+
+        let content_right = panel_w - margin_x as f32;
+        let mut card_rects = Vec::new();
+        let mut texts = Vec::new();
+        let mut ag_pos = None;
+        let mut chatgpt_pos = None;
+        let mut outro_rows = None;
+
+        for clipped in &shapes {
+            let bounds = clipped.shape.visual_bounding_rect();
+            assert!(
+                bounds.right() <= panel_w + 1.0,
+                "shape overflowed panel right edge: {bounds:?}"
+            );
+            match &clipped.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.fill != egui::Color32::TRANSPARENT
+                        && r.rect.width() > 200.0
+                        && r.rect.height() > 200.0 =>
+                {
+                    assert!(
+                        r.rect.right() <= content_right + 1.0,
+                        "card overflowed content right edge: {:?}",
+                        r.rect
+                    );
+                    card_rects.push(r.rect);
+                }
+                egui::epaint::Shape::Text(t) => {
+                    assert!(
+                        bounds.right() <= content_right + 1.0,
+                        "text overflowed content right edge: {:?} ({})",
+                        bounds,
+                        t.galley.text()
+                    );
+                    let text = t.galley.text();
+                    if text == "Antigravity 2.0" && ag_pos.is_none() {
+                        ag_pos = Some(t.pos);
+                    }
+                    if text == "ChatGPT Desktop" {
+                        chatgpt_pos = Some(t.pos);
+                    }
+                    if text.contains("Если для ваших задач достаточно FREE") {
+                        outro_rows = Some(t.galley.rows.len());
+                    }
+                    texts.push(text.to_string());
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(card_rects.len(), 2, "expected FREE and PAID card rects");
+        card_rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(
+            card_rects[0].right() <= card_rects[1].left() + 1.0,
+            "FREE and PAID cards overlapped horizontally: {:?} vs {:?}",
+            card_rects[0],
+            card_rects[1]
+        );
+        let ag_y = ag_pos.expect("Antigravity 2.0 chip").y;
+        let chatgpt_y = chatgpt_pos.expect("ChatGPT Desktop chip").y;
+        assert!(
+            chatgpt_y > ag_y,
+            "expected chips to wrap onto multiple rows: ag_y={ag_y}, chatgpt_y={chatgpt_y}"
+        );
+        assert!(
+            outro_rows.expect("outro text") > 1,
+            "expected outro text to wrap across multiple lines"
+        );
+        assert!(texts.iter().any(|t| t.contains("выделенные европейские серверы")));
+        assert!(texts.iter().any(|t| t.contains("Полный доступ")));
+        assert!(texts.iter().any(|t| t.contains("Antigravity IDE")));
+        assert!(texts.iter().any(|t| t.contains("ChatGPT Desktop")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overview_hides_local_proxy_moves_autostart_to_settings_and_hides_dns_bypass_in_paid() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let (worker, _worker_rx) = crate::ops::test_worker();
+        let status_snapshot = crate::ops::Status {
+            admin: true,
+            installs: Vec::new(),
+            client_patch: State::On,
+            watchdog: State::On,
+            dns: State::On,
+            local_proxy: State::On,
+            own_proxy: State::Off,
+            group_proxy: State::Off,
+            own_proxy_configured: false,
+            group_proxy_configured: false,
+            dns_rotation: State::On,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
+            relay_outdated: false,
+            relay_running: true,
+            rules: true,
+            providers: Vec::new(),
+            paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
+            relay_egress: None,
+        };
+        let mut app = App {
+            screen: super::super::Screen::Main,
+            paid_activation: super::super::paid_activation::PaidActivation::default(),
+            #[cfg(debug_assertions)]
+            store_test: None,
+            update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
+            update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
+            app_update: super::super::update_controls::Update::default(),
+            startup: super::super::windows_controls::Startup::with_enabled(false),
+            worker,
+            events: std::sync::mpsc::channel().1,
+            status: Some(status_snapshot),
+            gate: crate::gate::View::default(),
+            gate_at: Instant::now(),
+            gate_rx: std::sync::mpsc::channel().1,
+            log: Vec::new(),
+            log_all_selected: false,
+            busy: None,
+            main_view: ViewState::default(),
+            own_proxy_input: String::new(),
+            custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
+            group_key_input: String::new(),
+            providers_local: Vec::new(),
+            providers_reordering: false,
+            vpn_path_copied: None,
+            path_dialog: None,
+            path_dialog_error: None,
+            report_saved: None,
+            report_clipboard_at: None,
+            last_paid_restart_check: None,
+            frames: 4,
+            theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
+            paid_linux_direct_net: false,
+            last_icon_dark: None,
+        };
+
+        let render_controls = |app: &mut App, ag_paid: bool| -> String {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(820.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        account_controls_for(app, ui, ag_paid);
+                        network_controls_for(app, ui, ag_paid);
+                    });
+                },
+            );
+            let joined = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.drop_without_applying_deltas();
+            joined
+        };
+
+        let free_controls = render_controls(&mut app, false);
+        assert!(free_controls.contains("Разблокировка входа"), "{free_controls}");
+        assert!(free_controls.contains("Обход ошибки 400"), "{free_controls}");
+        assert!(free_controls.contains("Автопатч"), "{free_controls}");
+        assert!(free_controls.contains("Обход через DNS-AI"), "{free_controls}");
+        assert!(free_controls.contains("Свой HTTP-прокси"), "{free_controls}");
+        assert!(!free_controls.contains("Локальный прокси"), "{free_controls}");
+        assert!(!free_controls.contains("Автозапуск оболочки AI Unlocker"), "{free_controls}");
+
+        let paid_controls = render_controls(&mut app, true);
+        assert!(paid_controls.contains("Разблокировка входа"), "{paid_controls}");
+        assert!(paid_controls.contains("Автопатч"), "{paid_controls}");
+        assert!(paid_controls.contains("Свой HTTP-прокси"), "{paid_controls}");
+        assert!(!paid_controls.contains("Обход ошибки 400"), "{paid_controls}");
+        assert!(!paid_controls.contains("Обход через DNS-AI"), "{paid_controls}");
+        assert!(!paid_controls.contains("Локальный прокси"), "{paid_controls}");
+
+        let out_settings = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820.0, 900.0),
                 )),
                 ..Default::default()
             },
             |root| {
                 egui::CentralPanel::default().show(root, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("main-page", page))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            tariffs_page(ui, &mut page, &mut icons);
-                        });
+                    settings(&mut app, ui);
                 });
             },
         );
-        let texts: Vec<String> = output
+        let settings_texts = out_settings
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
                 _ => None,
             })
-            .collect();
-        output.drop_without_applying_deltas();
-        assert!(texts.iter().any(|t| t.contains("выделенные европейские серверы")));
-        assert!(texts.iter().any(|t| t.contains("Полный доступ")));
-        assert!(texts.iter().any(|t| t.contains("Antigravity IDE")));
-        assert!(texts.iter().any(|t| t.contains("ChatGPT Desktop")));
+            .collect::<Vec<_>>()
+            .join("\n");
+        out_settings.drop_without_applying_deltas();
+        assert!(settings_texts.contains("Автозапуск"), "{settings_texts}");
+        assert!(
+            settings_texts.contains("Автозапуск оболочки AI Unlocker"),
+            "{settings_texts}"
+        );
+        assert!(settings_texts.contains("Обновления"), "{settings_texts}");
+        assert!(
+            settings_texts.contains("Проверить обновления"),
+            "{settings_texts}"
+        );
     }
 }

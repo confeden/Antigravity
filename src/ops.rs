@@ -503,15 +503,15 @@ fn run_worker(
     };
 
     settle_decline(&mut ctx);
-    startup_housekeeping(&mut ctx);
-
     push_status(&mut ctx, Scan::Deep);
+    ctx.busy(None);
+
+    let housekeeping_changed = startup_housekeeping(&mut ctx);
     if auto_patch_found(&mut ctx) {
         push_status(&mut ctx, Scan::Deep);
-    } else {
+    } else if housekeeping_changed {
         push_status(&mut ctx, Scan::System);
     }
-    ctx.busy(None);
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -920,7 +920,8 @@ fn run_worker(
 /// inside a tunnel it strips the rules outright (G29). In a console that was
 /// invisible and harmless; in a window it reads as the tool spontaneously
 /// disabling itself, so the flip is watched for and explained.
-fn startup_housekeeping(ctx: &mut Ctx) {
+fn startup_housekeeping(ctx: &mut Ctx) -> bool {
+    let mut changed = false;
     #[cfg(windows)]
     let _ = crate::launch_guard::uninstall();
     #[cfg(windows)]
@@ -949,11 +950,14 @@ fn startup_housekeeping(ctx: &mut Ctx) {
     };
     #[cfg(not(windows))]
     let paid_startup = false;
-    if crate::update::started_after_install() && !paid_startup {
-        refresh_installed_services(ctx);
+    if paid_startup {
+        changed = true;
+    }
+    if crate::update::started_after_install() && !paid_startup && refresh_installed_services(ctx) {
+        changed = true;
     }
     if !cfg!(target_os = "windows") || !is_admin() {
-        return;
+        return changed;
     }
     #[cfg(windows)]
     if matches!(crate::launch_guard::updater_busy(&crate::watchdog::updater_dirs()), Ok(false)) {
@@ -962,6 +966,7 @@ fn startup_housekeeping(ctx: &mut Ctx) {
             && background::is_watchdog_enabled()
         {
             set_watchdog(ctx, true);
+            changed = true;
         }
         match crate::sidecar::reap_orphans() {
             Ok(n) if n > 0 => ctx.log(Level::Info, format!("Закрыто осиротевших процессов Antigravity: {n}")),
@@ -972,25 +977,30 @@ fn startup_housekeeping(ctx: &mut Ctx) {
     let before = dns::is_nrpt_applied();
     dns::refresh_pinned_hosts();
     dns::invalidate_cache();
-    if before && !dns::is_nrpt_applied() {
+    let after = dns::is_nrpt_applied();
+    if before != after {
+        changed = true;
+    }
+    if before && !after {
         ctx.log(
             Level::Warn,
             "Antigravity идёт через активный VPN — правила DNS сняты, чтобы не перебивать \
              ваш туннель. Выключите VPN и включите «Обход через DNS» заново.",
         );
     }
+    changed
 }
 
-fn refresh_installed_services(ctx: &mut Ctx) {
+fn refresh_installed_services(ctx: &mut Ctx) -> bool {
     let relay = background::is_enabled();
     let watchdog = background::is_watchdog_enabled();
     if !relay && !watchdog {
-        return;
+        return false;
     }
     #[cfg(windows)]
     if !is_admin() {
         ctx.log(Level::Info, "Для обновления фоновых служб перезапустите AI Unlocker от имени администратора.");
-        return;
+        return false;
     }
     let result = if relay {
         background::ensure_running()
@@ -1000,6 +1010,7 @@ fn refresh_installed_services(ctx: &mut Ctx) {
     if let Err(error) = result {
         ctx.log(Level::Warn, format!("Не удалось обновить фоновую службу: {error}"));
     }
+    true
 }
 
 /// Whether the provider can be asked at all: everything can, except the user's
@@ -1191,6 +1202,48 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     // there is nothing here for them to race over.
     let settings = &ctx.settings;
     let patched_seen = &ctx.patched_seen;
+    #[cfg(windows)]
+    let (
+        installs,
+        watchdog,
+        dns_probe,
+        local_proxy,
+        own_proxy,
+        own_proxy_text,
+        relay_outdated,
+        msix,
+        paid_restart_needed,
+        desktop_wsl_distro,
+    ) = std::thread::scope(|scope| {
+        let installs = scope.spawn(move || collect_installs(settings, deep, patched_seen));
+        let watchdog = scope.spawn(move || read_watchdog(admin));
+        let dns_probe = scope.spawn(probe_dns);
+        let local_proxy = scope.spawn(move || read_local_proxy(settings));
+        let own_proxy = scope.spawn(read_own_proxy);
+        let own_proxy_text = scope.spawn(move || own_proxy_display(settings));
+        let relay_outdated = scope.spawn(background::relay_is_outdated);
+        let msix = scope.spawn(crate::paid_windows::discover_msix_packages);
+        let paid_restart_needed = scope.spawn(|| {
+            crate::paid_windows::paid_apps_needing_restart()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        });
+        let desktop_wsl_distro = scope.spawn(crate::paid_windows::antigravity_desktop_wsl_distro);
+        (
+            installs.join().unwrap_or_default(),
+            watchdog.join().unwrap_or(State::Off),
+            dns_probe.join().unwrap_or((false, false)),
+            local_proxy.join().unwrap_or(State::Off),
+            own_proxy.join().unwrap_or(State::Off),
+            own_proxy_text.join().unwrap_or_default(),
+            relay_outdated.join().unwrap_or(false),
+            msix.join().unwrap_or_default(),
+            paid_restart_needed.join().unwrap_or_default(),
+            desktop_wsl_distro.join().unwrap_or(None),
+        )
+    });
+    #[cfg(not(windows))]
     let (installs, watchdog, dns_probe, local_proxy, own_proxy, own_proxy_text, relay_outdated) =
         std::thread::scope(|scope| {
             let installs = scope.spawn(move || collect_installs(settings, deep, patched_seen));
@@ -1230,20 +1283,13 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     };
 
     #[cfg(windows)]
-    let paid_apps = crate::paid_windows::discover_apps(&installs);
+    let paid_apps = crate::paid_windows::discover_apps_with_msix(&installs, msix);
     #[cfg(target_os = "linux")]
     let paid_apps = crate::paid_linux_entries::statuses(&installs);
     #[cfg(not(any(windows, target_os = "linux")))]
     let paid_apps = Vec::new();
-    #[cfg(windows)]
-    let paid_restart_needed = crate::paid_windows::paid_apps_needing_restart()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
     #[cfg(not(windows))]
     let paid_restart_needed = Vec::new();
-    #[cfg(windows)]
-    let desktop_wsl_distro = crate::paid_windows::antigravity_desktop_wsl_distro();
     #[cfg(not(windows))]
     let desktop_wsl_distro = None;
 
@@ -1563,19 +1609,32 @@ fn collect_installs(
         });
     }
 
-    for row in &mut rows {
-        let Some(path) = row.path.clone() else {
-            continue;
-        };
-        if deep {
-            let state = patch_binary::inspect_install(&path);
-            row.patched = if state.is_empty() {
-                None
-            } else {
-                Some(state.fully_patched())
-            };
-        } else {
-            row.patched = seen.get(&path).copied();
+    if deep {
+        let inspected: Vec<Option<bool>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let path = row.path.as_deref();
+                    scope.spawn(move || {
+                        let path = path?;
+                        let state = patch_binary::inspect_install(path);
+                        (!state.is_empty()).then(|| state.fully_patched())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(None))
+                .collect()
+        });
+        for (row, patched) in rows.iter_mut().zip(inspected) {
+            row.patched = patched;
+        }
+    } else {
+        for row in &mut rows {
+            if let Some(path) = &row.path {
+                row.patched = seen.get(path).copied();
+            }
         }
     }
     rows
@@ -2313,10 +2372,10 @@ fn enable_dns(ctx: &mut Ctx) {
         Err(e) => ctx.log(Level::Err, format!("Правила DNS не установлены: {}", e)),
     }
 
-    // Both of these were taken down *by* `disable_dns` rather than by the user,
-    // so they come back with it. Anything the user switched off themselves stays
-    // off: these read the saved wish, not the previous system state.
-    if ctx.settings.local_proxy && !endpoint::proxy_env_is_ours() {
+    // Local proxy is always kept active alongside bypass methods, and auto-patch
+    // returns when wanted.
+    ctx.settings.local_proxy = true;
+    if !endpoint::proxy_env_is_ours() {
         enable_local_proxy(ctx);
     }
     if ctx.settings.auto_patch_wanted() && !background::is_watchdog_enabled() {
