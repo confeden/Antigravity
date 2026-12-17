@@ -60,6 +60,10 @@ const ROUTE_DIR_FAIL_BACKOFF: Duration = Duration::from_secs(30);
 const ROUTE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const ROUTER_GRACE: Duration = Duration::from_millis(400);
 const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
+#[cfg(any(windows, test))]
+const ISP_DIRECT_FAIL_LIMIT: usize = 3;
+#[cfg(any(windows, test))]
+const SYSTEM_FALLBACK_TTL: Duration = Duration::from_secs(600);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
 
@@ -1223,6 +1227,8 @@ struct RouteState {
     cached_relays: Vec<String>,
     cache_expires_at: Option<Instant>,
     cooldowns: HashMap<String, Instant>,
+    system_fallback_until: Option<Instant>,
+    system_fallback_isp: u32,
 }
 
 fn is_valid_relay_host(raw: &str) -> bool {
@@ -1301,8 +1307,47 @@ fn route_state() -> &'static Mutex<RouteState> {
             cached_relays: DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect(),
             cache_expires_at: None,
             cooldowns: HashMap::new(),
+            system_fallback_until: None,
+            system_fallback_isp: 0,
         })
     })
+}
+
+pub(crate) fn clear_system_fallback_latch() {
+    if let Ok(mut state) = route_state().lock() {
+        state.system_fallback_until = None;
+        state.system_fallback_isp = 0;
+    }
+}
+
+#[cfg(windows)]
+fn system_fallback_latched(isp: u32, now: Instant) -> bool {
+    let Ok(mut state) = route_state().lock() else {
+        return false;
+    };
+    if state.system_fallback_isp == isp
+        && state
+            .system_fallback_until
+            .is_some_and(|until| now < until)
+    {
+        return true;
+    }
+    if state.system_fallback_until.is_some() {
+        state.system_fallback_until = None;
+        state.system_fallback_isp = 0;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn latch_system_fallback(isp: u32, now: Instant) {
+    if isp == 0 {
+        return;
+    }
+    if let Ok(mut state) = route_state().lock() {
+        state.system_fallback_isp = isp;
+        state.system_fallback_until = Some(now + SYSTEM_FALLBACK_TTL);
+    }
 }
 
 type RouteDirectory = (Vec<String>, Duration);
@@ -1806,60 +1851,80 @@ fn fetch_routes_from_router() -> Option<ParsedRoutes> {
         .and_then(|d| route_auth_header(&d, crate::gate::now_unix()))
         .map(|tok| format!("X-AIU-Route-Token: {tok}\r\n"))
         .unwrap_or_default();
-    let mut connector = PaidConnector::current();
-    for relay in relays {
-        let req = format!(
-            "GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\n{auth_line}Connection: close\r\n\r\n"
-        );
-        for port in PORTS {
-            let Ok(addrs) = resolve_gateway_host(&relay, port) else {
-                continue;
-            };
-            for ip in addrs {
-                let Ok(mut reply) = request_at_with_connector(
-                    &mut connector,
-                    SocketAddr::new(ip, port),
-                    &format!("{relay}:{port}"),
-                    &relay,
-                    req.as_bytes(),
-                    ROUTE_DIR_READ_TIMEOUT,
-                ) else {
+    let try_with_if = |if_index: u32| -> Option<ParsedRoutes> {
+        for relay in &relays {
+            let req = format!(
+                "GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\n{auth_line}Connection: close\r\n\r\n"
+            );
+            for port in PORTS {
+                let Ok(addrs) = resolve_gateway_host(relay, port) else {
                     continue;
                 };
-                if reply.status != 200 {
-                    continue;
-                }
-                let want = reply.length.unwrap_or(16384).min(16384);
-                if want == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u8; want];
-                let has_len = reply.length.is_some();
-                let mut total = 0usize;
-                {
-                    let mut stream = reply.stream();
-                    if has_len {
-                        if stream.read_exact(&mut buf).is_err() {
-                            continue;
-                        }
-                        total = want;
-                    } else {
-                        while total < want {
-                            match stream.read(&mut buf[total..]) {
-                                Ok(0) => break,
-                                Ok(n) => total += n,
-                                Err(_) => break,
+                for ip in addrs {
+                    let Ok(mut reply) = request_at_if(
+                        SocketAddr::new(ip, port),
+                        &format!("{relay}:{port}"),
+                        relay,
+                        req.as_bytes(),
+                        ROUTE_DIR_READ_TIMEOUT,
+                        if_index,
+                    ) else {
+                        continue;
+                    };
+                    if reply.status != 200 {
+                        continue;
+                    }
+                    let want = reply.length.unwrap_or(16384).min(16384);
+                    if want == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; want];
+                    let has_len = reply.length.is_some();
+                    let mut total = 0usize;
+                    {
+                        let mut stream = reply.stream();
+                        if has_len {
+                            if stream.read_exact(&mut buf).is_err() {
+                                continue;
+                            }
+                            total = want;
+                        } else {
+                            while total < want {
+                                match stream.read(&mut buf[total..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => total += n,
+                                    Err(_) => break,
+                                }
                             }
                         }
                     }
-                }
-                if let Some(parsed) = parse_routes_json_full(&buf[..total]) {
-                    return Some(parsed);
+                    if let Some(parsed) = parse_routes_json_full(&buf[..total]) {
+                        return Some(parsed);
+                    }
                 }
             }
         }
+        None
+    };
+    #[cfg(windows)]
+    {
+        let plan = active_paid_connect_plan();
+        match plan {
+            PaidConnectPlan::SystemOnly => try_with_if(0),
+            PaidConnectPlan::PinnedThenSystem(isp) => {
+                if let Some(parsed) = try_with_if(isp) {
+                    return Some(parsed);
+                }
+                let parsed = try_with_if(0)?;
+                latch_system_fallback(isp, Instant::now());
+                Some(parsed)
+            }
+        }
     }
-    None
+    #[cfg(not(windows))]
+    {
+        try_with_if(0)
+    }
 }
 
 #[cfg(test)]
@@ -2172,6 +2237,16 @@ fn execute_gateway_hops<T>(
 fn execute_gateway_hops_tracked<T>(
     hops: &[RouteHop],
     reply_timeout: Duration,
+    attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
+    status_of: impl Fn(&T) -> u16,
+) -> Result<(usize, T, Vec<String>), String> {
+    execute_gateway_hops_with_limit(hops, reply_timeout, None, attempt, status_of)
+}
+
+fn execute_gateway_hops_with_limit<T>(
+    hops: &[RouteHop],
+    reply_timeout: Duration,
+    max_direct_failures: Option<usize>,
     mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
     status_of: impl Fn(&T) -> u16,
 ) -> Result<(usize, T, Vec<String>), String> {
@@ -2182,6 +2257,7 @@ fn execute_gateway_hops_tracked<T>(
     let mut last_502: Option<(usize, T)> = None;
     let mut skipped_nodes: Vec<String> = Vec::new();
     let mut bad_upstream_count: usize = 0;
+    let mut direct_failures: usize = 0;
     let mut record_degraded = |host: &str| {
         if !degraded_hosts.iter().any(|h| h == host) {
             degraded_hosts.push(host.to_string());
@@ -2191,6 +2267,9 @@ fn execute_gateway_hops_tracked<T>(
         // A 502 or 429 came from the exit node itself; retrying another port or
         // the relay leg to that exact same exit node hits the same degraded node.
         if skipped_nodes.iter().any(|n| n == &hop.tls_sni) {
+            continue;
+        }
+        if !hop.via_relay && max_direct_failures.is_some_and(|limit| direct_failures >= limit) {
             continue;
         }
         if let Some(fs) = failover_started {
@@ -2233,6 +2312,7 @@ fn execute_gateway_hops_tracked<T>(
             },
             Err(error) => {
                 if !hop.via_relay {
+                    direct_failures += 1;
                     record_degraded(&hop.tls_sni);
                 }
                 errors.push(format!("{} — {error}", hop.label()));
@@ -2259,16 +2339,16 @@ fn apply_gateway_outcome(plan: &[RouteHop], idx: usize, status: u16, degraded_ho
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaidConnectPlan {
     /// Always use the Windows routing table (`if_index = 0`).
     SystemOnly,
-    /// Try the detected ISP interface first; fall back to system route on connect failure.
+    /// Try the detected ISP interface across direct + relay hops before falling back to system route.
     PinnedThenSystem(u32),
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn choose_paid_connect_plan(
     system_route_pref: bool,
     egress: Option<crate::egress::Egress>,
@@ -2285,123 +2365,155 @@ fn choose_paid_connect_plan(
 }
 
 #[cfg(windows)]
-fn connect_with_fallback<T>(
+fn active_paid_connect_plan() -> PaidConnectPlan {
+    match choose_paid_connect_plan(
+        crate::settings::paid_system_route(),
+        crate::dns_forwarder::cached_egress(),
+    ) {
+        PaidConnectPlan::PinnedThenSystem(isp) if system_fallback_latched(isp, Instant::now()) => {
+            PaidConnectPlan::SystemOnly
+        }
+        other => other,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn execute_isp_then_system_plan<T>(
     plan: PaidConnectPlan,
-    fallback_failures: &mut u8,
-    is_v4: bool,
-    mut try_if: impl FnMut(u32) -> io::Result<T>,
-) -> io::Result<T> {
-    match plan {
-        PaidConnectPlan::SystemOnly => try_if(0),
-        PaidConnectPlan::PinnedThenSystem(isp) => match try_if(isp) {
-            Ok(val) => Ok(val),
-            Err(pin_err) if *fallback_failures < 2 => match try_if(0) {
-                Ok(val) => Ok(val),
-                Err(_) => {
-                    if is_v4 {
-                        *fallback_failures += 1;
+    hops: &[RouteHop],
+    reply_timeout: Duration,
+    mut attempt: impl FnMut(&RouteHop, Duration, u32) -> io::Result<T>,
+    status_of: impl Fn(&T) -> u16,
+) -> Result<(usize, T, Vec<String>, bool), String> {
+    fn run_system<T>(
+        sys_hops: &[RouteHop],
+        reply_timeout: Duration,
+        attempt: &mut impl FnMut(&RouteHop, Duration, u32) -> io::Result<T>,
+        status_of: &impl Fn(&T) -> u16,
+    ) -> Result<(usize, T, Vec<String>), String> {
+        let mut system_failures = 0usize;
+        execute_gateway_hops_with_limit(
+            sys_hops,
+            reply_timeout,
+            None,
+            |hop, hop_timeout| {
+                if system_failures >= 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "system route unreachable",
+                    ));
+                }
+                match attempt(hop, hop_timeout, 0) {
+                    Ok(v) => Ok(v),
+                    Err(err) => {
+                        system_failures += 1;
+                        Err(err)
                     }
-                    Err(pin_err)
                 }
             },
-            Err(pin_err) => Err(pin_err),
-        },
+            status_of,
+        )
     }
-}
-
-struct PaidConnector {
-    #[cfg(windows)]
-    plan: PaidConnectPlan,
-    #[cfg(windows)]
-    system_fallback_failures: u8,
-}
-
-impl PaidConnector {
-    fn current() -> Self {
-        Self {
-            #[cfg(windows)]
-            plan: choose_paid_connect_plan(
-                crate::settings::paid_system_route(),
-                crate::dns_forwarder::cached_egress(),
-            ),
-            #[cfg(windows)]
-            system_fallback_failures: 0,
+    match plan {
+        PaidConnectPlan::SystemOnly => {
+            let (idx, reply, degraded) = run_system(hops, reply_timeout, &mut attempt, &status_of)?;
+            Ok((idx, reply, degraded, false))
         }
-    }
-
-    fn connect_tls(
-        &mut self,
-        addr: SocketAddr,
-        tls_sni: &str,
-        config: Arc<ClientConfig>,
-    ) -> io::Result<(ClientConnection, TcpStream)> {
-        #[cfg(windows)]
-        {
-            connect_with_fallback(
-                self.plan,
-                &mut self.system_fallback_failures,
-                addr.is_ipv4(),
-                |if_index| {
-                    let socket = crate::net::connect(addr, CONNECT_TIMEOUT, if_index)?;
-                    open_tls(socket, tls_sni, config.clone())
-                },
-            )
-        }
-        #[cfg(not(windows))]
-        {
-            let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-            open_tls(socket, tls_sni, config)
-        }
-    }
-}
-
-fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
-    let plan = current_route_plan();
-    let mut connector = PaidConnector::current();
-    let (idx, reply, degraded_hosts) = execute_gateway_hops_tracked(
-        &plan,
-        reply_timeout,
-        |hop, hop_timeout| {
-            let addresses = resolve_gateway_host(&hop.connect_host, hop.port)?;
-            let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
-            let mut last_v4_err: Option<io::Error> = None;
-            for &ip in &addresses {
-                match request_at_with_connector(
-                    &mut connector,
-                    SocketAddr::new(ip, hop.port),
-                    &hop.label(),
-                    &hop.tls_sni,
-                    request,
-                    hop_timeout,
-                ) {
-                    Ok(reply) => return Ok(reply),
-                    Err(error) => {
-                        if ip.is_ipv4() {
-                            last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
-                        }
-                        last = error;
+        PaidConnectPlan::PinnedThenSystem(isp) => {
+            // Pass 1: try direct EU hops (capped at ISP_DIRECT_FAIL_LIMIT) and RU1 relay over ISP
+            // strictly on `isp` so blocked direct EU nodes never leak traffic through user's VPN.
+            match execute_gateway_hops_with_limit(
+                hops,
+                reply_timeout,
+                Some(ISP_DIRECT_FAIL_LIMIT),
+                |hop, hop_timeout| attempt(hop, hop_timeout, isp),
+                &status_of,
+            ) {
+                Ok((idx, reply, degraded)) => Ok((idx, reply, degraded, false)),
+                Err(isp_err) => {
+                    // Pass 2: both direct and RU1 relay failed on ISP (e.g. VPN kill-switch).
+                    match run_system(hops, reply_timeout, &mut attempt, &status_of) {
+                        Ok((idx, reply, degraded)) => Ok((idx, reply, degraded, true)),
+                        Err(_) => Err(isp_err),
                     }
                 }
             }
-            invalidate_gateway_host(&hop.connect_host);
-            Err(last_v4_err.unwrap_or(last))
-        },
-        |reply| reply.status,
-    )?;
-    apply_gateway_outcome(&plan, idx, reply.status, &degraded_hosts);
-    Ok(reply)
+        }
+    }
 }
 
-fn request_at_with_connector(
-    connector: &mut PaidConnector,
+fn request_at_if(
     addr: SocketAddr,
     route_label: &str,
     tls_sni: &str,
     request: &[u8],
     reply_timeout: Duration,
+    if_index: u32,
 ) -> io::Result<Reply> {
-    let (tls, socket) = connector.connect_tls(addr, tls_sni, tls_config())?;
+    #[cfg(windows)]
+    let socket = crate::net::connect(addr, CONNECT_TIMEOUT, if_index)?;
+    #[cfg(not(windows))]
+    let socket = {
+        let _ = if_index;
+        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?
+    };
+    let (tls, socket) = open_tls(socket, tls_sni, tls_config())?;
     request_on_tls(tls, socket, route_label, request, reply_timeout)
+}
+
+fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
+    let plan = current_route_plan();
+    let try_hop = |hop: &RouteHop, hop_timeout: Duration, if_index: u32| -> io::Result<Reply> {
+        let addresses = resolve_gateway_host(&hop.connect_host, hop.port)?;
+        let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
+        let mut last_v4_err: Option<io::Error> = None;
+        for &ip in &addresses {
+            match request_at_if(
+                SocketAddr::new(ip, hop.port),
+                &hop.label(),
+                &hop.tls_sni,
+                request,
+                hop_timeout,
+                if_index,
+            ) {
+                Ok(reply) => return Ok(reply),
+                Err(error) => {
+                    if ip.is_ipv4() {
+                        last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
+                    }
+                    last = error;
+                }
+            }
+        }
+        invalidate_gateway_host(&hop.connect_host);
+        Err(last_v4_err.unwrap_or(last))
+    };
+    #[cfg(windows)]
+    let (idx, reply, degraded_hosts) = {
+        let connect_plan = active_paid_connect_plan();
+        let (idx, reply, degraded_hosts, used_system_fallback) = execute_isp_then_system_plan(
+            connect_plan,
+            &plan,
+            reply_timeout,
+            try_hop,
+            |reply| reply.status,
+        )?;
+        if used_system_fallback {
+            if let PaidConnectPlan::PinnedThenSystem(isp) = connect_plan {
+                latch_system_fallback(isp, Instant::now());
+            }
+        }
+        (idx, reply, degraded_hosts)
+    };
+    #[cfg(not(windows))]
+    let (idx, reply, degraded_hosts) = execute_gateway_hops_tracked(
+        &plan,
+        reply_timeout,
+        |hop, hop_timeout| try_hop(hop, hop_timeout, 0),
+        |reply| reply.status,
+    )?;
+    apply_gateway_outcome(&plan, idx, reply.status, &degraded_hosts);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -2412,8 +2524,7 @@ fn request_at(
     request: &[u8],
     reply_timeout: Duration,
 ) -> io::Result<Reply> {
-    let mut connector = PaidConnector::current();
-    request_at_with_connector(&mut connector, addr, route_label, tls_sni, request, reply_timeout)
+    request_at_if(addr, route_label, tls_sni, request, reply_timeout, 0)
 }
 
 #[cfg(test)]
@@ -4338,7 +4449,6 @@ mod tests {
         assert_ne!(tok1, tok2);
     }
 
-    #[cfg(windows)]
     #[test]
     fn choose_paid_connect_plan_covers_system_route_and_vpn_modes() {
         use crate::egress::Egress;
@@ -4381,75 +4491,84 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
-    fn connect_with_fallback_recovers_from_isp_failure_and_caps_dead_system_route() {
-        let mut failures = 0u8;
-        let mut tried = Vec::new();
-        let ok = connect_with_fallback(
-            PaidConnectPlan::PinnedThenSystem(20),
-            &mut failures,
-            true,
-            |if_idx| {
-                tried.push(if_idx);
-                Ok("isp")
-            },
-        )
-        .unwrap();
-        assert_eq!(ok, "isp");
-        assert_eq!(tried, [20]);
-        assert_eq!(failures, 0);
+    fn execute_isp_then_system_plan_prefers_ru1_over_isp_before_vpn_fallback() {
+        let hops = vec![
+            RouteHop::direct("eu1-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu2-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu3-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu4-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu5-aiu.nova-app.eu", 443),
+            RouteHop::relay_via("ru1.relay-aiu.nova-app.eu", "eu1-aiu.nova-app.eu", 443),
+        ];
 
-        let mut tried = Vec::new();
-        let via_sys = connect_with_fallback(
+        // Case 1: Direct EU blocked on ISP, RU1 reachable on ISP -> wins on RU1 over ISP, if_index=0 never called.
+        let mut calls = Vec::new();
+        let (idx, _, _, used_fb) = execute_isp_then_system_plan(
             PaidConnectPlan::PinnedThenSystem(20),
-            &mut failures,
-            true,
-            |if_idx| {
-                tried.push(if_idx);
-                if if_idx == 20 {
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "isp dpi/tls drop"))
+            &hops,
+            Duration::from_secs(5),
+            |hop, _, if_idx| {
+                calls.push((hop.label(), if_idx));
+                if hop.via_relay && if_idx == 20 {
+                    Ok(200u16)
                 } else {
-                    Ok("sys")
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "isp blocked direct"))
                 }
             },
+            |&s| s,
         )
         .unwrap();
-        assert_eq!(via_sys, "sys");
-        assert_eq!(tried, [20, 0]);
-        assert_eq!(failures, 0);
+        assert_eq!(idx, 5);
+        assert!(!used_fb);
+        assert!(calls.iter().all(|(_, if_idx)| *if_idx == 20));
+        // After ISP_DIRECT_FAIL_LIMIT (3) direct failures, eu4 and eu5 are skipped straight to RU1.
+        assert_eq!(
+            calls.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            [
+                "eu1-aiu.nova-app.eu:443",
+                "eu2-aiu.nova-app.eu:443",
+                "eu3-aiu.nova-app.eu:443",
+                "ru1.relay-aiu.nova-app.eu:443->eu1-aiu.nova-app.eu",
+            ]
+        );
 
-        // IPv6 failure must not burn the IPv4 fallback cap.
-        let mut tried = Vec::new();
-        let err = connect_with_fallback::<&str>(
+        // Case 2: Both direct EU and RU1 blocked on ISP (VPN kill-switch) -> falls back to Pass 2 (if_index=0).
+        let mut calls2 = Vec::new();
+        let (idx2, _, _, used_fb2) = execute_isp_then_system_plan(
             PaidConnectPlan::PinnedThenSystem(20),
-            &mut failures,
-            false,
-            |if_idx| {
-                tried.push(if_idx);
-                Err(io::Error::new(io::ErrorKind::TimedOut, "v6 fail"))
+            &hops,
+            Duration::from_secs(5),
+            |hop, _, if_idx| {
+                calls2.push((hop.label(), if_idx));
+                if if_idx == 0 {
+                    Ok(200u16)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "kill-switch"))
+                }
             },
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(idx2, 0);
+        assert!(used_fb2);
+        assert_eq!(calls2.last().unwrap().1, 0);
+
+        // Case 3: SystemOnly goes straight to if_index=0 and caps dead system route after 2 failures.
+        let mut calls3 = Vec::new();
+        let err = execute_isp_then_system_plan(
+            PaidConnectPlan::SystemOnly,
+            &hops,
+            Duration::from_secs(5),
+            |hop, _, if_idx| {
+                calls3.push((hop.label(), if_idx));
+                Err::<u16, _>(io::Error::new(io::ErrorKind::TimedOut, "dead sys"))
+            },
+            |&s| s,
         )
         .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(tried, [20, 0]);
-        assert_eq!(failures, 0);
-
-        // Across 4 IPv4 hops when TUN system route also fails (e.g. TLS timeout),
-        // fallback is tried twice and then skipped on hops 3 and 4.
-        let mut tried = Vec::new();
-        for _ in 0..4 {
-            let _ = connect_with_fallback::<&str>(
-                PaidConnectPlan::PinnedThenSystem(20),
-                &mut failures,
-                true,
-                |if_idx| {
-                    tried.push(if_idx);
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "dead tun"))
-                },
-            );
-        }
-        assert_eq!(failures, 2);
-        assert_eq!(tried, [20, 0, 20, 0, 20, 20]);
+        assert!(!err.is_empty());
+        assert_eq!(calls3.len(), 2);
+        assert!(calls3.iter().all(|(_, if_idx)| *if_idx == 0));
     }
 }

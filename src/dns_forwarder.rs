@@ -199,7 +199,9 @@ pub const LISTEN_PORT: u16 = 53;
 /// 81 = Detect stale Windows WFP relay App IDs after volume-number changes and report PAID proxy bind blockers.
 /// 82 = Cut idle DNS/probe churn: per-IP proxy TTL, per-domain candidates, negative probe cache, and skip unused 15s warm loop.
 /// 84 = Support Hyper-V/bridge ISP adapters, PAID system routing/fallback, and 300s PAID stream idle timeout.
-pub const RELAY_VERSION: u32 = 85;
+/// 85 = Linux direct-net mode and PAID direct-bypass rules.
+/// 86 = Try RU1 relay over ISP before falling back to system/VPN route in PAID mode, with 600s kill-switch latch.
+pub const RELAY_VERSION: u32 = 86;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -449,6 +451,7 @@ pub(crate) fn invalidate_interface() {
     if let Ok(mut c) = EGRESS_CACHE.lock() {
         *c = None;
     }
+    crate::paid::clear_system_fallback_latch();
 }
 
 fn cache_egress(eg: Option<&egress::Egress>) {
