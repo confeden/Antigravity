@@ -116,6 +116,8 @@ enum Input {
     OwnProxy { text: String },
     CustomDns { text: String },
     PaidDirectBypass { text: String },
+    #[cfg(target_os = "linux")]
+    PaidPin { text: String },
     GroupKey { text: String },
 }
 
@@ -128,11 +130,21 @@ enum Row {
     /// The bypass master switch (`ops::bypass_order`).
     Bypass,
     Install(usize),
+    #[cfg(target_os = "linux")]
+    PaidApp(crate::paid::PaidApp),
     /// The fold over «Настройки для опытных».
     Advanced,
     Provider(usize),
     OwnProxyText,
     CustomDnsText,
+    #[cfg(any(windows, target_os = "linux"))]
+    PaidSystemRoute,
+    #[cfg(target_os = "linux")]
+    PaidLicenseStatus,
+    #[cfg(target_os = "linux")]
+    PaidConnectPin,
+    #[cfg(target_os = "linux")]
+    PaidOpenStorefront,
     #[cfg(target_os = "linux")]
     PaidLinuxDirectNet,
     PaidDirectBypassText,
@@ -334,6 +346,10 @@ impl App {
         {
             t.push_str(text);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(Input::PaidPin { text: t }) = &mut self.input {
+            t.push_str(text);
+        }
     }
 
     fn on_input_key(&mut self, k: KeyEvent, ctrl: bool) {
@@ -344,6 +360,8 @@ impl App {
             | Input::CustomDns { text }
             | Input::PaidDirectBypass { text }
             | Input::GroupKey { text } => text,
+            #[cfg(target_os = "linux")]
+            Input::PaidPin { text } => text,
         };
         match k.code {
             KeyCode::Esc => self.input = None,
@@ -385,6 +403,13 @@ impl App {
             }
             Some(Input::PaidDirectBypass { text }) => {
                 self.worker.send(Cmd::SetPaidDirectBypass(text.trim().to_string()))
+            }
+            #[cfg(target_os = "linux")]
+            Some(Input::PaidPin { text }) => {
+                let pin = text.trim().to_string();
+                if !pin.is_empty() {
+                    self.worker.send(Cmd::ConnectPaidPin(pin));
+                }
             }
             Some(Input::GroupKey { text }) => {
                 let key = text.trim().to_string();
@@ -530,6 +555,28 @@ impl App {
                 let text = self.install_path(i).unwrap_or_default();
                 self.input = Some(Input::Path { text, error: None });
             }
+            #[cfg(target_os = "linux")]
+            Row::PaidApp(app) => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let active = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.paid_apps.iter().find(|item| item.app == app))
+                    .is_some_and(|item| item.active);
+                if !active && !crate::paid::Device::exists() {
+                    self.input = Some(Input::PaidPin { text: String::new() });
+                    self.toast("Подключите лицензию PAID кодом из 8 цифр (или через Витрину в настройках).");
+                    return;
+                }
+                let install = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.installs.iter().find(|row| row.label == app.label()))
+                    .and_then(|row| row.path.clone());
+                self.worker.send(Cmd::SetLinuxPaidRoute(app, !active, install));
+            }
             Row::Advanced => self.advanced = !self.advanced,
             Row::Provider(i) => {
                 if self.busy_refusal() {
@@ -582,6 +629,38 @@ impl App {
                 self.input = Some(Input::CustomDns {
                     text: self.custom_dns_text(),
                 })
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            Row::PaidSystemRoute => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = crate::settings::paid_system_route();
+                self.worker.send(Cmd::SetPaidSystemRoute(!on));
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidLicenseStatus => {
+                if self.busy_refusal() {
+                    return;
+                }
+                self.worker.send(Cmd::CheckPaidLicense);
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidConnectPin => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let prefill = crate::utils::clipboard_text()
+                    .and_then(|t| crate::paid::normalize_connect_pin(&t).ok())
+                    .unwrap_or_default();
+                self.input = Some(Input::PaidPin { text: prefill });
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidOpenStorefront => {
+                if self.busy_refusal() {
+                    return;
+                }
+                self.worker.send(Cmd::OpenPaidStorefront);
             }
             #[cfg(target_os = "linux")]
             Row::PaidLinuxDirectNet => {
@@ -756,6 +835,14 @@ impl App {
         rows.push(Row::Cap(Cap::Watchdog));
         let installs = self.status.as_ref().map_or(0, |s| s.installs.len());
         rows.extend((0..installs).map(Row::Install));
+        #[cfg(target_os = "linux")]
+        if let Some(s) = self.status.as_ref() {
+            for item in &s.paid_apps {
+                if item.found || item.active {
+                    rows.push(Row::PaidApp(item.app));
+                }
+            }
+        }
         rows.push(Row::Advanced);
         if self.advanced {
             if !ag_paid {
@@ -774,8 +861,15 @@ impl App {
             rows.push(Row::GroupProxyPaste);
             rows.push(Row::Cap(Cap::OwnProxy));
             rows.push(Row::OwnProxyText);
+            #[cfg(any(windows, target_os = "linux"))]
+            rows.push(Row::PaidSystemRoute);
             #[cfg(target_os = "linux")]
-            rows.push(Row::PaidLinuxDirectNet);
+            {
+                rows.push(Row::PaidLicenseStatus);
+                rows.push(Row::PaidConnectPin);
+                rows.push(Row::PaidOpenStorefront);
+                rows.push(Row::PaidLinuxDirectNet);
+            }
             rows.push(Row::PaidDirectBypassText);
         }
         if crate::gui::report::ENABLED {
@@ -806,6 +900,14 @@ impl App {
                 }
                 s
             }
+            #[cfg(target_os = "linux")]
+            Row::PaidApp(app) => {
+                if app.supports_free() {
+                    "Enter/Пробел — переключить маршрут этого приложения между FREE и PAID.".into()
+                } else {
+                    "Enter/Пробел — включить или выключить запуск этого приложения через PAID.".into()
+                }
+            }
             Row::Advanced => "Детали обхода: DNS-серверы, прокси, выходы.".into(),
             Row::Provider(_) => "Пробел — включить или выключить сервер, +/- — выше или ниже в списке.".into(),
             Row::GroupProxyText => "Команда для Telegram и состояние ключа.".into(),
@@ -816,9 +918,19 @@ impl App {
             Row::OwnProxyText => {
                 "Enter — изменить адрес: логин:пароль@адрес:порт (или адрес:порт без пароля).".into()
             }
+            #[cfg(any(windows, target_os = "linux"))]
+            Row::PaidSystemRoute => {
+                "Использовать системную таблицу маршрутов для PAID вместо привязки к физическому интерфейсу (split tunneling VPN / Kill Switch).".into()
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidLicenseStatus => "Enter — проверить статус и срок действия лицензии PAID.".into(),
+            #[cfg(target_os = "linux")]
+            Row::PaidConnectPin => "Enter — ввести 8-значный код подключения с основного устройства или Витрины.".into(),
+            #[cfg(target_os = "linux")]
+            Row::PaidOpenStorefront => "Enter — зарегистрировать устройство и открыть Витрину PAID в браузере.".into(),
             #[cfg(target_os = "linux")]
             Row::PaidLinuxDirectNet => {
-                "Запуск Antigravity PAID без bwrap: SSH, Docker и localhost работают напрямую, через PAID идёт только AG_LS_PROXY.".into()
+                "Запуск Antigravity, Claude Code и Codex CLI без bwrap: SSH, Docker и localhost работают напрямую, через PAID идёт только трафик целевых приложений.".into()
             }
             Row::PaidDirectBypassText => {
                 "Enter — задать IP, CIDR или домены (можно с :порт), которые прокси PAID пропускает напрямую.".into()
@@ -891,6 +1003,27 @@ impl App {
                     Span::styled(tail, Style::new().fg(color)),
                 ]))
             }
+            #[cfg(target_os = "linux")]
+            Row::PaidApp(app) => {
+                let item = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.paid_apps.iter().find(|i| i.app == app));
+                let active = item.is_some_and(|i| i.active);
+                let name = if app == crate::paid::PaidApp::GeminiDesktop {
+                    "Gemini Web"
+                } else {
+                    app.label()
+                };
+                let state = if active {
+                    State::On
+                } else if app.supports_free() {
+                    State::OffNote("маршрут FREE".into())
+                } else {
+                    State::Off
+                };
+                switch_line("    ", &format!("PAID: {name}"), &state, busy, width)
+            }
             Row::Advanced => ListItem::new(Line::styled(
                 format!(
                     "{} Настройки для опытных",
@@ -959,6 +1092,39 @@ impl App {
                     Span::styled(shown, Style::new().fg(Color::Gray)),
                 ]))
             }
+            #[cfg(any(windows, target_os = "linux"))]
+            Row::PaidSystemRoute => {
+                let state = if crate::settings::paid_system_route() {
+                    State::On
+                } else {
+                    State::Off
+                };
+                switch_line(
+                    "      ",
+                    "Системная маршрутизация для PAID",
+                    &state,
+                    busy,
+                    width,
+                )
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidLicenseStatus => {
+                let summary = crate::paid_linux::cached_license_summary();
+                ListItem::new(Line::from(vec![
+                    Span::raw("      Лицензия PAID: "),
+                    Span::styled(summary, Style::new().fg(Color::Gray)),
+                ]))
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidConnectPin => ListItem::new(Line::from(vec![Span::styled(
+                "      > Подключить устройство по коду (8 цифр)",
+                Style::new().fg(Color::Cyan),
+            )])),
+            #[cfg(target_os = "linux")]
+            Row::PaidOpenStorefront => ListItem::new(Line::from(vec![Span::styled(
+                "      > Открыть Витрину PAID",
+                Style::new().fg(Color::Cyan),
+            )])),
             #[cfg(target_os = "linux")]
             Row::PaidLinuxDirectNet => {
                 let on = self
@@ -1216,6 +1382,13 @@ impl App {
             Some(Input::PaidDirectBypass { text }) => (
                 " Исключения PAID (напрямую) ",
                 "IP, CIDR или домены (можно с :порт) через пробел или запятую, например: 203.0.113.10:22 10.20.0.0/16 git.company.local:443. Пустая строка — очистить.",
+                text,
+                None,
+            ),
+            #[cfg(target_os = "linux")]
+            Some(Input::PaidPin { text }) => (
+                " Код подключения PAID (8 цифр) ",
+                "Введите 8-значный код подключения с основного устройства или из Витрины PAID.",
                 text,
                 None,
             ),

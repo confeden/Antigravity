@@ -140,7 +140,7 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
             bind(&mut command, path, path, true);
         }
     }
-    if app != PaidApp::AntigravityCli && Path::new("/dev/dri").exists() {
+    if !crate::paid_linux::is_cli(app) && Path::new("/dev/dri").exists() {
         command.args(["--dev-bind", "/dev/dri", "/dev/dri"]);
         for sys in ["/sys/dev/char", "/sys/devices", "/sys/class/drm", "/sys/bus/pci"] {
             let path = Path::new(sys);
@@ -153,7 +153,7 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
     command.arg("--setenv").arg("HOME").arg(&home);
     let cwd = if cwd.starts_with(&home) {
         cwd
-    } else if app != PaidApp::AntigravityCli {
+    } else if !crate::paid_linux::is_cli(app) {
         home.clone()
     } else if ["/mnt", "/media", "/srv", "/work"]
         .iter()
@@ -220,7 +220,7 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
     ] {
         command.args(["--unsetenv", key]);
     }
-    if app != PaidApp::AntigravityCli {
+    if !crate::paid_linux::is_cli(app) {
         let display = std::env::var_os("WAYLAND_DISPLAY")
             .filter(|display| !display.is_empty())
             .ok_or_else(|| {
@@ -533,5 +533,22 @@ with socket.socket(socket.AF_UNIX) as client:
             "expected --unsetenv {} in bwrap args",
             crate::endpoint::PROXY_ENV_VAR
         );
+    }
+
+    #[test]
+    fn sandbox_command_allows_agent_clis_without_wayland() {
+        for app in [PaidApp::ClaudeCode, PaidApp::CodexCli] {
+            let mut session = Session::new().unwrap();
+            let endpoint = session.dir.join("proxy.sock");
+            let cmd = sandbox_command(app, &mut session, &endpoint).unwrap();
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !args.windows(2).any(|w| w[0] == "--setenv" && w[1] == "WAYLAND_DISPLAY"),
+                "CLI {app:?} must not require or bind WAYLAND_DISPLAY"
+            );
+        }
     }
 }

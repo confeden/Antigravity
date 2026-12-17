@@ -60,9 +60,7 @@ const ROUTE_DIR_FAIL_BACKOFF: Duration = Duration::from_secs(30);
 const ROUTE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const ROUTER_GRACE: Duration = Duration::from_millis(400);
 const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
-#[cfg(any(windows, test))]
 const ISP_DIRECT_FAIL_LIMIT: usize = 3;
-#[cfg(any(windows, test))]
 const SYSTEM_FALLBACK_TTL: Duration = Duration::from_secs(600);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
@@ -112,9 +110,9 @@ pub fn connection_note() -> String {
             paths.push(relay_str);
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let hint = "\nПри раздельном туннелировании VPN можно также включить «Системная маршрутизация для PAID» в «Настройки» → «Дополнительные параметры сети».";
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let hint = "";
     format!(
         "{message} Отключите VPN или добавьте в его исключения:\n{}{hint}",
@@ -1320,7 +1318,6 @@ pub(crate) fn clear_system_fallback_latch() {
     }
 }
 
-#[cfg(windows)]
 fn system_fallback_latched(isp: u32, now: Instant) -> bool {
     let Ok(mut state) = route_state().lock() else {
         return false;
@@ -1339,7 +1336,6 @@ fn system_fallback_latched(isp: u32, now: Instant) -> bool {
     false
 }
 
-#[cfg(windows)]
 fn latch_system_fallback(isp: u32, now: Instant) {
     if isp == 0 {
         return;
@@ -1906,24 +1902,17 @@ fn fetch_routes_from_router() -> Option<ParsedRoutes> {
         }
         None
     };
-    #[cfg(windows)]
-    {
-        let plan = active_paid_connect_plan();
-        match plan {
-            PaidConnectPlan::SystemOnly => try_with_if(0),
-            PaidConnectPlan::PinnedThenSystem(isp) => {
-                if let Some(parsed) = try_with_if(isp) {
-                    return Some(parsed);
-                }
-                let parsed = try_with_if(0)?;
-                latch_system_fallback(isp, Instant::now());
-                Some(parsed)
+    let plan = active_paid_connect_plan();
+    match plan {
+        PaidConnectPlan::SystemOnly => try_with_if(0),
+        PaidConnectPlan::PinnedThenSystem(isp) => {
+            if let Some(parsed) = try_with_if(isp) {
+                return Some(parsed);
             }
+            let parsed = try_with_if(0)?;
+            latch_system_fallback(isp, Instant::now());
+            Some(parsed)
         }
-    }
-    #[cfg(not(windows))]
-    {
-        try_with_if(0)
     }
 }
 
@@ -2224,6 +2213,7 @@ fn first_reachable_hops(
         .map(|(_, val)| val)
 }
 
+#[cfg(test)]
 fn execute_gateway_hops<T>(
     hops: &[RouteHop],
     reply_timeout: Duration,
@@ -2234,6 +2224,7 @@ fn execute_gateway_hops<T>(
     Ok((idx, reply))
 }
 
+#[cfg(test)]
 fn execute_gateway_hops_tracked<T>(
     hops: &[RouteHop],
     reply_timeout: Duration,
@@ -2339,16 +2330,14 @@ fn apply_gateway_outcome(plan: &[RouteHop], idx: usize, status: u16, degraded_ho
     }
 }
 
-#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaidConnectPlan {
-    /// Always use the Windows routing table (`if_index = 0`).
+    /// Always use the system routing table (`if_index = 0`).
     SystemOnly,
     /// Try the detected ISP interface across direct + relay hops before falling back to system route.
     PinnedThenSystem(u32),
 }
 
-#[cfg(any(windows, test))]
 fn choose_paid_connect_plan(
     system_route_pref: bool,
     egress: Option<crate::egress::Egress>,
@@ -2364,7 +2353,6 @@ fn choose_paid_connect_plan(
     }
 }
 
-#[cfg(windows)]
 fn active_paid_connect_plan() -> PaidConnectPlan {
     match choose_paid_connect_plan(
         crate::settings::paid_system_route(),
@@ -2377,7 +2365,6 @@ fn active_paid_connect_plan() -> PaidConnectPlan {
     }
 }
 
-#[cfg(any(windows, test))]
 fn execute_isp_then_system_plan<T>(
     plan: PaidConnectPlan,
     hops: &[RouteHop],
@@ -2450,13 +2437,7 @@ fn request_at_if(
     reply_timeout: Duration,
     if_index: u32,
 ) -> io::Result<Reply> {
-    #[cfg(windows)]
     let socket = crate::net::connect(addr, CONNECT_TIMEOUT, if_index)?;
-    #[cfg(not(windows))]
-    let socket = {
-        let _ = if_index;
-        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?
-    };
     let (tls, socket) = open_tls(socket, tls_sni, tls_config())?;
     request_on_tls(tls, socket, route_label, request, reply_timeout)
 }
@@ -2488,7 +2469,6 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
         invalidate_gateway_host(&hop.connect_host);
         Err(last_v4_err.unwrap_or(last))
     };
-    #[cfg(windows)]
     let (idx, reply, degraded_hosts) = {
         let connect_plan = active_paid_connect_plan();
         let (idx, reply, degraded_hosts, used_system_fallback) = execute_isp_then_system_plan(
@@ -2505,13 +2485,6 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
         }
         (idx, reply, degraded_hosts)
     };
-    #[cfg(not(windows))]
-    let (idx, reply, degraded_hosts) = execute_gateway_hops_tracked(
-        &plan,
-        reply_timeout,
-        |hop, hop_timeout| try_hop(hop, hop_timeout, 0),
-        |reply| reply.status,
-    )?;
     apply_gateway_outcome(&plan, idx, reply.status, &degraded_hosts);
     Ok(reply)
 }

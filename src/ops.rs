@@ -341,6 +341,14 @@ pub enum Cmd {
     SwitchDesktopFromWsl,
     #[cfg(target_os = "linux")]
     SetLinuxPaidRoute(crate::paid::PaidApp, bool, Option<PathBuf>),
+    #[cfg(target_os = "linux")]
+    SetAllLinuxPaidRoutes(bool),
+    #[cfg(target_os = "linux")]
+    ConnectPaidPin(String),
+    #[cfg(target_os = "linux")]
+    CheckPaidLicense,
+    #[cfg(target_os = "linux")]
+    OpenPaidStorefront,
     #[cfg(windows)]
     ScanWsl,
     Set(Cap, bool),
@@ -526,6 +534,8 @@ fn run_worker(
                 if ctx.settings.paid_system_route != on {
                     ctx.settings.paid_system_route = on;
                     ctx.settings.save();
+                    crate::paid::clear_system_fallback_latch();
+                    push_status(&mut ctx, Scan::Settings);
                 }
             }
             Cmd::SetPaidLinuxDirectNet(on) => {
@@ -783,15 +793,173 @@ fn run_worker(
             #[cfg(target_os = "linux")]
             Cmd::SetLinuxPaidRoute(app, paid, install) => {
                 ctx.busy(Some("Меняю маршрут приложения"));
+                if paid && app != crate::paid::PaidApp::GeminiDesktop {
+                    if let Err(error) = crate::paid_linux::require_paid() {
+                        let message = format!("{}: {error}", app.label());
+                        ctx.log(Level::Err, &message);
+                        linux_error_popup(&message);
+                        push_status(&mut ctx, Scan::System);
+                        ctx.busy(None);
+                        continue;
+                    }
+                }
                 match crate::paid_linux_entries::set(app, install.as_deref(), paid) {
-                    Ok(()) => ctx.log(Level::Ok, format!("{}: {} со следующего запуска.", app.label(), if paid { "PAID" } else { "FREE" })),
+                    Ok(()) => {
+                        let mode = if paid {
+                            "PAID"
+                        } else if app.supports_free() {
+                            "FREE"
+                        } else {
+                            "PAID отключён"
+                        };
+                        ctx.log(
+                            Level::Ok,
+                            format!("{}: {mode} со следующего запуска.", app.label()),
+                        );
+                    }
                     Err(error) => {
                         let message = format!("{}: {error}", app.label());
                         ctx.log(Level::Err, &message);
-                        crate::utils::message_box(crate::APP_NAME, &message);
+                        linux_error_popup(&message);
                     }
                 }
                 push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::SetAllLinuxPaidRoutes(paid) => {
+                ctx.busy(Some(if paid { "Включаю PAID" } else { "Отключаю PAID" }));
+                if paid {
+                    if let Err(error) = crate::paid_linux::require_paid() {
+                        ctx.log(Level::Err, format!("PAID: {error}"));
+                        linux_error_popup(&error);
+                        push_status(&mut ctx, Scan::System);
+                        ctx.busy(None);
+                        continue;
+                    }
+                }
+                let installs = collect_install_rows_fast();
+                let statuses = crate::paid_linux_entries::statuses(&installs);
+                if paid {
+                    let targets: Vec<_> = statuses
+                        .iter()
+                        .filter(|s| s.found && s.app.include_in_bulk() && !s.active)
+                        .collect();
+                    if targets.is_empty() && !statuses.iter().any(|s| s.active) {
+                        ctx.log(
+                            Level::Warn,
+                            "Приложения для общей активации PAID не найдены.",
+                        );
+                    }
+                    for s in targets {
+                        let install = installs
+                            .iter()
+                            .find(|r| r.label == s.app.label())
+                            .and_then(|r| r.path.as_deref());
+                        match crate::paid_linux_entries::set(s.app, install, true) {
+                            Ok(()) => ctx.log(
+                                Level::Ok,
+                                format!("{}: PAID со следующего запуска.", s.app.label()),
+                            ),
+                            Err(error) => ctx.log(
+                                Level::Err,
+                                format!("{}: {error}", s.app.label()),
+                            ),
+                        }
+                    }
+                } else {
+                    for s in statuses.iter().filter(|s| s.active) {
+                        let install = installs
+                            .iter()
+                            .find(|r| r.label == s.app.label())
+                            .and_then(|r| r.path.as_deref());
+                        match crate::paid_linux_entries::set(s.app, install, false) {
+                            Ok(()) => {
+                                let mode = if s.app.supports_free() {
+                                    "FREE"
+                                } else {
+                                    "PAID отключён"
+                                };
+                                ctx.log(
+                                    Level::Ok,
+                                    format!("{}: {mode} со следующего запуска.", s.app.label()),
+                                );
+                            }
+                            Err(error) => ctx.log(
+                                Level::Err,
+                                format!("{}: {error}", s.app.label()),
+                            ),
+                        }
+                    }
+                }
+                push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::ConnectPaidPin(raw_pin) => {
+                ctx.busy(Some("Подключение к лицензии PAID"));
+                let res = (|| -> Result<(), String> {
+                    let pin = crate::paid::normalize_connect_pin(&raw_pin)?;
+                    let device = load_or_rotate_paid_device()?;
+                    let license = device.connect_with_pin(&pin).map_err(String::from)?;
+                    let _ = crate::paid::save_license_cache(&crate::paid::LicenseCache {
+                        device_code: device.code,
+                        checked_at: crate::gate::now_unix(),
+                        eligible: license.eligible,
+                        started: license.started,
+                        expires_at: license.expires_at,
+                        reason: license.reason,
+                        device_usage: license.device_usage,
+                    });
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        ctx.log(Level::Ok, "Устройство подключено к лицензии PAID.");
+                        push_status(&mut ctx, Scan::Settings);
+                    }
+                    Err(error) => ctx.log(Level::Err, format!("PAID: {error}")),
+                }
+                ctx.busy(None);
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::CheckPaidLicense => {
+                ctx.busy(Some("Проверка лицензии PAID"));
+                match crate::paid_linux::require_paid() {
+                    Ok(()) => ctx.log(
+                        Level::Ok,
+                        format!(
+                            "Лицензия PAID: {}.",
+                            crate::paid_linux::cached_license_summary()
+                        ),
+                    ),
+                    Err(error) => ctx.log(Level::Warn, format!("Лицензия PAID: {error}")),
+                }
+                push_status(&mut ctx, Scan::Settings);
+                ctx.busy(None);
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::OpenPaidStorefront => {
+                ctx.busy(Some("Открываем Витрину PAID"));
+                let res = (|| -> Result<String, String> {
+                    let device = load_or_rotate_paid_device()?;
+                    device.register().map_err(String::from)?;
+                    Ok(device.code)
+                })();
+                match res {
+                    Ok(code) => {
+                        let _ = crate::utils::set_clipboard_text(&code);
+                        crate::utils::open_url_as_user(&format!(
+                            "https://nova.gratis/store/#code={code}"
+                        ));
+                        ctx.log(
+                            Level::Info,
+                            "Витрина открыта в браузере (для терминала по SSH используйте 8-значный код подключения с основного устройства).",
+                        );
+                    }
+                    Err(error) => ctx.log(Level::Err, format!("PAID: {error}")),
+                }
+                push_status(&mut ctx, Scan::Settings);
                 ctx.busy(None);
             }
             #[cfg(windows)]
@@ -909,6 +1077,34 @@ fn run_worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_error_popup(message: &str) {
+    if !crate::tui::requested() && !crate::tui::only_terminal() {
+        crate::utils::message_box(crate::APP_NAME, message);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn load_or_rotate_paid_device() -> Result<crate::paid::Device, String> {
+    if crate::paid::Device::exists() {
+        match crate::paid::Device::load() {
+            Ok(device) => {
+                let auth_required = crate::paid::load_license_cache(&device.code)
+                    .and_then(|c| c.reason)
+                    == Some(crate::paid::LicenseReason::AuthorizationRequired);
+                if auth_required {
+                    crate::paid::Device::rotate()
+                } else {
+                    Ok(device)
+                }
+            }
+            Err(_) => crate::paid::Device::rotate(),
+        }
+    } else {
+        crate::paid::Device::load_or_create()
     }
 }
 

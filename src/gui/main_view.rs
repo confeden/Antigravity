@@ -729,11 +729,17 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
     let paid = crate::paid::enabled();
     #[cfg(windows)]
     let paid = paid || app.main_view.web.selected() == crate::browser_web::Mode::Paid;
+    #[cfg(target_os = "linux")]
+    let paid = paid
+        || app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.paid_apps.iter().any(|row| row.active));
     let colors = theme::palette(ui);
     let group = app.status.as_ref().map(|status| status.group_proxy.clone());
     let saved = proxy_configured(app, Cap::GroupProxy);
     let free_rejected = saved && matches!(group.as_ref(), Some(State::Partial(_)));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let found_paid: Vec<crate::paid::PaidApp> = app
         .status
         .as_ref()
@@ -789,7 +795,6 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                                         app,
                                         ui,
                                         paid,
-                                        #[cfg(windows)]
                                         &found_paid,
                                     );
                                 },
@@ -1060,7 +1065,7 @@ fn paid_license_block(
     app: &mut App,
     ui: &mut egui::Ui,
     paid: bool,
-    #[cfg(windows)] found_paid: &[crate::paid::PaidApp],
+    found_paid: &[crate::paid::PaidApp],
 ) {
     let colors = theme::palette(ui);
     let paid_active =
@@ -1074,7 +1079,33 @@ fn paid_license_block(
     #[cfg(windows)]
     app.paid_activation.view_compact(ui, found_paid, &mut app.main_view.web);
     #[cfg(target_os = "linux")]
-    app.paid_activation.view_storefront(ui);
+    {
+        let idle = !app.is_busy() && !app.paid_activation.busy();
+        ui.horizontal_wrapped(|ui| {
+            if paid {
+                if ui
+                    .add_enabled(idle, egui::Button::new("Отключить PAID"))
+                    .clicked()
+                {
+                    app.worker.send(Cmd::SetAllLinuxPaidRoutes(false));
+                }
+            } else if app.paid_activation.eligible()
+                && ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(
+                            egui::RichText::new("Включить PAID").color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(28, 106, 63)),
+                    )
+                    .clicked()
+            {
+                let _ = found_paid;
+                app.worker.send(Cmd::SetAllLinuxPaidRoutes(true));
+            }
+            app.paid_activation.view_storefront(ui);
+        });
+    }
     if let Some((color, text)) = paid_status_line(app, colors, paid) {
         ui.add_space(3.0);
         let font_size = if color == colors.bad { 12.0 } else { 14.0 };
@@ -2089,7 +2120,7 @@ fn paid_group_section(
                         }
                         return;
                     }
-                    let can_toggle = (cfg!(windows) || web)
+                    let can_toggle = cfg!(any(windows, target_os = "linux"))
                         && idle
                         && (item.found || on)
                         && implemented
@@ -2108,7 +2139,7 @@ fn paid_group_section(
                         } else {
                             "Отключить PAID для этого приложения"
                         }
-                    } else if item.app == crate::paid::PaidApp::CodexCli {
+                    } else if cfg!(windows) && item.app == crate::paid::PaidApp::CodexCli {
                         "Включить PAID для Codex CLI в новых сеансах PowerShell"
                     } else {
                         "Включить PAID для этого приложения"
@@ -2182,10 +2213,14 @@ fn advanced_network(app: &mut App, ui: &mut egui::Ui) {
     if let Some(facts) = facts.as_ref().filter(|f| !f.relay_uses_vpn) {
         vpn_exclusion_button(app, ui, facts);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         ui.separator();
-        let hint = "Использовать таблицу маршрутов Windows вместо привязки к физическому адаптеру (для split tunneling VPN или жёсткого Kill Switch).";
+        let hint = if cfg!(windows) {
+            "Использовать таблицу маршрутов Windows вместо привязки к физическому адаптеру (для split tunneling VPN или жёсткого Kill Switch)."
+        } else {
+            "Использовать системную таблицу маршрутов вместо привязки к физическому интерфейсу (для split tunneling VPN или жёсткого Kill Switch)."
+        };
         let colors = theme::palette(ui);
         if widgets::switch_row(
             ui,
@@ -2735,7 +2770,7 @@ fn paid_network_settings(app: &mut App, ui: &mut egui::Ui) {
     let enabled = !app.is_busy();
     #[cfg(target_os = "linux")]
     {
-        let hint = "Запускать Antigravity CLI, Desktop и IDE без песочницы bwrap: SSH, SCP, rsync, Docker и localhost работают напрямую, через PAID идёт только трафик Antigravity (AG_LS_PROXY). При падении прокси нет изоляции на уровне ядра. Применяется при следующем запуске.";
+        let hint = "Запускать Antigravity, Claude Code и Codex CLI без песочницы bwrap: SSH, SCP, rsync, Docker и localhost работают напрямую, через PAID идёт только трафик целевых приложений. При падении прокси нет изоляции на уровне ядра. Применяется при следующем запуске.";
         if widgets::switch_row(
             ui,
             &mut app.paid_linux_direct_net,

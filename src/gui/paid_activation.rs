@@ -890,12 +890,11 @@ mod tests {
             assert!(note.starts_with("Связь с серверами PAID не установлена."));
             assert!(note.lines().any(|line| line == exe.to_string_lossy().as_ref()));
             #[cfg(windows)]
-            {
-                assert!(note.lines().any(|line| {
-                    line == crate::background::installed_exe().to_string_lossy().as_ref()
-                }));
-                assert!(note.contains("Системная маршрутизация для PAID"));
-            }
+            assert!(note.lines().any(|line| {
+                line == crate::background::installed_exe().to_string_lossy().as_ref()
+            }));
+            #[cfg(any(windows, target_os = "linux"))]
+            assert!(note.contains("Системная маршрутизация для PAID"));
             assert!(activation.take_logs().is_empty());
         }
 

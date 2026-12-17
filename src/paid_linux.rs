@@ -15,12 +15,21 @@ use std::thread;
 use std::time::Duration;
 
 pub(crate) const LAUNCH_FLAG: &str = "--paid-launch";
-pub(crate) const APPS: [PaidApp; 4] = [
+pub(crate) const APPS: [PaidApp; 6] = [
     PaidApp::AntigravityDesktop,
     PaidApp::AntigravityIde,
     PaidApp::AntigravityCli,
     PaidApp::GeminiDesktop,
+    PaidApp::ClaudeCode,
+    PaidApp::CodexCli,
 ];
+
+pub(crate) fn is_cli(app: PaidApp) -> bool {
+    matches!(
+        app,
+        PaidApp::AntigravityCli | PaidApp::ClaudeCode | PaidApp::CodexCli
+    )
+}
 
 pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
@@ -77,6 +86,14 @@ pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf
     if app == PaidApp::GeminiDesktop {
         return crate::gemini_linux::chrome();
     }
+    if crate::paid_linux_entries::is_agent_cli(app) {
+        let spec = crate::paid_linux_entries::cli_spec(app)?;
+        let entry = match install {
+            Some(dir) => dir.join(spec.name),
+            None => crate::paid_linux_entries::find_agent_cli(app)?,
+        };
+        return crate::paid_linux_entries::agent_native(spec, entry);
+    }
     let name = match app {
         PaidApp::AntigravityDesktop => "antigravity",
         PaidApp::AntigravityIde => "antigravity-ide",
@@ -128,7 +145,17 @@ fn patch_backends(app: PaidApp, backends: &[PathBuf]) -> Result<(), String> {
 }
 
 pub(crate) fn require_paid() -> Result<(), String> {
-    let license = Device::load()?.check().map_err(String::from)?;
+    let device = Device::load()?;
+    let license = device.check().map_err(String::from)?;
+    let _ = crate::paid::save_license_cache(&crate::paid::LicenseCache {
+        device_code: device.code,
+        checked_at: crate::gate::now_unix(),
+        eligible: license.eligible,
+        started: license.started,
+        expires_at: license.expires_at,
+        reason: license.reason,
+        device_usage: license.device_usage,
+    });
     if !license.eligible {
         return Err(license
             .reason
@@ -140,7 +167,46 @@ pub(crate) fn require_paid() -> Result<(), String> {
     Ok(())
 }
 
+/// Non-blocking license status summary for Linux TUI rendering.
+pub(crate) fn cached_license_summary() -> String {
+    let Ok(device) = Device::load() else {
+        return if Device::exists() {
+            crate::paid::AUTHORIZATION_REQUIRED.into()
+        } else {
+            "не подключена".into()
+        };
+    };
+    match crate::paid::load_license_cache(&device.code) {
+        Some(cache) if cache.eligible => match cache.expires_at {
+            Some(until) => format!("активна до {}", crate::paid::format_moscow_expiry(until)),
+            None => "подключена".into(),
+        },
+        Some(cache) => cache
+            .reason
+            .and_then(|r| r.user_message())
+            .unwrap_or("неактивна")
+            .into(),
+        None => "ожидает проверки (Enter — обновить)".into(),
+    }
+}
+
 fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
+    if crate::paid_linux_entries::is_agent_cli(app) {
+        // Resolve the native target under the wrapper lock so a concurrent toggle
+        // cannot sit half-applied, then release the lock so multiple terminal
+        // sessions of Claude Code or Codex CLI can run simultaneously.
+        let executable = {
+            let _resolve_lock = lock_launch(app);
+            executable(app, None)
+                .ok_or_else(|| format!("{}: исполняемый файл не найден", app.label()))?
+        };
+        require_paid()?;
+        return if crate::settings::paid_linux_direct_net() {
+            launch_direct(app, &executable, &[], args)
+        } else {
+            crate::paid_linux_sandbox::launch(app, &executable, args)
+        };
+    }
     let _launch_lock = lock_launch(app)?;
     require_paid()?;
     if app == PaidApp::GeminiDesktop {
@@ -201,24 +267,58 @@ struct DirectAuthContext {
     allowed_exes: Vec<PathBuf>,
 }
 
+fn is_dedicated_agent_binary(app: PaidApp, canon: &Path) -> bool {
+    let Some(name) = canon.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    match app {
+        PaidApp::ClaudeCode => lower.contains("claude"),
+        PaidApp::CodexCli => lower.contains("codex"),
+        _ => true,
+    }
+}
+
 fn command_direct(app: PaidApp, executable: &Path, proxy: &str, args: Vec<OsString>) -> Command {
     let mut command = Command::new(executable);
-    if app == PaidApp::AntigravityCli {
-        command.arg0(executable.with_file_name("agy"));
+    if let Some(spec) = crate::paid_linux_entries::cli_spec(app) {
+        command.arg0(executable.with_file_name(spec.name));
     }
-    command.env(crate::endpoint::PROXY_ENV_VAR, proxy);
-    // Drop inherited generic proxy variables so child tools (`ssh`, `scp`,
-    // `rsync`, `docker`, `git`, `curl`) use host networking directly while
-    // patched Antigravity binaries use `AG_LS_PROXY`.
-    for name in [
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-    ] {
-        command.env_remove(name);
+    if crate::paid_linux_entries::is_agent_cli(app) {
+        command.env_remove(crate::endpoint::PROXY_ENV_VAR);
+        for name in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "ws_proxy",
+            "wss_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "WS_PROXY",
+            "WSS_PROXY",
+        ] {
+            command.env(name, proxy);
+        }
+        for name in ["no_proxy", "NO_PROXY"] {
+            command.env(name, "localhost,127.0.0.1,::1");
+        }
+        command.env("NODE_USE_ENV_PROXY", "1");
+    } else {
+        command.env(crate::endpoint::PROXY_ENV_VAR, proxy);
+        // Drop inherited generic proxy variables so child tools (`ssh`, `scp`,
+        // `rsync`, `docker`, `git`, `curl`) use host networking directly while
+        // patched Antigravity binaries use `AG_LS_PROXY`.
+        for name in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ] {
+            command.env_remove(name);
+        }
     }
     if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityIde) {
         command
@@ -251,7 +351,9 @@ fn launch_direct_inner(
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
     let mut allowed_exes = Vec::new();
     if let Ok(canon) = fs::canonicalize(executable) {
-        allowed_exes.push(canon);
+        if is_dedicated_agent_binary(app, &canon) {
+            allowed_exes.push(canon);
+        }
     }
     for backend in backends {
         if let Ok(canon) = fs::canonicalize(backend) {
@@ -260,12 +362,17 @@ fn launch_direct_inner(
             }
         }
     }
+    let proxy_env_entry = if crate::paid_linux_entries::is_agent_cli(app) {
+        format!("HTTPS_PROXY={proxy_url}")
+    } else {
+        format!("{}={proxy_url}", crate::endpoint::PROXY_ENV_VAR)
+    };
     let mut child = command_direct(app, executable, &proxy_url, args).spawn()?;
     let auth = Arc::new(DirectAuthContext {
         child_pid: child.id(),
         uid: unsafe { libc::geteuid() },
         proxy_port,
-        proxy_env_entry: format!("{}={proxy_url}", crate::endpoint::PROXY_ENV_VAR),
+        proxy_env_entry,
         allowed_exes,
     });
     let exit = serve_direct_until_exit(&listener, &mut child, &auth);
@@ -441,30 +548,44 @@ pub(crate) fn command_in_sandbox(
         return crate::gemini_linux::command(&executable, proxy);
     }
     let mut command = Command::new(&executable);
-    if app == PaidApp::AntigravityCli {
-        command.arg0(Path::new(&executable).with_file_name("agy"));
+    if let Some(spec) = crate::paid_linux_entries::cli_spec(app) {
+        command.arg0(Path::new(&executable).with_file_name(spec.name));
     }
-    command.env(crate::endpoint::PROXY_ENV_VAR, proxy);
+    if app.is_antigravity() {
+        command.env(crate::endpoint::PROXY_ENV_VAR, proxy);
+    }
     for name in [
         "http_proxy",
         "https_proxy",
         "all_proxy",
+        "ws_proxy",
+        "wss_proxy",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
+        "WS_PROXY",
+        "WSS_PROXY",
     ] {
         command.env(name, proxy);
     }
     for name in ["no_proxy", "NO_PROXY"] {
         command.env(name, "localhost,127.0.0.1,::1");
     }
+    if matches!(
+        app,
+        PaidApp::AntigravityDesktop
+            | PaidApp::AntigravityIde
+            | PaidApp::ClaudeCode
+            | PaidApp::CodexCli
+    ) {
+        command.env("NODE_USE_ENV_PROXY", "1");
+    }
     if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityIde) {
         command
             .arg(format!("--proxy-server={proxy}"))
-            .arg("--disable-quic")
-            .env("NODE_USE_ENV_PROXY", "1");
+            .arg("--disable-quic");
     }
-    if app != PaidApp::AntigravityCli {
+    if !is_cli(app) {
         command.arg("--ozone-platform=wayland");
     }
     command.args(args);
@@ -576,6 +697,50 @@ mod tests {
         assert!(desk_args.contains(&"--proxy-server=http://127.0.0.1:44112".to_string()));
         assert!(desk_args.contains(&"--disable-quic".to_string()));
         assert!(!desk_args.iter().any(|a| a.starts_with("--ozone-platform")));
+    }
+
+    #[test]
+    fn agent_cli_commands_set_standard_proxies_and_skip_wayland_flags() {
+        for (app, path) in [
+            (PaidApp::ClaudeCode, "/home/user/.local/share/claude/versions/2.1.50"),
+            (PaidApp::CodexCli, "/usr/local/bin/codex"),
+        ] {
+            let direct = command_direct(
+                app,
+                Path::new(path),
+                "http://127.0.0.1:44222",
+                vec!["--version".into()],
+            );
+            let direct_envs: Vec<(String, Option<String>)> = direct
+                .get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
+                .collect();
+            assert!(direct_envs.iter().any(|(k, v)| k == "HTTPS_PROXY" && v.as_deref() == Some("http://127.0.0.1:44222")));
+            assert!(direct_envs.iter().any(|(k, v)| k == "WSS_PROXY" && v.as_deref() == Some("http://127.0.0.1:44222")));
+            assert!(direct_envs.iter().any(|(k, v)| k == "NO_PROXY" && v.as_deref() == Some("localhost,127.0.0.1,::1")));
+            assert!(direct_envs.iter().any(|(k, v)| k == crate::endpoint::PROXY_ENV_VAR && v.is_none()));
+            let direct_args: Vec<String> = direct.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(direct_args, vec!["--version"]);
+
+            let sandboxed = command_in_sandbox(
+                app,
+                path.into(),
+                "http://127.0.0.1:44333",
+                vec![OsString::from("exec")].into_iter(),
+            )
+            .unwrap();
+            let sb_args: Vec<String> = sandboxed.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(sb_args, vec!["exec"]);
+            let sb_envs: Vec<(String, Option<String>)> = sandboxed
+                .get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
+                .collect();
+            assert!(sb_envs.iter().any(|(k, v)| k == "HTTPS_PROXY" && v.as_deref() == Some("http://127.0.0.1:44333")));
+            assert!(!sb_envs.iter().any(|(k, _)| k == crate::endpoint::PROXY_ENV_VAR));
+        }
+        assert!(!is_dedicated_agent_binary(PaidApp::CodexCli, Path::new("/usr/bin/node")));
+        assert!(is_dedicated_agent_binary(PaidApp::CodexCli, Path::new("/usr/local/bin/codex")));
+        assert!(is_dedicated_agent_binary(PaidApp::ClaudeCode, Path::new("/home/u/.claude/local/claude")));
     }
 
     #[test]
