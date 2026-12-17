@@ -87,7 +87,7 @@ function googlePage(url) {
     const target = new URL(targets[0]);
     return !target.username && !target.password && target.protocol === "https:" && !target.port &&
       ["gemini.google.com", "aistudio.google.com", "notebooklm.google.com", "notebook.google.com",
-        "flow.google.com"].includes(target.hostname);
+        "flow.google.com", "www.flowmusic.app", "flowmusic.app"].includes(target.hostname);
   } catch {
     return false;
   }

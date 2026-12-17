@@ -189,7 +189,7 @@ test("Chromium routes only tier-eligible HTTPS/WSS hosts and never gives matched
 
 test("PAID service origins, redirects, file hosts and streaming stay within their DNS boundaries", async () => {
   const h = await start();
-  const services = ["Gemini", "Google AI Studio", "ChatGPT", "Claude", "Notebook", "Google Flow"];
+  const services = ["Gemini", "Google AI Studio", "Notebook", "Google Flow", "Google Flow Music", "ChatGPT", "Claude"];
   assert.deepEqual(sites.map(s => s.name), services);
   const popupHtml = asset("popup.html");
   for (const site of sites) {
@@ -200,6 +200,8 @@ test("PAID service origins, redirects, file hosts and streaming stay within thei
     "https://notebooklm.google.com/notebook/1", "https://notebook.google.com/",
     "https://notebooklm.google/", "https://notebook.google/", "https://notebooklm-pa.googleapis.com/",
     "https://labs.google/fx/tools/flow", "https://flow.google.com/",
+    "https://www.flowmusic.app/session", "https://flowmusic.app/", "https://sb.flowmusic.app/auth/v1/token",
+    "https://media.flowmusic.app/clips/1.m4a", "https://flowmusic.google/", "https://producer.ai/",
     "https://aisandbox-pa-webchannel.clients6.google.com/", "https://auth.openai.com/",
     "https://api.chatgpt.com/", "wss://realtime.chatgpt.com/", "https://files.eu.oaiusercontent.com/",
     "https://static-42.oaistatic.com/", "https://api.anthropic.com/",
@@ -220,6 +222,7 @@ test("PAID service origins, redirects, file hosts and streaming stay within thei
     for (const url of ["https://www.google.com/", "https://accounts.google.com/", "https://drive.google.com/",
       "https://other.googleapis.com/", "https://www.gstatic.com/", "https://openai.com/",
       "https://fakenotebook.google.com/", "https://notebook.google.com.evil.example/",
+      "https://other.flowmusic.app/", "https://flowmusic.app.evil.example/",
       "https://other.claude.ai/", "https://notclaudeusercontent.com/", "https://x..claudeusercontent.com/",
       "https://a.oaiusercontent.com.example.org/", "http://x.oaistatic.com/", "https://a.oaistatic.com:8443/",
       "https://-bad.oaistatic.com/", "https://bad-.claudeusercontent.com/",
@@ -227,7 +230,7 @@ test("PAID service origins, redirects, file hosts and streaming stay within thei
       assert.equal(choose(url), "DIRECT", url);
     }
     const view = h.run("popupState(9)");
-    assert.equal(view.services.length, 6);
+    assert.equal(view.services.length, 7);
     for (const [i, item] of view.services.entries()) {
       assert.equal(item.key, sites[i].key);
       assert.equal(item.enabled, i < 2 || mode === "PAID");

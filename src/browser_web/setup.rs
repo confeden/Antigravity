@@ -77,7 +77,7 @@ fn manifest() -> Value {
         "background": { "service_worker": "worker.js" },
         "key": PUBLIC_KEY.trim(),
         "name": "AI Unlocker",
-        "description": "FREE и PAID для Gemini и Google AI Studio. PAID также для ChatGPT, Claude, Notebook и Google Flow.",
+        "description": "FREE и PAID для Gemini и Google AI Studio. PAID также для Notebook, Google Flow, Google Flow Music, ChatGPT и Claude.",
         "version": crate::update::current_version(),
         "manifest_version": 3,
         "icons": icons,
@@ -346,6 +346,10 @@ mod tests {
         let pages = m["host_permissions"].as_array().unwrap();
         for host in [
             "flow.google.com",
+            "www.flowmusic.app",
+            "flowmusic.app",
+            "flowmusic.google",
+            "www.flowmusic.google",
             "notebook.google.com",
             "notebooklm.google.com",
         ] {
@@ -356,6 +360,9 @@ mod tests {
             "api.anthropic.com",
             "accounts.google.com",
             "www.google.com",
+            "sb.flowmusic.app",
+            "media.flowmusic.app",
+            "producer.ai",
         ] {
             assert!(!pages.contains(&json!(format!("https://{host}/*"))));
         }

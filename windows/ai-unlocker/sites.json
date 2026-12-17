@@ -25,6 +25,52 @@
     ]
   },
   {
+    "key": "notebooklm",
+    "name": "Notebook",
+    "url": "https://notebook.google.com/",
+    "free": false,
+    "hosts": [
+      "notebook.google.com",
+      "notebooklm.google.com",
+      "notebooklm-pa.googleapis.com",
+      "notebook.google",
+      "notebooklm.google"
+    ],
+    "aliases": ["notebooklm.google.com", "notebook.google", "notebooklm.google"]
+  },
+  {
+    "key": "flow",
+    "name": "Google Flow",
+    "url": "https://flow.google.com/",
+    "free": false,
+    "hosts": [
+      "flow.google.com",
+      "labs.google",
+      "aisandbox-pa-webchannel.clients6.google.com"
+    ]
+  },
+  {
+    "key": "flowmusic",
+    "name": "Google Flow Music",
+    "url": "https://www.flowmusic.app/",
+    "free": false,
+    "hosts": [
+      "www.flowmusic.app",
+      "flowmusic.app",
+      "sb.flowmusic.app",
+      "media.flowmusic.app",
+      "flowmusic.google",
+      "www.flowmusic.google",
+      "producer.ai",
+      "www.producer.ai"
+    ],
+    "aliases": [
+      "flowmusic.app",
+      "flowmusic.google",
+      "www.flowmusic.google"
+    ]
+  },
+  {
     "key": "chatgpt",
     "name": "ChatGPT",
     "url": "https://chatgpt.com/",
@@ -77,30 +123,5 @@
       "bridge.claudeusercontent.com"
     ],
     "subdomains": ["claudeusercontent.com"]
-  },
-  {
-    "key": "notebooklm",
-    "name": "Notebook",
-    "url": "https://notebook.google.com/",
-    "free": false,
-    "hosts": [
-      "notebook.google.com",
-      "notebooklm.google.com",
-      "notebooklm-pa.googleapis.com",
-      "notebook.google",
-      "notebooklm.google"
-    ],
-    "aliases": ["notebooklm.google.com", "notebook.google", "notebooklm.google"]
-  },
-  {
-    "key": "flow",
-    "name": "Google Flow",
-    "url": "https://flow.google.com/",
-    "free": false,
-    "hosts": [
-      "flow.google.com",
-      "labs.google",
-      "aisandbox-pa-webchannel.clients6.google.com"
-    ]
   }
 ]

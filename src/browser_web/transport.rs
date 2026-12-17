@@ -504,6 +504,10 @@ mod tests {
             ("notebook.google.com:443", false, true),
             ("notebooklm-pa.googleapis.com:443", false, true),
             ("flow.google.com:443", false, true),
+            ("www.flowmusic.app:443", false, true),
+            ("sb.flowmusic.app:443", false, true),
+            ("media.flowmusic.app:443", false, true),
+            ("other.flowmusic.app:443", false, false),
             (
                 "aisandbox-pa-webchannel.clients6.google.com:443",
                 false,

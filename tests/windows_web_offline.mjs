@@ -163,7 +163,7 @@ for (const [name, executablePath] of [
     const popup = await opened;
     const start = popup.getByRole("button", { name: "Проверка через PAID" });
     await start.waitFor({ timeout: 5000 });
-    assert.equal(await popup.locator("#services a").count(), 6);
+    assert.equal(await popup.locator("#services a").count(), 7);
     assert.ok(await popup.evaluate(() => document.body.scrollHeight < 600 &&
       document.body.scrollWidth <= document.body.offsetWidth), name + " popup must fit");
     await start.click({ timeout: 5000 });

@@ -377,6 +377,8 @@ mod tests {
             "bad:443.oaistatic.com",
             "claudeusercontent.com.example.org",
             "drive.google.com",
+            "other.flowmusic.app",
+            "ph.flowmusic.app",
             "accounts.google.com.evil.example",
             "example.org",
             "localhost",
@@ -402,6 +404,14 @@ mod tests {
             "flow.google.com",
             "labs.google",
             "aisandbox-pa-webchannel.clients6.google.com",
+            "www.flowmusic.app",
+            "flowmusic.app",
+            "sb.flowmusic.app",
+            "media.flowmusic.app",
+            "flowmusic.google",
+            "www.flowmusic.google",
+            "producer.ai",
+            "www.producer.ai",
         ] {
             assert!(!free_host(host));
             assert!(Mode::Paid.site(host).is_some());

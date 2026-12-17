@@ -108,7 +108,7 @@ try {
     for (const [host, via] of [["gemini.google.com", true], ["aistudio.google.com", true],
       ["chatgpt.com", mode === "PAID"], ["claude.ai", mode === "PAID"],
       ["notebooklm.google.com", mode === "PAID"], ["notebook.google.com", mode === "PAID"],
-      ["flow.google.com", mode === "PAID"], ["example.org", false]]) {
+      ["flow.google.com", mode === "PAID"], ["www.flowmusic.app", mode === "PAID"], ["example.org", false]]) {
       const page = await context.newPage();
       try {
         const url = "https://" + host + (host === "gemini.google.com" ? "/app" : "/");
