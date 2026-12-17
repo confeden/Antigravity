@@ -199,7 +199,7 @@ pub const LISTEN_PORT: u16 = 53;
 /// 81 = Detect stale Windows WFP relay App IDs after volume-number changes and report PAID proxy bind blockers.
 /// 82 = Cut idle DNS/probe churn: per-IP proxy TTL, per-domain candidates, negative probe cache, and skip unused 15s warm loop.
 /// 84 = Support Hyper-V/bridge ISP adapters, PAID system routing/fallback, and 300s PAID stream idle timeout.
-pub const RELAY_VERSION: u32 = 84;
+pub const RELAY_VERSION: u32 = 85;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

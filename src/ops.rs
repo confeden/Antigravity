@@ -204,6 +204,9 @@ pub struct Status {
     pub vpn: Option<VpnSeen>,
     pub own_proxy_text: String,
     pub custom_dns_text: String,
+    #[allow(dead_code)]
+    pub paid_linux_direct_net: bool,
+    pub paid_direct_bypass: String,
     pub relay_outdated: bool,
     /// Whether the relay task is registered *and* running. The raw fact, kept
     /// beside the `dns` row that already folds it into a verdict: the gate strip
@@ -288,6 +291,7 @@ pub enum Event {
     Busy(Option<String>),
     ProxySaved(Cap, Result<(), String>),
     CustomDnsSaved(Result<String, String>),
+    PaidDirectBypassSaved(Result<String, String>),
     PaidRestartNeeded(Vec<String>),
     Deactivated,
 }
@@ -298,6 +302,11 @@ pub enum Cmd {
     SetTheme(crate::settings::ThemeMode),
     /// Persist whether PAID gateway connections skip IP_UNICAST_IF pinning.
     SetPaidSystemRoute(bool),
+    /// Persist whether Linux PAID apps launch without `bwrap --unshare-net`.
+    #[allow(dead_code)]
+    SetPaidLinuxDirectNet(bool),
+    /// Validate and persist direct-bypass destinations for the PAID proxy.
+    SetPaidDirectBypass(String),
     /// Ask the system again where the client's traffic leaves.
     ///
     /// Its own command because it is the one measurement that goes stale on its
@@ -518,6 +527,36 @@ fn run_worker(
                     ctx.settings.paid_system_route = on;
                     ctx.settings.save();
                 }
+            }
+            Cmd::SetPaidLinuxDirectNet(on) => {
+                if ctx.settings.paid_linux_direct_net != on {
+                    ctx.settings.paid_linux_direct_net = on;
+                    ctx.settings.save();
+                    let label = if on {
+                        "Linux PAID: включён прямой доступ для инструментов (без bwrap)"
+                    } else {
+                        "Linux PAID: включена строгая песочница (bwrap)"
+                    };
+                    ctx.log(Level::Info, label);
+                    push_status(&mut ctx, Scan::Settings);
+                }
+            }
+            Cmd::SetPaidDirectBypass(text) => {
+                let result = match crate::paid_bypass::normalize(&text) {
+                    Ok(normalized) => {
+                        ctx.settings.paid_direct_bypass = normalized.clone();
+                        ctx.settings.save();
+                        push_status(&mut ctx, Scan::Settings);
+                        Ok(if normalized.is_empty() {
+                            "Список исключений очищен".to_string()
+                        } else {
+                            "Сохранено".to_string()
+                        })
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = ctx.events.send(Event::PaidDirectBypassSaved(result));
+                (ctx.wake)();
             }
             // Off the queue, not on it. The measurement drives PowerShell and
             // takes seconds; on the queue, a user flipping a switch in the
@@ -1224,6 +1263,8 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         own_proxy,
         own_proxy_text,
         custom_dns_text: ctx.settings.custom_dns.clone(),
+        paid_linux_direct_net: ctx.settings.paid_linux_direct_net,
+        paid_direct_bypass: ctx.settings.paid_direct_bypass.clone(),
         group_proxy: State::Off,
         own_proxy_configured: false,
         group_proxy_configured: false,
@@ -3052,6 +3093,8 @@ mod tests {
             vpn: None,
             own_proxy_text: String::new(),
             custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
             relay_outdated: false,
             relay_running: false,
             rules: false,

@@ -79,6 +79,7 @@ pub struct App {
 
     own_proxy_input: String,
     custom_dns_input: String,
+    paid_direct_bypass_input: String,
     group_key_input: String,
     /// The provider list as the window is drawing it right now.
     ///
@@ -108,6 +109,8 @@ pub struct App {
     frames: u8,
     theme: crate::settings::ThemeMode,
     paid_system_route: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    paid_linux_direct_net: bool,
     last_icon_dark: Option<bool>,
 }
 
@@ -165,6 +168,7 @@ impl App {
             main_view: main_view::ViewState::default(),
             own_proxy_input: settings.own_proxy.clone(),
             custom_dns_input: settings.custom_dns.clone(),
+            paid_direct_bypass_input: settings.paid_direct_bypass.clone(),
             // The saved code stays in the field across restarts and updates,
             // where it can be seen and replaced.
             group_key_input: settings.group_key.clone(),
@@ -179,6 +183,7 @@ impl App {
             frames: 0,
             theme: settings.theme,
             paid_system_route: settings.paid_system_route,
+            paid_linux_direct_net: settings.paid_linux_direct_net,
             last_icon_dark: None,
         }
     }
@@ -257,6 +262,12 @@ impl App {
                     if self.custom_dns_input.is_empty() && !status.custom_dns_text.is_empty() {
                         self.custom_dns_input = status.custom_dns_text.clone();
                     }
+                    self.paid_linux_direct_net = status.paid_linux_direct_net;
+                    if self.paid_direct_bypass_input.is_empty()
+                        && !status.paid_direct_bypass.is_empty()
+                    {
+                        self.paid_direct_bypass_input = status.paid_direct_bypass.clone();
+                    }
                     // A snapshot that arrives mid-drag must not overwrite the
                     // order under the pointer; the worker's copy is adopted
                     // again as soon as the drag is over.
@@ -268,6 +279,9 @@ impl App {
                 Event::Busy(what) => self.busy = what,
                 Event::ProxySaved(cap, result) => self.main_view.proxy_saved(cap, result),
                 Event::CustomDnsSaved(result) => self.main_view.custom_dns_saved(result),
+                Event::PaidDirectBypassSaved(result) => {
+                    self.main_view.paid_direct_bypass_saved(result);
+                }
                 Event::PaidRestartNeeded(list) => {
                     if let Some(status) = &mut self.status {
                         status.paid_restart_needed = list;

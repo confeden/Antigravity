@@ -72,6 +72,7 @@ pub(super) struct ViewState {
     saving_proxy: Option<Cap>,
     proxy_saved: Option<(Cap, Result<(), String>)>,
     custom_dns_saved: Option<Result<String, String>>,
+    paid_direct_bypass_saved: Option<Result<String, String>>,
     free_cmd_copied: bool,
     free_manual_activate: bool,
     free_last_auto_key: Option<String>,
@@ -141,6 +142,10 @@ impl ViewState {
 
     pub(super) fn custom_dns_saved(&mut self, result: Result<String, String>) {
         self.custom_dns_saved = Some(result);
+    }
+
+    pub(super) fn paid_direct_bypass_saved(&mut self, result: Result<String, String>) {
+        self.paid_direct_bypass_saved = Some(result);
     }
 }
 
@@ -2418,6 +2423,9 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
     custom_dns_field(app, ui);
     ui.add_space(4.0);
     ui.separator();
+    paid_network_settings(app, ui);
+    ui.add_space(4.0);
+    ui.separator();
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Дополнительные параметры сети")
         .default_open(dev_open())
@@ -2571,6 +2579,79 @@ fn custom_dns_field(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     if let Some(result) = &app.main_view.custom_dns_saved {
+        let (text, ink) = match result {
+            Ok(msg) => (msg.as_str(), colors.ok),
+            Err(err) => (err.as_str(), colors.bad),
+        };
+        ui.label(egui::RichText::new(text).size(12.5).color(ink));
+    }
+}
+
+fn paid_network_settings(app: &mut App, ui: &mut egui::Ui) {
+    section_title(ui, "Управление трафиком PAID");
+    let colors = theme::palette(ui);
+    let enabled = !app.is_busy();
+    #[cfg(target_os = "linux")]
+    {
+        let hint = "Запускать Antigravity CLI, Desktop и IDE без песочницы bwrap: SSH, SCP, rsync, Docker и localhost работают напрямую, через PAID идёт только трафик Antigravity (AG_LS_PROXY). При падении прокси нет изоляции на уровне ядра. Применяется при следующем запуске.";
+        if widgets::switch_row(
+            ui,
+            &mut app.paid_linux_direct_net,
+            enabled,
+            "Прямая сеть для инструментов PAID",
+            |ui| {
+                control_label(
+                    ui,
+                    widgets::ROUTE,
+                    "Прямая сеть для инструментов PAID",
+                    hint,
+                );
+                ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
+            },
+        ) {
+            app.worker
+                .send(Cmd::SetPaidLinuxDirectNet(app.paid_linux_direct_net));
+        }
+        ui.add_space(4.0);
+    }
+    let label = ui.label(
+        egui::RichText::new("Исключения PAID (напрямую)")
+            .size(12.5)
+            .color(colors.muted),
+    );
+    ui.horizontal(|ui| {
+        let response = ui
+            .add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut app.paid_direct_bypass_input)
+                    .hint_text("IP, CIDR, домены (можно с :порт)")
+                    .desired_width((ui.available_width() - 128.0).max(80.0))
+                    .margin(egui::Margin::symmetric(9, 7)),
+            )
+            .labelled_by(label.id)
+            .on_hover_text(
+                "Запросы через прокси PAID к этим адресам пойдут напрямую. Локальные сети (10/8, 172.16/12, 192.168/16) уже идут напрямую. Примеры: 203.0.113.10:22, 10.20.0.0/16, git.company.local:443.",
+            );
+        if response.changed() {
+            app.main_view.paid_direct_bypass_saved = None;
+        }
+        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if widgets::command(ui, widgets::CHECK, "Сохранить", false, enabled).clicked()
+            || (enabled && enter)
+        {
+            app.main_view.paid_direct_bypass_saved = None;
+            app.worker
+                .send(Cmd::SetPaidDirectBypass(app.paid_direct_bypass_input.clone()));
+        }
+    });
+    ui.label(
+        egui::RichText::new(
+            "Запросы через прокси PAID к этим адресам пойдут напрямую (через пробел или запятую). Локальные сети 10/8, 172.16/12, 192.168/16 уже идут напрямую.",
+        )
+        .size(12.0)
+        .color(colors.muted),
+    );
+    if let Some(result) = &app.main_view.paid_direct_bypass_saved {
         let (text, ink) = match result {
             Ok(msg) => (msg.as_str(), colors.ok),
             Err(err) => (err.as_str(), colors.bad),
@@ -3400,6 +3481,8 @@ mod panel_tests {
             vpn: None,
             own_proxy_text: String::new(),
             custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -3438,6 +3521,7 @@ mod panel_tests {
             main_view: ViewState::default(),
             own_proxy_input: String::new(),
             custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
             group_key_input: String::new(),
             providers_local: Vec::new(),
             providers_reordering: false,
@@ -3450,6 +3534,7 @@ mod panel_tests {
             frames: 4,
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
+            paid_linux_direct_net: false,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -3503,6 +3588,8 @@ mod panel_tests {
             vpn: None,
             own_proxy_text: String::new(),
             custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
             relay_outdated: false,
             relay_running: true,
             rules: false,
@@ -3539,6 +3626,7 @@ mod panel_tests {
             main_view: ViewState::default(),
             own_proxy_input: String::new(),
             custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
             group_key_input: String::new(),
             providers_local: Vec::new(),
             providers_reordering: false,
@@ -3551,6 +3639,7 @@ mod panel_tests {
             frames: 4,
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
+            paid_linux_direct_net: false,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -3615,6 +3704,8 @@ mod panel_tests {
             vpn: None,
             own_proxy_text: String::new(),
             custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -3657,6 +3748,7 @@ mod panel_tests {
             main_view: ViewState::default(),
             own_proxy_input: String::new(),
             custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
             group_key_input: "agk1.test".into(),
             providers_local: Vec::new(),
             providers_reordering: false,
@@ -3669,6 +3761,7 @@ mod panel_tests {
             frames: 4,
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
+            paid_linux_direct_net: false,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -3866,6 +3959,8 @@ mod panel_tests {
             vpn: None,
             own_proxy_text: String::new(),
             custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -3897,6 +3992,7 @@ mod panel_tests {
             main_view,
             own_proxy_input: String::new(),
             custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
             group_key_input: String::new(),
             providers_local: Vec::new(),
             providers_reordering: false,
@@ -3909,6 +4005,7 @@ mod panel_tests {
             frames: 4,
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
+            paid_linux_direct_net: false,
             last_icon_dark: None,
         };
         let run_overview = |app: &mut App| {
@@ -4107,6 +4204,8 @@ mod panel_tests {
             vpn: None,
             own_proxy_text: String::new(),
             custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4150,6 +4249,7 @@ mod panel_tests {
             main_view,
             own_proxy_input: String::new(),
             custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
             group_key_input: String::new(),
             providers_local: Vec::new(),
             providers_reordering: false,
@@ -4162,6 +4262,7 @@ mod panel_tests {
             frames: 4,
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
+            paid_linux_direct_net: false,
             last_icon_dark: None,
         };
         let settings_out = ctx.run_ui(
@@ -4248,6 +4349,7 @@ mod panel_tests {
             main_view: ViewState::default(),
             own_proxy_input: String::new(),
             custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
             group_key_input: " /ag+dy9wcn21 ".into(),
             providers_local: Vec::new(),
             providers_reordering: false,
@@ -4260,6 +4362,7 @@ mod panel_tests {
             frames: 4,
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
+            paid_linux_direct_net: false,
             last_icon_dark: None,
         };
 
@@ -4371,6 +4474,7 @@ mod panel_tests {
             main_view: ViewState::default(),
             own_proxy_input: String::new(),
             custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
             group_key_input: String::new(),
             providers_local: Vec::new(),
             providers_reordering: false,
@@ -4383,6 +4487,7 @@ mod panel_tests {
             frames: 4,
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
+            paid_linux_direct_net: false,
             last_icon_dark: None,
         };
         let row = InstallRow {

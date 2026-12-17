@@ -5,10 +5,14 @@ use crate::patch_binary::{self, RepatchOutcome};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 pub(crate) const LAUNCH_FLAG: &str = "--paid-launch";
 pub(crate) const APPS: [PaidApp; 4] = [
@@ -179,7 +183,252 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
     {
         args.insert(0, "--no-sandbox".into());
     }
-    crate::paid_linux_sandbox::launch(app, &executable, args)
+    if crate::settings::paid_linux_direct_net() {
+        launch_direct(app, &executable, &backends, args)
+    } else {
+        crate::paid_linux_sandbox::launch(app, &executable, args)
+    }
+}
+
+const DIRECT_WAIT: Duration = Duration::from_millis(15);
+const MAX_ANCESTOR_HOPS: usize = 16;
+
+struct DirectAuthContext {
+    child_pid: u32,
+    uid: u32,
+    proxy_port: u16,
+    proxy_env_entry: String,
+    allowed_exes: Vec<PathBuf>,
+}
+
+fn command_direct(app: PaidApp, executable: &Path, proxy: &str, args: Vec<OsString>) -> Command {
+    let mut command = Command::new(executable);
+    if app == PaidApp::AntigravityCli {
+        command.arg0(executable.with_file_name("agy"));
+    }
+    command.env(crate::endpoint::PROXY_ENV_VAR, proxy);
+    // Drop inherited generic proxy variables so child tools (`ssh`, `scp`,
+    // `rsync`, `docker`, `git`, `curl`) use host networking directly while
+    // patched Antigravity binaries use `AG_LS_PROXY`.
+    for name in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        command.env_remove(name);
+    }
+    if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityIde) {
+        command
+            .arg(format!("--proxy-server={proxy}"))
+            .arg("--disable-quic");
+    }
+    command.args(args);
+    command
+}
+
+fn launch_direct(
+    app: PaidApp,
+    executable: &Path,
+    backends: &[PathBuf],
+    args: Vec<OsString>,
+) -> Result<i32, String> {
+    launch_direct_inner(app, executable, backends, args)
+        .map_err(|error| format!("{}: прямой запуск PAID — {error}", app.label()))
+}
+
+fn launch_direct_inner(
+    app: PaidApp,
+    executable: &Path,
+    backends: &[PathBuf],
+    args: Vec<OsString>,
+) -> io::Result<i32> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let proxy_port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let mut allowed_exes = Vec::new();
+    if let Ok(canon) = fs::canonicalize(executable) {
+        allowed_exes.push(canon);
+    }
+    for backend in backends {
+        if let Ok(canon) = fs::canonicalize(backend) {
+            if !allowed_exes.contains(&canon) {
+                allowed_exes.push(canon);
+            }
+        }
+    }
+    let mut child = command_direct(app, executable, &proxy_url, args).spawn()?;
+    let auth = Arc::new(DirectAuthContext {
+        child_pid: child.id(),
+        uid: unsafe { libc::geteuid() },
+        proxy_port,
+        proxy_env_entry: format!("{}={proxy_url}", crate::endpoint::PROXY_ENV_VAR),
+        allowed_exes,
+    });
+    let exit = serve_direct_until_exit(&listener, &mut child, &auth);
+    if exit.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    exit
+}
+
+fn serve_direct_until_exit(
+    listener: &TcpListener,
+    child: &mut Child,
+    auth: &Arc<DirectAuthContext>,
+) -> io::Result<i32> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.code().unwrap_or(1));
+        }
+        match listener.accept() {
+            Ok((mut stream, peer)) => {
+                if peer.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    || !authorize_direct_client(peer.port(), auth)
+                {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "PAID direct proxy: blocked unauthorized local client ({peer})"
+                    ));
+                    continue;
+                }
+                thread::spawn(move || {
+                    if let Err(error) = crate::proxy::serve_paid_linux(
+                        &mut stream,
+                        TcpStream::try_clone,
+                        TcpStream::set_read_timeout,
+                        TcpStream::set_write_timeout,
+                    ) {
+                        if !matches!(
+                            error.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ) {
+                            crate::dns_forwarder::log_proxy(&format!(
+                                "PAID direct proxy: {error}"
+                            ));
+                        }
+                    }
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(DIRECT_WAIT),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn parse_proc_net_tcp_inode(content: &str, local_port: u16, remote_port: u16) -> Option<u64> {
+    let local_hex = format!("0100007F:{local_port:04X}");
+    let remote_hex = format!("0100007F:{remote_port:04X}");
+    for line in content.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let (Some(_sl), Some(local), Some(remote), Some(state)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if state == "0A" || local != local_hex || remote != remote_hex {
+            continue;
+        }
+        if let Some(inode) = fields.nth(5).and_then(|s| s.parse::<u64>().ok()) {
+            if inode > 0 {
+                return Some(inode);
+            }
+        }
+    }
+    None
+}
+
+fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
+    let close = stat.rfind(')')?;
+    let mut fields = stat.get(close + 1..)?.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+fn find_loopback_peer_pid(local_port: u16, remote_port: u16, uid: u32) -> Option<u32> {
+    let tcp = fs::read_to_string("/proc/net/tcp").ok()?;
+    let inode = parse_proc_net_tcp_inode(&tcp, local_port, remote_port)?;
+    let target = format!("socket:[{inode}]");
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if !entry.metadata().is_ok_and(|meta| meta.uid() == uid) {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if fs::read_link(fd.path())
+                .ok()
+                .is_some_and(|link| link.as_os_str() == target.as_str())
+            {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+fn is_descendant_of(pid: u32, root_pid: u32) -> bool {
+    let mut cur = pid;
+    for _ in 0..MAX_ANCESTOR_HOPS {
+        if cur == root_pid {
+            return true;
+        }
+        if cur <= 1 {
+            return false;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            return false;
+        };
+        let Some(ppid) = parse_proc_stat_ppid(&stat) else {
+            return false;
+        };
+        if ppid == cur {
+            return false;
+        }
+        cur = ppid;
+    }
+    false
+}
+
+fn has_proxy_env(pid: u32, expected_entry: &str) -> bool {
+    let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    raw.split(|&b| b == 0)
+        .any(|item| item == expected_entry.as_bytes())
+}
+
+fn is_allowed_exe(pid: u32, allowed_exes: &[PathBuf]) -> bool {
+    if allowed_exes.is_empty() {
+        return false;
+    }
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .is_some_and(|canon| allowed_exes.contains(&canon))
+}
+
+fn authorize_direct_client(peer_port: u16, auth: &DirectAuthContext) -> bool {
+    let Some(pid) = find_loopback_peer_pid(peer_port, auth.proxy_port, auth.uid) else {
+        return false;
+    };
+    is_descendant_of(pid, auth.child_pid)
+        || has_proxy_env(pid, &auth.proxy_env_entry)
+        || is_allowed_exe(pid, &auth.allowed_exes)
 }
 
 pub(crate) fn command_in_sandbox(
@@ -283,5 +532,80 @@ pub(crate) fn run() -> i32 {
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_direct_sets_only_ag_ls_proxy_and_clears_generic_proxies() {
+        let cli = command_direct(
+            PaidApp::AntigravityCli,
+            Path::new("/opt/antigravity/agy"),
+            "http://127.0.0.1:44111",
+            vec!["--help".into()],
+        );
+        let envs: Vec<(String, Option<String>)> = cli
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
+            .collect();
+        assert!(envs.iter().any(|(k, v)| {
+            k == crate::endpoint::PROXY_ENV_VAR && v.as_deref() == Some("http://127.0.0.1:44111")
+        }));
+        for removed in ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+            assert!(
+                envs.iter().any(|(k, v)| k == removed && v.is_none()),
+                "expected {removed} to be removed"
+            );
+        }
+        let cli_args: Vec<String> = cli.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(cli_args, vec!["--help"]);
+
+        let desktop = command_direct(
+            PaidApp::AntigravityDesktop,
+            Path::new("/opt/antigravity/antigravity"),
+            "http://127.0.0.1:44112",
+            Vec::new(),
+        );
+        let desk_args: Vec<String> = desktop
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(desk_args.contains(&"--proxy-server=http://127.0.0.1:44112".to_string()));
+        assert!(desk_args.contains(&"--disable-quic".to_string()));
+        assert!(!desk_args.iter().any(|a| a.starts_with("--ozone-platform")));
+    }
+
+    #[test]
+    fn parse_proc_net_tcp_inode_matches_connected_loopback_socket() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:9C40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 11111 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:D431 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 98765 1 0000000000000000 100 0 0 10 0
+";
+        assert_eq!(parse_proc_net_tcp_inode(sample, 0xD431, 0x9C40), Some(98765));
+        assert_eq!(parse_proc_net_tcp_inode(sample, 0x9C40, 0x0000), None);
+    }
+
+    #[test]
+    fn parse_proc_stat_ppid_handles_spaces_and_parens_in_comm() {
+        let stat = "12345 (Web Content (isolated) helper) S 6789 12345 12345 0 -1 4194304";
+        assert_eq!(parse_proc_stat_ppid(stat), Some(6789));
+    }
+
+    #[test]
+    fn find_loopback_peer_pid_resolves_current_process() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_accepted, peer) = listener.accept().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(
+            find_loopback_peer_pid(peer.port(), port, uid),
+            Some(std::process::id())
+        );
+        drop(client);
     }
 }

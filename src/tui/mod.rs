@@ -115,6 +115,7 @@ enum Input {
     Path { text: String, error: Option<String> },
     OwnProxy { text: String },
     CustomDns { text: String },
+    PaidDirectBypass { text: String },
     GroupKey { text: String },
 }
 
@@ -132,6 +133,9 @@ enum Row {
     Provider(usize),
     OwnProxyText,
     CustomDnsText,
+    #[cfg(target_os = "linux")]
+    PaidLinuxDirectNet,
+    PaidDirectBypassText,
     GroupProxyText,
     GroupProxyOpenRoom,
     GroupProxyCopy,
@@ -275,6 +279,10 @@ impl App {
                 Event::Status(s) => self.status = Some(*s),
                 Event::Busy(what) => self.busy = what,
                 Event::ProxySaved(_, _) | Event::CustomDnsSaved(_) => {}
+                Event::PaidDirectBypassSaved(result) => match result {
+                    Ok(msg) => self.toast(msg),
+                    Err(err) => self.toast(format!("Ошибка: {err}")),
+                },
                 Event::PaidRestartNeeded(list) => {
                     if let Some(status) = &mut self.status {
                         status.paid_restart_needed = list;
@@ -320,6 +328,7 @@ impl App {
             Input::Path { text: t, .. }
             | Input::OwnProxy { text: t }
             | Input::CustomDns { text: t }
+            | Input::PaidDirectBypass { text: t }
             | Input::GroupKey { text: t },
         ) = &mut self.input
         {
@@ -333,6 +342,7 @@ impl App {
             Input::Path { text, .. }
             | Input::OwnProxy { text }
             | Input::CustomDns { text }
+            | Input::PaidDirectBypass { text }
             | Input::GroupKey { text } => text,
         };
         match k.code {
@@ -372,6 +382,9 @@ impl App {
             }
             Some(Input::CustomDns { text }) => {
                 self.worker.send(Cmd::SetCustomDns(text.trim().to_string()))
+            }
+            Some(Input::PaidDirectBypass { text }) => {
+                self.worker.send(Cmd::SetPaidDirectBypass(text.trim().to_string()))
             }
             Some(Input::GroupKey { text }) => {
                 let key = text.trim().to_string();
@@ -570,6 +583,22 @@ impl App {
                     text: self.custom_dns_text(),
                 })
             }
+            #[cfg(target_os = "linux")]
+            Row::PaidLinuxDirectNet => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.paid_linux_direct_net);
+                self.worker.send(Cmd::SetPaidLinuxDirectNet(!on));
+            }
+            Row::PaidDirectBypassText => {
+                self.input = Some(Input::PaidDirectBypass {
+                    text: self.paid_direct_bypass_text(),
+                })
+            }
             Row::Report => self.save_report(),
         }
     }
@@ -669,6 +698,13 @@ impl App {
             .unwrap_or_default()
     }
 
+    fn paid_direct_bypass_text(&self) -> String {
+        self.status
+            .as_ref()
+            .map(|s| s.paid_direct_bypass.clone())
+            .unwrap_or_default()
+    }
+
     /// The window's «Сохранить отчёт». The file is the deliverable - a report
     /// pasted into a chat is a wall of text that arrives truncated - so it goes
     /// to the Desktop, and to the state directory when there is no Desktop to
@@ -734,6 +770,9 @@ impl App {
             rows.push(Row::GroupProxyPaste);
             rows.push(Row::Cap(Cap::OwnProxy));
             rows.push(Row::OwnProxyText);
+            #[cfg(target_os = "linux")]
+            rows.push(Row::PaidLinuxDirectNet);
+            rows.push(Row::PaidDirectBypassText);
         }
         if crate::gui::report::ENABLED {
             rows.push(Row::Report);
@@ -772,6 +811,13 @@ impl App {
             Row::CustomDnsText => "Enter — задать свой DNS: IPv4, https://… (DoH) или tls://… (DoT) через пробел.".into(),
             Row::OwnProxyText => {
                 "Enter — изменить адрес: логин:пароль@адрес:порт (или адрес:порт без пароля).".into()
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidLinuxDirectNet => {
+                "Запуск Antigravity PAID без bwrap: SSH, Docker и localhost работают напрямую, через PAID идёт только AG_LS_PROXY.".into()
+            }
+            Row::PaidDirectBypassText => {
+                "Enter — задать IP, CIDR или домены (можно с :порт), которые прокси PAID пропускает напрямую.".into()
             }
             Row::Report => {
                 "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом для группы.".into()
@@ -906,6 +952,33 @@ impl App {
                 };
                 ListItem::new(Line::from(vec![
                     Span::raw("      Адрес прокси: "),
+                    Span::styled(shown, Style::new().fg(Color::Gray)),
+                ]))
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidLinuxDirectNet => {
+                let on = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.paid_linux_direct_net);
+                let state = if on { State::On } else { State::Off };
+                switch_line(
+                    "      ",
+                    "Прямая сеть для инструментов PAID (без bwrap)",
+                    &state,
+                    busy,
+                    width,
+                )
+            }
+            Row::PaidDirectBypassText => {
+                let text = self.paid_direct_bypass_text();
+                let shown = if text.is_empty() {
+                    "не заданы".to_string()
+                } else {
+                    text
+                };
+                ListItem::new(Line::from(vec![
+                    Span::raw("      Исключения PAID: "),
                     Span::styled(shown, Style::new().fg(Color::Gray)),
                 ]))
             }
@@ -1133,6 +1206,12 @@ impl App {
             Some(Input::CustomDns { text }) => (
                 " Свой DNS ",
                 "IPv4-адреса DNS-серверов через пробел. Сервер участвует в пуле наравне с остальными, ответ сверяется с эталонным. Пустая строка — убрать.",
+                text,
+                None,
+            ),
+            Some(Input::PaidDirectBypass { text }) => (
+                " Исключения PAID (напрямую) ",
+                "IP, CIDR или домены (можно с :порт) через пробел или запятую, например: 203.0.113.10:22 10.20.0.0/16 git.company.local:443. Пустая строка — очистить.",
                 text,
                 None,
             ),

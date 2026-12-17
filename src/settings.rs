@@ -160,6 +160,17 @@ pub struct Settings {
     /// tunneling or strict kill switches).
     #[serde(default)]
     pub paid_system_route: bool,
+
+    /// Linux PAID only: launch Antigravity CLI/Desktop/IDE without `bwrap --unshare-net`,
+    /// routing only Antigravity traffic (`AG_LS_PROXY`) via the per-session PAID proxy so
+    /// child tools (`ssh`, `scp`, `rsync`, `docker`, `localhost`) use host networking directly.
+    #[serde(default)]
+    pub paid_linux_direct_net: bool,
+
+    /// Destinations (IPs, CIDRs, domains, optional `:port`) that bypass the PAID gateway
+    /// and connect directly from the local PAID proxy.
+    #[serde(default)]
+    pub paid_direct_bypass: String,
 }
 
 impl Default for Settings {
@@ -189,6 +200,8 @@ impl Default for Settings {
             manual_paths: Vec::new(),
             theme: ThemeMode::System,
             paid_system_route: false,
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
         }
     }
 }
@@ -521,6 +534,15 @@ pub fn paid_system_route() -> bool {
     cached().paid_system_route
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn paid_linux_direct_net() -> bool {
+    cached().paid_linux_direct_net
+}
+
+pub fn paid_direct_bypass() -> String {
+    cached().paid_direct_bypass.clone()
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -682,5 +704,26 @@ mod tests {
         let json = serde_json::to_string(&enabled).unwrap();
         let parsed = parse(&json).unwrap();
         assert!(parsed.paid_system_route);
+    }
+
+    #[test]
+    fn paid_network_settings_default_and_round_trip() {
+        let def = Settings::default();
+        assert!(!def.paid_linux_direct_net);
+        assert!(def.paid_direct_bypass.is_empty());
+
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.paid_linux_direct_net);
+        assert!(legacy.paid_direct_bypass.is_empty());
+
+        let custom = Settings {
+            paid_linux_direct_net: true,
+            paid_direct_bypass: "203.0.113.10:22 10.20.0.0/16".into(),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.paid_linux_direct_net);
+        assert_eq!(parsed.paid_direct_bypass, "203.0.113.10:22 10.20.0.0/16");
     }
 }

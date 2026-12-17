@@ -54,6 +54,7 @@ mod net;
 mod netif;
 mod ops;
 mod paid;
+mod paid_bypass;
 #[cfg(target_os = "linux")]
 mod paid_linux;
 #[cfg(target_os = "linux")]

@@ -1,6 +1,6 @@
 ﻿use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -1700,19 +1700,69 @@ fn parse_private_ipv4_host(host: &str) -> Option<std::net::Ipv4Addr> {
         .filter(|ip| ip.is_private())
 }
 
-fn serve_paid_private_direct(
-    mut client: TcpStream,
-    ip: std::net::Ipv4Addr,
+pub(crate) fn should_bypass_paid_direct(host: &str, port: u16) -> bool {
+    parse_private_ipv4_host(host).is_some() || crate::paid_bypass::matches_configured(host, port)
+}
+
+fn resolve_direct_bypass_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(if ip.is_loopback() {
+            Vec::new()
+        } else {
+            vec![SocketAddr::new(ip, port)]
+        });
+    }
+    Ok((clean, port)
+        .to_socket_addrs()?
+        .filter(|addr| !addr.ip().is_loopback())
+        .collect())
+}
+
+fn connect_direct_bypass(host: &str, port: u16) -> io::Result<TcpStream> {
+    let addrs = resolve_direct_bypass_addrs(host, port)?;
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::AddrNotAvailable,
+            "no eligible target address",
+        ));
+    }
+    let deadline = Instant::now() + DIRECT_OPEN_BUDGET;
+    let mut last_err = None;
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let left = (addrs.len() - idx) as u32;
+        let budget = (remaining / left).max(Duration::from_millis(500)).min(remaining);
+        match TcpStream::connect_timeout(addr, budget) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(ErrorKind::TimedOut, "connect budget exhausted")))
+}
+
+fn serve_paid_direct<T: crate::group::TunnelClient + Send + 'static>(
+    client: &mut T,
+    clone: fn(&T) -> io::Result<T>,
+    read_timeout: fn(&T, Option<Duration>) -> io::Result<()>,
+    write_timeout: fn(&T, Option<Duration>) -> io::Result<()>,
+    host: &str,
     port: u16,
     http: Option<&[u8]>,
-) {
-    let addr = std::net::SocketAddr::from((ip, port));
-    let mut upstream = match TcpStream::connect_timeout(&addr, DIRECT_OPEN_BUDGET) {
+) -> io::Result<()> {
+    let mut upstream = match connect_direct_bypass(host, port) {
         Ok(stream) => stream,
         Err(error) => {
-            crate::dns_forwarder::log_proxy(&format!("PAID private direct {addr}: {error}"));
-            client.write_all(RESP_BAD_GATEWAY).ok();
-            return;
+            crate::dns_forwarder::log_proxy(&format!("PAID direct {host}:{port}: {error}"));
+            let _ = client.write_all(RESP_BAD_GATEWAY);
+            return Ok(());
         }
     };
     let write_res = match http {
@@ -1720,13 +1770,37 @@ fn serve_paid_private_direct(
         Some(head) => upstream.write_all(head),
     };
     if let Err(error) = write_res {
-        crate::dns_forwarder::log_proxy(&format!("PAID private direct {addr}: {error}"));
-        client.write_all(RESP_BAD_GATEWAY).ok();
-        return;
+        crate::dns_forwarder::log_proxy(&format!("PAID direct {host}:{port}: {error}"));
+        let _ = client.write_all(RESP_BAD_GATEWAY);
+        return Ok(());
     }
-    splice(client, upstream);
+    read_timeout(client, None).ok();
+    write_timeout(client, None).ok();
+    upstream.set_read_timeout(None).ok();
+    upstream.set_write_timeout(None).ok();
+
+    let mut client_r = clone(client)?;
+    let mut upstream_w = upstream.try_clone()?;
+    let up = thread::spawn(move || {
+        let moved = io::copy(&mut client_r, &mut upstream_w);
+        match moved {
+            Ok(_) => {
+                upstream_w.shutdown(Shutdown::Write).ok();
+            }
+            Err(_) => {
+                upstream_w.shutdown(Shutdown::Both).ok();
+            }
+        }
+    });
+    io::copy(&mut upstream, client).ok();
+    client.shutdown(Shutdown::Write).ok();
+    thread::sleep(PUMP_MAX_SLEEP);
+    client.shutdown(Shutdown::Both).ok();
+    up.join().ok();
+    Ok(())
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn forward_paid(
     mut client: TcpStream,
     host: &str,
@@ -1743,8 +1817,16 @@ fn forward_paid(
     #[cfg(not(windows))]
     let _ = active;
     client.set_read_timeout(None).ok();
-    if let Some(ip) = parse_private_ipv4_host(host) {
-        serve_paid_private_direct(client, ip, port, http);
+    if should_bypass_paid_direct(host, port) {
+        let _ = serve_paid_direct(
+            &mut client,
+            TcpStream::try_clone,
+            TcpStream::set_read_timeout,
+            TcpStream::set_write_timeout,
+            host,
+            port,
+            http,
+        );
         return;
     }
     if let Ok(peer) = client.try_clone() {
@@ -2374,7 +2456,7 @@ pub fn run_paid() -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn serve_paid_linux<T: crate::group::TunnelClient>(
+pub(crate) fn serve_paid_linux<T: crate::group::TunnelClient + Send + 'static>(
     client: &mut T,
     clone: fn(&T) -> io::Result<T>,
     read_timeout: fn(&T, Option<Duration>) -> io::Result<()>,
@@ -2389,6 +2471,17 @@ pub(crate) fn serve_paid_linux<T: crate::group::TunnelClient>(
         Request::Gone => return Ok(()),
     };
     read_timeout(client, None)?;
+    if should_bypass_paid_direct(&host, port) {
+        return serve_paid_direct(
+            client,
+            clone,
+            read_timeout,
+            write_timeout,
+            &host,
+            port,
+            http.as_deref(),
+        );
+    }
     if let Err(error) = crate::paid::serve(clone(client)?, &host, port, http.as_deref(), || true) {
         if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
             crate::dns_forwarder::log_proxy(&error);
@@ -2740,6 +2833,31 @@ mod tests {
         ] {
             assert!(parse_private_ipv4_host(rejected).is_none(), "{rejected}");
         }
+    }
+
+    #[test]
+    fn should_bypass_paid_direct_covers_rfc1918_and_skips_loopback_or_public() {
+        assert!(should_bypass_paid_direct("10.1.2.3", 22));
+        assert!(should_bypass_paid_direct("192.168.1.50", 443));
+        assert!(!should_bypass_paid_direct("127.0.0.1", 443));
+        assert!(!should_bypass_paid_direct("::1", 443));
+        assert!(!should_bypass_paid_direct("daily-cloudcode-pa.googleapis.com", 443));
+    }
+
+    #[test]
+    fn resolve_direct_bypass_addrs_filters_loopback() {
+        assert!(resolve_direct_bypass_addrs("127.0.0.1", 22).unwrap().is_empty());
+        assert!(resolve_direct_bypass_addrs("::1", 22).unwrap().is_empty());
+        assert!(resolve_direct_bypass_addrs("[::1]", 22).unwrap().is_empty());
+        assert!(resolve_direct_bypass_addrs("localhost", 22).unwrap().is_empty());
+        assert_eq!(
+            resolve_direct_bypass_addrs("203.0.113.10", 22).unwrap(),
+            vec![SocketAddr::from(([203, 0, 113, 10], 22))]
+        );
+        assert_eq!(
+            resolve_direct_bypass_addrs("[2001:db8::1]", 443).unwrap(),
+            vec![SocketAddr::new("2001:db8::1".parse().unwrap(), 443)]
+        );
     }
 
     #[cfg(windows)]
