@@ -1,12 +1,12 @@
 //! Linux PAID launch isolation. The sandbox has loopback and one PAID socket.
 
 use crate::paid::PaidApp;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,6 +19,10 @@ const SESSION_BUS: &str = "/run/agunlocker-paid/session-bus";
 const DISPLAY_SOCKET: &str = "/run/agunlocker-paid/wayland-0";
 const BWRAP: &str = "/usr/bin/bwrap";
 const DBUS_PROXY: &str = "/usr/bin/xdg-dbus-proxy";
+const WATCHER_NODE_REL: &str =
+    "resources/app/node_modules/@parcel/watcher/build/Release/watcher.node";
+const WATCHER_OVERRIDE: &str = "watcher.node";
+const MAX_WATCHER_NODE_BYTES: u64 = 16 * 1024 * 1024;
 const WAIT: Duration = Duration::from_millis(15);
 const SYSTEM_MOUNTS: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"];
 const PRIVATE_MOUNTS: [&str; 6] = ["/proc", "/dev", "/sys", "/tmp", "/run", "/var/tmp"];
@@ -73,7 +77,7 @@ impl Drop for Session {
             let _ = child.kill();
             let _ = child.wait();
         }
-        for file in ["proxy.sock", "session-bus"] {
+        for file in ["proxy.sock", "session-bus", WATCHER_OVERRIDE] {
             let _ = fs::remove_file(self.dir.join(file));
         }
         let _ = fs::remove_dir(&self.dir);
@@ -267,6 +271,9 @@ fn launch_isolated(app: PaidApp, executable: &Path, args: Vec<OsString>) -> io::
     let inner = Path::new("/run/agunlocker-paid/unlocker");
     bind(&mut command, &this_exe, inner, true);
     let executable = fs::canonicalize(executable)?;
+    if let Some((patched, target)) = prepare_watcher_override(app, &session, &executable) {
+        bind(&mut command, &patched, &target, true);
+    }
     let namespace = fs::read_link("/proc/self/ns/net")?;
     let mut child = command
         .arg("--")
@@ -464,6 +471,183 @@ fn restrict_socket_families() -> io::Result<()> {
     ))
 }
 
+fn is_noexec_mount(path: &Path) -> bool {
+    let Ok(cpath) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return true;
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return false;
+    }
+    (stat.f_flag & libc::ST_NOEXEC) != 0
+}
+
+/// Workaround for upstream `@parcel/watcher` (2.5.1) C++ static destruction order UAF:
+/// `dirTreeCache()::cache` is lazily initialized after `sharedBackends`, so `__cxa_finalize`
+/// destroys `dirTreeCache()::cache` before `DirTreeDeleter::_M_dispose()` runs on process exit,
+/// causing SIGSEGV in `node.mojom.NodeService` when switching workspaces or closing the window.
+///
+/// NOPs out the `call __cxa_atexit@plt` registrations for `dirTreeCache()::cache` so the map
+/// stays alive until the OS reclaims the process on exit. Returns the number of patched sites.
+fn patch_parcel_watcher_dir_tree_cache(data: &mut [u8]) -> usize {
+    const PATTERN_LEN: usize = 78;
+    // Verify ELF64 little-endian x86-64 binary.
+    if data.len() < 64
+        || &data[0..4] != b"\x7fELF"
+        || data[4] != 2
+        || data[5] != 1
+        || u16::from_le_bytes([data[18], data[19]]) != 0x003e
+        || data.len() < PATTERN_LEN
+    {
+        return 0;
+    }
+
+    let read_i32 = |buf: &[u8], off: usize| -> i64 {
+        i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as i64
+    };
+
+    let mut matches: Vec<(usize, i64, i64, i64)> = Vec::new();
+    let last = data.len() - PATTERN_LEN;
+    let mut pos = 0;
+    while pos <= last {
+        let w = &data[pos..pos + PATTERN_LEN];
+        // lea -0x30(%rax), %rsi
+        if w[0..4] == [0x48, 0x8d, 0x70, 0xd0]
+            // mov %rax, disp0(%rip)  (# dirTreeCache()::cache)
+            && w[4..7] == [0x48, 0x89, 0x05]
+            // movq $0x0, disp1(%rip) (# +0x10)
+            && w[11..14] == [0x48, 0xc7, 0x05]
+            && w[18..22] == [0, 0, 0, 0]
+            // movq $0x0, disp2(%rip) (# +0x18)
+            && w[22..25] == [0x48, 0xc7, 0x05]
+            && w[29..33] == [0, 0, 0, 0]
+            // movl $0x3f800000, disp3(%rip) (# +0x20, max_load_factor = 1.0f)
+            && w[33..35] == [0xc7, 0x05]
+            && w[39..43] == [0x00, 0x00, 0x80, 0x3f]
+            // movq $0x0, disp4(%rip) (# +0x28)
+            && w[43..46] == [0x48, 0xc7, 0x05]
+            && w[50..54] == [0, 0, 0, 0]
+            // movq $0x0, disp5(%rip) (# +0x30)
+            && w[54..57] == [0x48, 0xc7, 0x05]
+            && w[61..65] == [0, 0, 0, 0]
+            // call __cxa_atexit@plt
+            && w[65] == 0xe8
+            // mov <guard_reg>, %rdi; call __cxa_guard_release@plt
+            && (w[70] == 0x4c || w[70] == 0x48)
+            && w[71] == 0x89
+            && w[73] == 0xe8
+        {
+            let base = (pos + 11) as i64 + read_i32(w, 7);
+            let ok_offsets = (pos + 22) as i64 + read_i32(w, 14) == base + 0x10
+                && (pos + 33) as i64 + read_i32(w, 25) == base + 0x18
+                && (pos + 43) as i64 + read_i32(w, 35) == base + 0x20
+                && (pos + 54) as i64 + read_i32(w, 46) == base + 0x28
+                && (pos + 65) as i64 + read_i32(w, 57) == base + 0x30;
+            if ok_offsets {
+                let atexit_target = (pos + 70) as i64 + read_i32(w, 66);
+                let guard_target = (pos + 78) as i64 + read_i32(w, 74);
+                matches.push((pos + 65, base, atexit_target, guard_target));
+                pos += PATTERN_LEN;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+
+    let Some(&(_, base, atexit, guard)) = matches.first() else {
+        return 0;
+    };
+    if !matches
+        .iter()
+        .all(|&(_, b, a, g)| b == base && a == atexit && g == guard)
+    {
+        return 0;
+    }
+
+    for &(call_off, _, _, _) in &matches {
+        data[call_off..call_off + 5].copy_from_slice(&[0x90; 5]);
+    }
+    matches.len()
+}
+
+fn prepare_watcher_override(
+    app: PaidApp,
+    session: &Session,
+    executable: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    if !matches!(app, PaidApp::AntigravityIde | PaidApp::AntigravityDesktop) {
+        return None;
+    }
+    let candidate = executable.parent()?.join(WATCHER_NODE_REL);
+    if !candidate.is_file() {
+        return None;
+    }
+    let target = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(error) => {
+            crate::dns_forwarder::log_proxy(&format!(
+                "PAID sandbox: skip watcher.node override ({error})"
+            ));
+            return None;
+        }
+    };
+    if is_noexec_mount(&session.dir) {
+        crate::dns_forwarder::log_proxy(
+            "PAID sandbox: skip watcher.node override (XDG_RUNTIME_DIR is noexec)",
+        );
+        return None;
+    }
+    match fs::metadata(&target) {
+        Ok(meta) if meta.len() <= MAX_WATCHER_NODE_BYTES => {}
+        Ok(_) => {
+            crate::dns_forwarder::log_proxy(
+                "PAID sandbox: skip watcher.node override (unexpected file size)",
+            );
+            return None;
+        }
+        Err(error) => {
+            crate::dns_forwarder::log_proxy(&format!(
+                "PAID sandbox: skip watcher.node override ({error})"
+            ));
+            return None;
+        }
+    }
+    let mut data = match fs::read(&target) {
+        Ok(data) => data,
+        Err(error) => {
+            crate::dns_forwarder::log_proxy(&format!(
+                "PAID sandbox: skip watcher.node override ({error})"
+            ));
+            return None;
+        }
+    };
+    let patched = patch_parcel_watcher_dir_tree_cache(&mut data);
+    if patched == 0 {
+        crate::dns_forwarder::log_proxy(
+            "PAID sandbox: watcher.node signature not matched, launching unpatched",
+        );
+        return None;
+    }
+    let override_path = session.dir.join(WATCHER_OVERRIDE);
+    let write_result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&override_path)
+        .and_then(|mut file| file.write_all(&data));
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&override_path);
+        crate::dns_forwarder::log_proxy(&format!(
+            "PAID sandbox: skip watcher.node override ({error})"
+        ));
+        return None;
+    }
+    crate::dns_forwarder::log_proxy(&format!(
+        "PAID sandbox: patched watcher.node ({patched} atexit sites) via ro-bind"
+    ));
+    Some((override_path, target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +717,85 @@ with socket.socket(socket.AF_UNIX) as client:
             "expected --unsetenv {} in bwrap args",
             crate::endpoint::PROXY_ENV_VAR
         );
+    }
+
+    fn emit_dir_tree_cache_init(
+        buf: &mut Vec<u8>,
+        cache_addr: i64,
+        atexit_addr: i64,
+        guard_release_addr: i64,
+        guard_modrm: u8,
+    ) -> usize {
+        let pos = buf.len() as i64;
+        buf.extend_from_slice(&[0x48, 0x8d, 0x70, 0xd0]);
+        buf.extend_from_slice(&[0x48, 0x89, 0x05]);
+        buf.extend_from_slice(&((cache_addr - (pos + 11)) as i32).to_le_bytes());
+        buf.extend_from_slice(&[0x48, 0xc7, 0x05]);
+        buf.extend_from_slice(&(((cache_addr + 0x10) - (pos + 22)) as i32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&[0x48, 0xc7, 0x05]);
+        buf.extend_from_slice(&(((cache_addr + 0x18) - (pos + 33)) as i32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&[0xc7, 0x05]);
+        buf.extend_from_slice(&(((cache_addr + 0x20) - (pos + 43)) as i32).to_le_bytes());
+        buf.extend_from_slice(&0x3f80_0000u32.to_le_bytes());
+        buf.extend_from_slice(&[0x48, 0xc7, 0x05]);
+        buf.extend_from_slice(&(((cache_addr + 0x28) - (pos + 54)) as i32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&[0x48, 0xc7, 0x05]);
+        buf.extend_from_slice(&(((cache_addr + 0x30) - (pos + 65)) as i32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let call_off = buf.len();
+        buf.push(0xe8);
+        buf.extend_from_slice(&((atexit_addr - (pos + 70)) as i32).to_le_bytes());
+        buf.extend_from_slice(&[0x4c, 0x89, guard_modrm]);
+        buf.push(0xe8);
+        buf.extend_from_slice(&((guard_release_addr - (pos + 78)) as i32).to_le_bytes());
+        call_off
+    }
+
+    fn elf64_x86_64_stub() -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[18..20].copy_from_slice(&0x003eu16.to_le_bytes()); // EM_X86_64
+        buf
+    }
+
+    #[test]
+    fn patch_parcel_watcher_nops_all_dir_tree_cache_atexit_sites() {
+        let mut buf = elf64_x86_64_stub();
+        let cache = 0x7b380;
+        let atexit = 0x1dc20;
+        let guard = 0x1d920;
+        let c1 = emit_dir_tree_cache_init(&mut buf, cache, atexit, guard, 0xef);
+        buf.extend_from_slice(&[0xcc; 17]);
+        let c2 = emit_dir_tree_cache_init(&mut buf, cache, atexit, guard, 0xe7);
+        buf.extend_from_slice(&[0xcc; 23]);
+        let c3 = emit_dir_tree_cache_init(&mut buf, cache, atexit, guard, 0xe7);
+
+        assert_eq!(patch_parcel_watcher_dir_tree_cache(&mut buf), 3);
+        assert_eq!(&buf[c1..c1 + 5], &[0x90; 5]);
+        assert_eq!(&buf[c2..c2 + 5], &[0x90; 5]);
+        assert_eq!(&buf[c3..c3 + 5], &[0x90; 5]);
+        assert_eq!(patch_parcel_watcher_dir_tree_cache(&mut buf), 0);
+    }
+
+    #[test]
+    fn patch_parcel_watcher_bails_when_sites_target_different_caches() {
+        let mut buf = elf64_x86_64_stub();
+        emit_dir_tree_cache_init(&mut buf, 0x7b380, 0x1dc20, 0x1d920, 0xef);
+        emit_dir_tree_cache_init(&mut buf, 0x7b400, 0x1dc20, 0x1d920, 0xe7);
+        let original = buf.clone();
+
+        assert_eq!(patch_parcel_watcher_dir_tree_cache(&mut buf), 0);
+        assert_eq!(buf, original);
+    }
+
+    #[test]
+    fn patch_parcel_watcher_ignores_non_elf() {
+        let mut buf = vec![0u8; 256];
+        assert_eq!(patch_parcel_watcher_dir_tree_cache(&mut buf), 0);
     }
 }
