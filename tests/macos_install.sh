@@ -9,38 +9,9 @@ export HOME="$work/Test User"
 installed="$HOME/Applications/AI Unlocker.app"
 exe=Contents/MacOS/ag_unlocker
 
-# renderer.txt is confirmed by the window's fourth UI pass. A process that
-# merely stays alive or falls back to the terminal cannot pass this check.
 check_window() {
     if [[ ${GITHUB_ACTIONS:-} != true ]]; then return; fi
-    XDG_DATA_HOME="$work/$1" python3 - "$installed/$exe" <<'PY'
-import os
-from pathlib import Path
-import subprocess
-import sys
-import time
-
-record = Path(os.environ["XDG_DATA_HOME"]) / "agunlocker" / "renderer.txt"
-with subprocess.Popen([sys.argv[1]], stdin=subprocess.DEVNULL,
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as app:
-    try:
-        for _ in range(300):
-            if app.poll() is not None:
-                raise SystemExit(f"Window exited during startup ({app.returncode})")
-            if record.is_file() and record.read_text().startswith("ok "):
-                print("GUI frame check:", record.read_text().strip())
-                break
-            time.sleep(0.1)
-        else:
-            raise SystemExit("No confirmed GUI frames within 30 seconds")
-    finally:
-        if app.poll() is None:
-            app.terminate()
-            try:
-                app.wait(5)
-            except subprocess.TimeoutExpired:
-                app.kill()
-PY
+    XDG_DATA_HOME="$work/$1" python3 -I tests/macos_window.py "$installed/$exe" "${@:2}"
 }
 
 # Pin a known upgrade source. No release credentials or private build inputs.
@@ -75,7 +46,27 @@ cmp "$bundle/$exe" "$installed/$exe"
 test ! -e "$installed/Contents/Resources/stale"
 test -f "$HOME/Applications/keep"
 "$installed/$exe" --version | grep -E '^version: [0-9]+\.[0-9]+\.[0-9]+'
-check_window native || window_status=1
+
+# Test the checkout's actual update helper, including its --updated GUI restart.
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    stage="$HOME/Applications/ai-unlocker-update-$(openssl rand -hex 16)"
+    mkdir -m 700 "$stage"
+    cp -Rp "$work/$base" "$stage/"
+    touch "$installed/Contents/Resources/before-restart"
+    check_window native "$stage" "$base" || window_status=1
+    test ! -e "$stage"
+    test ! -e "$installed/Contents/Resources/before-restart"
+    test -f "$HOME/Applications/keep"
+    cmp "$bundle/$exe" "$installed/$exe"
+    codesign --verify --deep --strict "$installed"
+fi
+
+# The installed app itself must not be accepted as a staging directory.
+if "$installed/$exe" --install-macos-bundle; then
+    echo "Unexpectedly accepted a non-staged bundle" >&2
+    exit 1
+fi
+cmp "$bundle/$exe" "$installed/$exe"
 
 # A path already owned by someone else is never a valid upgrade target.
 mkdir -p "$work/Other/Applications/AI Unlocker.app"
