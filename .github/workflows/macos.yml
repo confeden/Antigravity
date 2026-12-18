@@ -64,11 +64,17 @@ jobs:
         run: cargo test --locked --quiet --all-targets -- --test-threads=1
       - name: Verify the user LaunchAgent lifecycle
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           cargo test --locked --quiet --bin ag_unlocker -- \
-            --ignored --exact macos::tests::launch_agent_installs_restarts_and_unloads
+            --ignored --exact macos::tests::launch_agent_installs_restarts_and_unloads \
+            | tee "$RUNNER_TEMP/launchd.log"
+          grep -Fq 'test result: ok. 1 passed' "$RUNNER_TEMP/launchd.log"
       - name: Check PAID socket isolation and proxy loss
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           cargo test --locked --quiet --bin ag_unlocker -- --ignored --exact \
-            paid_macos::tests::sandbox_restricts_sockets_and_private_files_even_after_relay_loss
+            paid_macos::tests::sandbox_restricts_sockets_and_private_files_even_after_relay_loss \
+            | tee "$RUNNER_TEMP/isolation.log"
+          grep -Fq 'test result: ok. 1 passed' "$RUNNER_TEMP/isolation.log"
