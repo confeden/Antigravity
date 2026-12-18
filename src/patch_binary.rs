@@ -2539,6 +2539,26 @@ pub fn inspect_file(bin_path: &Path) -> FileState {
 
 fn inspect_file_stream(bin_path: &Path, chunk_size: usize) -> FileState {
     let (unpatched, patched) = field_signatures();
+    inspect_rename(bin_path, chunk_size, &unpatched, &patched)
+}
+
+/// Older installs may have the eligibility rename but no private proxy lookup.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn inspect_proxy_var(bin_path: &Path) -> FileState {
+    inspect_rename(
+        bin_path,
+        INSPECT_CHUNK_SIZE,
+        &proxy_var_original(),
+        PROXY_VAR_NEW.as_bytes(),
+    )
+}
+
+fn inspect_rename(
+    bin_path: &Path,
+    chunk_size: usize,
+    unpatched: &[u8],
+    patched: &[u8],
+) -> FileState {
     let max_needle = unpatched.len().max(patched.len());
     let overlap_len = max_needle.saturating_sub(1);
 
@@ -2569,10 +2589,10 @@ fn inspect_file_stream(bin_path: &Path, chunk_size: usize) -> FileState {
 
         let valid_len = overlap + bytes_read;
         let slice = &buf[..valid_len];
-        if contains_subslice(slice, &patched) {
+        if contains_subslice(slice, patched) {
             return FileState::Patched;
         }
-        if !found_unpatched && contains_subslice(slice, &unpatched) {
+        if !found_unpatched && contains_subslice(slice, unpatched) {
             found_unpatched = true;
         }
 
@@ -2608,6 +2628,19 @@ pub fn inspect_install(install: &std::path::Path) -> InstallState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_rename_is_independent_of_the_eligibility_marker() {
+        let path = std::env::temp_dir().join(format!("agy-proxy-{}", crate::paid::next_conn_id()));
+        fs::write(&path, b"..inexigible..https_proxy..").unwrap();
+        assert_eq!(inspect_file(&path), FileState::Patched);
+        assert_eq!(inspect_proxy_var(&path), FileState::Unpatched);
+        fs::write(&path, b"..inexigible..AG_LS_PROXY..").unwrap();
+        assert_eq!(inspect_proxy_var(&path), FileState::Patched);
+        fs::write(&path, b"..inexigible..").unwrap();
+        assert_eq!(inspect_proxy_var(&path), FileState::SignatureMissing);
+        fs::remove_file(path).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

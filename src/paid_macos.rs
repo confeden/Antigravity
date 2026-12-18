@@ -77,12 +77,20 @@ fn agy_path() -> Result<PathBuf, String> {
         return Err("Нужен нативный исполняемый файл agy для macOS.".into());
     }
     match patch_binary::inspect_file(&exe) {
+        FileState::Patched => {}
+        FileState::Unreadable(error) => return Err(error),
+        FileState::Unpatched => {
+            return Err("Сначала примените патч Antigravity CLI в «Интеграции».".into());
+        }
+        FileState::SignatureMissing => return Err("Эта версия agy не распознана.".into()),
+    }
+    match patch_binary::inspect_proxy_var(&exe) {
         FileState::Patched => Ok(exe),
         FileState::Unreadable(error) => Err(error),
-        FileState::Unpatched => {
-            Err("Сначала примените патч Antigravity CLI в «Интеграции».".into())
-        }
-        FileState::SignatureMissing => Err("Эта версия agy не распознана.".into()),
+        FileState::Unpatched => Err(
+            "В «Интеграции» отмените старый патч Antigravity CLI и примените его заново.".into(),
+        ),
+        FileState::SignatureMissing => Err("Версия agy без поддержки прокси сессии.".into()),
     }
 }
 
@@ -241,7 +249,7 @@ fn serve(mut client: TcpStream, authorization: &str, alive: Weak<()>) -> io::Res
     if let Err(error) = paid::serve(client.try_clone()?, &host, 443, None, || {
         alive.strong_count() != 0
     }) {
-        crate::dns_forwarder::log_proxy(&error);
+        crate::proxy::log_paid_error(&error);
         client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")?;
     }
     Ok(())
@@ -343,6 +351,33 @@ mod tests {
         server.join().unwrap();
         result.expect("agy did not exit after the mock proxy denied its update");
         println!("Native agy authenticated CONNECT observed");
+
+        // Use the production listener in this same empty, isolated HOME. The
+        // valid request reaches Device::load and cannot contact a gateway.
+        assert!(!paid::Device::exists());
+        let session = Session::bind().unwrap();
+        let address = session.listener.local_addr().unwrap();
+        let mut cmd = session
+            .command(Path::new("/usr/bin/python3"), &private)
+            .unwrap();
+        let mut child = cmd
+            .args([
+                "-I",
+                "-c",
+                include_str!("../tests/macos_sandbox.py"),
+                "--no-device",
+            ])
+            .spawn()
+            .unwrap();
+        assert_eq!(session.wait(&mut child).unwrap(), 23);
+        assert_eq!(
+            TcpStream::connect_timeout(&address, Duration::from_secs(2))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionRefused,
+        );
+        assert!(!paid::Device::exists());
+        println!("Session rejected invalid requests and closed its listener");
     }
 
     #[test]
@@ -355,6 +390,7 @@ mod tests {
         let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let udp6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let session = Session::bind().unwrap();
         let mut cmd = session
             .command(Path::new("/usr/bin/python3"), &private)
@@ -363,6 +399,7 @@ mod tests {
             .arg(v4.local_addr().unwrap().port().to_string())
             .arg(v6.local_addr().unwrap().port().to_string())
             .arg(udp.local_addr().unwrap().port().to_string())
+            .arg(udp6.local_addr().unwrap().port().to_string())
             .arg(&identity);
 
         let server = thread::spawn(move || {

@@ -19,28 +19,49 @@ def denied(operation):
     raise AssertionError("sandbox allowed a forbidden operation")
 
 
-v4, v6, udp, private = sys.argv[1:]
 for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
              "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
     assert name not in os.environ, name
-denied(Path(private).read_bytes)
-denied(lambda: Path(private).write_bytes(b"overwritten"))
 proxy = urlsplit(os.environ["AG_LS_PROXY"])
 assert proxy.hostname == "127.0.0.1" and proxy.username == "agy"
 login = f"{proxy.username}:{proxy.password}".encode("ascii")
 auth = b"Basic " + base64.b64encode(login)
 
 
+def status(target, credential):
+    with socket.create_connection((proxy.hostname, proxy.port), timeout=4) as conn:
+        conn.sendall(b"CONNECT " + target + b" HTTP/1.1\r\n"
+                     b"Proxy-Authorization: " + credential + b"\r\n\r\n")
+        return conn.makefile("rb").readline().split()[1]
+
+
+if sys.argv[1:] == ["--no-device"]:
+    # Real session handler in a disposable HOME. An authenticated, allowed
+    # request still fails closed when the device identity goes away.
+    gate = b"cloudcode-pa.googleapis.com:443"
+    assert status(gate, b"Basic incorrect") == b"403"
+    assert status(b"example.org:443", auth) == b"403"
+    assert status(b"oauth2.googleapis.com:80", auth) == b"403"
+    assert status(gate, auth) == b"502"
+    sys.exit(23)
+
+v4, v6, udp, udp6, private = sys.argv[1:]
+denied(Path(private).read_bytes)
+denied(lambda: Path(private).write_bytes(b"overwritten"))
+
+
 def blocked_sockets():
-    # The parent actually owns all three endpoints. A refused connection is
+    # The parent actually owns all four endpoints. A refused connection is
     # not proof that the sandbox blocked an otherwise reachable destination.
     for family, address in [(socket.AF_INET, ("127.0.0.1", int(v4))),
                             (socket.AF_INET6, ("::1", int(v6)))]:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             sock.settimeout(3)
             denied(lambda: sock.connect(address))
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        denied(lambda: sock.sendto(b"blocked", ("127.0.0.1", int(udp))))
+    for family, address in [(socket.AF_INET, ("127.0.0.1", int(udp))),
+                            (socket.AF_INET6, ("::1", int(udp6)))]:
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            denied(lambda: sock.sendto(b"blocked", address))
 
 
 blocked_sockets()

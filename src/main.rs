@@ -308,12 +308,20 @@ fn standard_install_candidates() -> Vec<PathBuf> {
     // macOS: `.app` bundles in /Applications and ~/Applications; the install
     // root is the bundle's `Contents` (S80).
     #[cfg(target_os = "macos")]
-    v.extend(macos::app_bundles());
+    {
+        v.extend(macos::app_bundles());
+        // A Dock launch does not normally inherit the shell's Homebrew PATH.
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from) {
+            if dir.join("agy").is_file() {
+                v.push(dir);
+            }
+        }
+    }
     v
 }
 
 /// The directory holding the `agy` CLI, found via PATH first and then the common
-/// per-user/system bin dirs. Linux only; returns the dir (an install root once
+/// per-user/system bin dirs. Returns the dir (an install root once
 /// `agy` is in it), not the file.
 #[cfg(not(target_os = "windows"))]
 fn find_agy_dir() -> Option<PathBuf> {

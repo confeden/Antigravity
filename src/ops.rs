@@ -902,7 +902,7 @@ fn run_worker(
                     let pin = crate::paid::normalize_connect_pin(&raw_pin)?;
                     let device = load_or_rotate_paid_device()?;
                     let license = device.connect_with_pin(&pin).map_err(String::from)?;
-                    let _ = crate::paid::save_license_cache(&crate::paid::LicenseCache {
+                    if let Err(error) = crate::paid::save_license_cache(&crate::paid::LicenseCache {
                         device_code: device.code,
                         checked_at: crate::gate::now_unix(),
                         eligible: license.eligible,
@@ -910,7 +910,9 @@ fn run_worker(
                         expires_at: license.expires_at,
                         reason: license.reason,
                         device_usage: license.device_usage,
-                    });
+                    }) {
+                        ctx.log(Level::Warn, format!("Не удалось сохранить статус PAID: {error}"));
+                    }
                     Ok(())
                 })();
                 match res {

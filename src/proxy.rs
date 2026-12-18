@@ -1869,9 +1869,7 @@ fn forward_paid(
         if let Err(error) = crate::paid::serve(peer, host, port, http, || {
             cfg!(test) || app.map_or_else(crate::paid::enabled, crate::paid::is_app_active)
         }) {
-            if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
-                crate::dns_forwarder::log_proxy(&error);
-            }
+            log_paid_error(&error);
             client.write_all(RESP_BAD_GATEWAY).ok();
         }
     } else {
@@ -2519,12 +2517,17 @@ pub(crate) fn serve_paid_linux<T: crate::group::TunnelClient + Send + 'static>(
         );
     }
     if let Err(error) = crate::paid::serve(clone(client)?, &host, port, http.as_deref(), || true) {
-        if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
-            crate::dns_forwarder::log_proxy(&error);
-        }
+        log_paid_error(&error);
         client.write_all(RESP_BAD_GATEWAY)?;
     }
     Ok(())
+}
+
+/// The gateway and telemetry refusal paths already record their own diagnostics.
+pub(crate) fn log_paid_error(error: &str) {
+    if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
+        crate::dns_forwarder::log_proxy(error);
+    }
 }
 
 /// Runs the dedicated PAID loopback proxy on `paid_port()` (default 53130).

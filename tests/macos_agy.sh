@@ -44,10 +44,16 @@ if "$1" --paid-launch antigravity-cli -- --version >"$work/no-grant.log" 2>&1; t
 fi
 grep -q 'Подключите устройство к PAID' "$work/no-grant.log"
 test ! -e "$XDG_DATA_HOME/agunlocker/paid-device.json"
+if "$1" --paid-launch antigravity-cli -- --server >"$work/server.log" 2>&1; then
+    echo "PAID accepted a shared server" >&2
+    exit 1
+fi
+grep -q 'Общий сервер не поддерживается' "$work/server.log"
 AIU_MACOS_AGY_FIXTURE="$dir/agy" cargo test --quiet --locked --bin ag_unlocker -- \
     --ignored --exact paid_macos::tests::native_agy_uses_the_authenticated_session \
     --nocapture | tee "$work/native.log"
 grep -q 'Native agy authenticated CONNECT observed' "$work/native.log"
+grep -q 'Session rejected invalid requests and closed its listener' "$work/native.log"
 "$1" --unpatch-root "$dir" | tee "$work/restore.log"
 grep -Fxq 'DONE' "$work/restore.log"
 grep -Eq '^FILES[[:space:]]+[1-9]' "$work/restore.log"

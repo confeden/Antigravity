@@ -796,7 +796,7 @@ impl Device {
 pub(crate) fn require_paid() -> Result<(), String> {
     let device = Device::load()?;
     let license = device.check().map_err(String::from)?;
-    let _ = save_license_cache(&LicenseCache {
+    if let Err(error) = save_license_cache(&LicenseCache {
         device_code: device.code,
         checked_at: crate::gate::now_unix(),
         eligible: license.eligible,
@@ -804,7 +804,9 @@ pub(crate) fn require_paid() -> Result<(), String> {
         expires_at: license.expires_at,
         reason: license.reason,
         device_usage: license.device_usage,
-    });
+    }) {
+        crate::dns_forwarder::log_proxy(&format!("Не удалось сохранить статус PAID: {error}"));
+    }
     if !license.eligible {
         return Err(license
             .reason

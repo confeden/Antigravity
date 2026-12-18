@@ -1650,13 +1650,16 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if cfg!(target_os = "macos") {
-                widgets::hint(ui, "PAID включается только для отдельного запуска agy из Терминала. Обычный запуск остаётся без изменений.");
+                widgets::hint(ui, "Для PAID примените патч Antigravity CLI и запустите команду в Терминале. Обычная команда agy не включает PAID.");
                 #[cfg(target_os = "macos")]
                 ui.horizontal_wrapped(|ui| {
-                    if let Ok(exe) = std::env::current_exe() {
-                        if ui.button("Скопировать команду PAID для agy").clicked() {
-                            ui.ctx().copy_text(crate::paid_macos::launch_command(&exe));
+                    match std::env::current_exe() {
+                        Ok(exe) => {
+                            if ui.button("Скопировать команду PAID для agy").clicked() {
+                                ui.ctx().copy_text(crate::paid_macos::launch_command(&exe));
+                            }
                         }
+                        Err(_) => widgets::hint(ui, "Не удалось определить путь к AI Unlocker."),
                     }
                     widgets::beta_badge(ui);
                     if !paid_eligible {
