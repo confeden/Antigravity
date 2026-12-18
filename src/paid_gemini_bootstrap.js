@@ -43,6 +43,91 @@
         process.env.all_proxy = proxy;
         process.env.NO_PROXY = 'localhost,127.0.0.1,::1';
         process.env.no_proxy = 'localhost,127.0.0.1,::1';
+
+        try {
+            const aiuModule = require('node:module');
+            if (aiuModule && typeof aiuModule._load === 'function' && !aiuModule._load.__aiuWrapped) {
+                const origLoad = aiuModule._load;
+                const wrappedAddons = new WeakMap();
+                const wrapObjectWithOverride = (target, overrideKey, overrideValue) => {
+                    const out = {};
+                    for (const key of Reflect.ownKeys(target)) {
+                        if (key === overrideKey) {
+                            Object.defineProperty(out, key, {
+                                value: overrideValue,
+                                enumerable: true,
+                                configurable: true,
+                                writable: true,
+                            });
+                        } else {
+                            Object.defineProperty(out, key, {
+                                enumerable: true,
+                                configurable: true,
+                                get() {
+                                    const value = Reflect.get(target, key, target);
+                                    return typeof value === 'function' ? value.bind(target) : value;
+                                },
+                                set(value) {
+                                    return Reflect.set(target, key, value, target);
+                                },
+                            });
+                        }
+                    }
+                    return out;
+                };
+                const wrapInit = (origInit, origThis) => {
+                    const wrappedInit = function (callback, params) {
+                        const nextParams = params && typeof params === 'object'
+                            ? Object.assign({}, params, { enableProxyResolver: true })
+                            : { enableProxyResolver: true };
+                        return origInit.call(origThis, callback, nextParams);
+                    };
+                    Object.defineProperty(wrappedInit, '__aiuWrapped', { value: true });
+                    return wrappedInit;
+                };
+                const wrapNativeAddon = loaded => {
+                    if (!loaded || typeof loaded !== 'object') return loaded;
+                    const cached = wrappedAddons.get(loaded);
+                    if (cached) return cached;
+                    const origArgo = loaded.argoLib;
+                    if (!origArgo || typeof origArgo.initialize !== 'function') return loaded;
+                    if (origArgo.initialize.__aiuWrapped) return loaded;
+
+                    const wrappedInit = wrapInit(origArgo.initialize, origArgo);
+                    try {
+                        origArgo.initialize = wrappedInit;
+                        if (origArgo.initialize === wrappedInit) {
+                            wrappedAddons.set(loaded, loaded);
+                            return loaded;
+                        }
+                    } catch (_) {}
+
+                    const wrappedArgo = wrapObjectWithOverride(origArgo, 'initialize', wrappedInit);
+                    try {
+                        loaded.argoLib = wrappedArgo;
+                        if (loaded.argoLib === wrappedArgo) {
+                            wrappedAddons.set(loaded, loaded);
+                            return loaded;
+                        }
+                    } catch (_) {}
+
+                    const wrappedAddon = wrapObjectWithOverride(loaded, 'argoLib', wrappedArgo);
+                    wrappedAddons.set(loaded, wrappedAddon);
+                    return wrappedAddon;
+                };
+                const wrappedLoad = function (request, _parent, _isMain) {
+                    const loaded = origLoad.apply(this, arguments);
+                    if (typeof request === 'string' && request.toLowerCase().endsWith('gemini_native.node')) {
+                        return wrapNativeAddon(loaded);
+                    }
+                    return loaded;
+                };
+                Object.defineProperty(wrappedLoad, '__aiuWrapped', { value: true });
+                aiuModule._load = wrappedLoad;
+            }
+        } catch (error) {
+            console.error('AI Unlocker: could not hook Gemini native proxy resolver', error);
+        }
         for (const key of ['proxy-server', 'proxy-bypass-list', 'no-proxy-server', 'proxy-pac-url', 'proxy-auto-detect', 'disable-quic', 'host-resolver-rules']) {
             aiuApp.commandLine.removeSwitch(key);
         }

@@ -201,7 +201,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 84 = Support Hyper-V/bridge ISP adapters, PAID system routing/fallback, and 300s PAID stream idle timeout.
 /// 85 = Linux direct-net mode and PAID direct-bypass rules.
 /// 86 = Try RU1 relay over ISP before falling back to system/VPN route in PAID mode, with 600s kill-switch latch.
-pub const RELAY_VERSION: u32 = 86;
+/// 87 = Watchdog embeds updated Gemini Desktop bootstrap forcing enableProxyResolver: true on argoLib.initialize so libcurl OAuth honors HTTPS_PROXY.
+pub const RELAY_VERSION: u32 = 87;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

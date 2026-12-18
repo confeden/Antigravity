@@ -4992,6 +4992,9 @@ public static class Program {{
         assert!(patched_str.starts_with(GEMINI_BOOTSTRAP_START));
         assert!(patched_str.contains("process.env.HTTPS_PROXY = proxy;"));
         assert!(patched_str.contains("process.env.NO_PROXY = 'localhost,127.0.0.1,::1';"));
+        assert!(patched_str.contains("node:module"));
+        assert!(patched_str.contains("gemini_native.node"));
+        assert!(patched_str.contains("enableProxyResolver: true"));
         assert!(patched_str.contains("isGoogleAuthHost"));
         assert!(patched_str.contains("accounts.google."));
         assert!(patched_str.contains("lastInternalUrl"));
