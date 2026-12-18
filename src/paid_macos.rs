@@ -31,6 +31,11 @@ pub(crate) fn run() -> i32 {
         return 2;
     }
     args.next_if(|arg| arg == "--");
+    let args: Vec<_> = args.collect();
+    if requests_shared_server(&args) {
+        eprintln!("PAID запускает отдельный сеанс agy. Общий сервер не поддерживается.");
+        return 2;
+    }
     match launch(args) {
         Ok(status) => status,
         Err(error) => {
@@ -38,6 +43,16 @@ pub(crate) fn run() -> i32 {
             1
         }
     }
+}
+
+fn requests_shared_server(args: &[OsString]) -> bool {
+    args.first().is_some_and(|arg| arg == "server")
+        || args.iter().take_while(|arg| *arg != "--").any(|arg| {
+            let flag = arg.as_encoded_bytes();
+            flag == b"--server"
+                || flag.starts_with(b"--server=")
+                || flag.starts_with(b"--no-server=")
+        })
 }
 
 fn agy_path() -> Result<PathBuf, String> {
@@ -71,7 +86,7 @@ fn agy_path() -> Result<PathBuf, String> {
     }
 }
 
-fn launch(args: impl Iterator<Item = OsString>) -> Result<i32, String> {
+fn launch(args: Vec<OsString>) -> Result<i32, String> {
     if !paid::Device::exists() {
         return Err("Подключите устройство к PAID в настройках AI Unlocker.".into());
     }
@@ -89,7 +104,7 @@ fn launch(args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     let session =
         Session::bind().map_err(|e| format!("Не удалось открыть локальный прокси: {e}"))?;
     let mut command = session
-        .command(&exe, &crate::dns_forwarder::log_dir())
+        .agy_command(&exe, &crate::dns_forwarder::log_dir())
         .map_err(|e| format!("Не удалось подготовить изоляцию: {e}"))?;
     let mut child = command
         .args(args)
@@ -126,6 +141,13 @@ impl Session {
             url: format!("http://{login}@127.0.0.1:{port}"),
             authorization: format!("Basic {}", crate::upstream::basic(&login)).into(),
         })
+    }
+
+    fn agy_command(&self, exe: &Path, private_dir: &Path) -> io::Result<Command> {
+        // agy 1.6 can attach to a server started outside this session.
+        let mut command = self.command(exe, private_dir)?;
+        command.arg("--no-server");
+        Ok(command)
     }
 
     fn command(&self, exe: &Path, private_dir: &Path) -> io::Result<Command> {
@@ -205,6 +227,7 @@ impl Session {
 }
 
 fn serve(mut client: TcpStream, authorization: &str, alive: Weak<()>) -> io::Result<()> {
+    client.set_nonblocking(false)?;
     client.set_read_timeout(Some(Duration::from_secs(10)))?;
     client.set_write_timeout(Some(Duration::from_secs(10)))?;
     let Some(host) = crate::proxy::read_agy_connect(&mut client, authorization) else {
@@ -231,6 +254,15 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn shared_server_cannot_replace_the_isolated_session() {
+        for flag in ["server", "--server", "--server=true", "--no-server=false"] {
+            assert!(requests_shared_server(&[flag.into()]));
+        }
+        assert!(!requests_shared_server(&["-p".into(), "server".into()]));
+        assert!(!requests_shared_server(&["--".into(), "--server".into()]));
+    }
+
+    #[test]
     fn terminal_command_quotes_the_app_and_forwards_argv() {
         let exe = Path::new("/Users/O'Brien/AI Unlocker.app/Contents/MacOS/ag_unlocker");
         let shown = launch_command(exe);
@@ -254,6 +286,65 @@ mod tests {
             .all(|arg| !arg.to_string_lossy().contains(&a.url)));
     }
 
+    fn accept_fixture(session: &Session) -> TcpStream {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            match session.listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    return socket;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("no sandbox connection: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the disposable patched CLI from tests/macos_agy.sh"]
+    fn native_agy_uses_the_authenticated_session() {
+        let Some(fixture) = std::env::var_os("AIU_MACOS_AGY_FIXTURE") else {
+            eprintln!("Run tests/macos_agy.sh to supply the pinned CLI.");
+            return;
+        };
+        let exe = agy_path().unwrap();
+        assert_eq!(exe, fs::canonicalize(fixture).unwrap());
+        assert!(!paid::Device::exists());
+        let session = Session::bind().unwrap();
+        let private = crate::dns_forwarder::log_dir();
+        fs::create_dir_all(&private).unwrap();
+        let mut version = session.agy_command(&exe, &private).unwrap();
+        version.arg("--version");
+        let output = crate::utils::bounded_output(&mut version, Duration::from_secs(10)).unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1.6.0"));
+
+        // agy update needs no account. Stop at the CONNECT header, before
+        // reaching the updater or opening a real PAID tunnel.
+        let mut cmd = session.agy_command(&exe, &private).unwrap();
+        cmd.arg("update");
+        let server = thread::spawn(move || {
+            let mut socket = accept_fixture(&session);
+            let target = crate::proxy::authenticated_connect(&mut socket, &session.authorization);
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            assert!(
+                matches!(target, Some((_, 443))),
+                "agy did not authenticate CONNECT"
+            );
+        });
+        let result = crate::utils::bounded_output(&mut cmd, Duration::from_secs(16));
+        server.join().unwrap();
+        result.expect("agy did not exit after the mock proxy denied its update");
+        println!("Native agy authenticated CONNECT observed");
+    }
+
     #[test]
     #[ignore = "requires macOS sandbox-exec and Xcode Python"]
     fn sandbox_restricts_sockets_and_private_files_even_after_relay_loss() {
@@ -275,21 +366,7 @@ mod tests {
             .arg(&identity);
 
         let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(12);
-            let mut socket = loop {
-                match session.listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(e) => panic!("no sandbox connection: {e}"),
-                }
-            };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
+            let mut socket = accept_fixture(&session);
             let host = crate::proxy::read_agy_connect(&mut socket, &session.authorization);
             assert_eq!(host.as_deref(), Some("cloudcode-pa.googleapis.com"));
             drop(session);

@@ -1256,6 +1256,12 @@ fn read_request_checked(
 /// connection. Neither the client's headers nor its proxy password go upstream.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn read_agy_connect(sock: &mut impl Read, expected: &str) -> Option<String> {
+    let (host, port) = authenticated_connect(sock, expected)?;
+    (port == 443 && (is_gate_host(&host) || is_antigravity_support_host(&host))).then_some(host)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn authenticated_connect(sock: &mut impl Read, expected: &str) -> Option<(String, u16)> {
     let request = read_request_checked(sock, false, |head| {
         let mut auth = head.lines().skip(1).filter_map(|line| {
             let (name, value) = line.split_once(':')?;
@@ -1266,9 +1272,7 @@ pub(crate) fn read_agy_connect(sock: &mut impl Read, expected: &str) -> Option<S
         }) && auth.next().is_none()
     });
     match request {
-        Request::Connect(host, 443) if is_gate_host(&host) || is_antigravity_support_host(&host) => {
-            Some(host)
-        }
+        Request::Connect(host, port) => Some((host, port)),
         _ => None,
     }
 }
@@ -3537,7 +3541,7 @@ mod tests {
         let connect = "CONNECT cloudcode-pa.googleapis.com:443";
         assert_eq!(check(connect, header).as_deref(), Some("cloudcode-pa.googleapis.com"));
         assert!(check("CONNECT oauth2.googleapis.com:443", header).is_some());
-        assert!(check(connect, "").is_none());
+        assert!(check(connect, "Host: cloudcode-pa.googleapis.com").is_none());
         assert!(check(connect, "Proxy-Authorization: Basic other").is_none());
         assert!(check(connect, &format!("{header}\r\n{header}")).is_none());
         assert!(check("GET http://www.googleapis.com/", header).is_none());
@@ -3576,8 +3580,9 @@ mod tests {
         fn ask(send: Option<&'static [u8]>) -> Request {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let addr = listener.local_addr().unwrap();
+            // A refused loopback connect must fail the test, not strand accept().
+            let mut c = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
             let writer = thread::spawn(move || {
-                let mut c = TcpStream::connect(addr).unwrap();
                 match send {
                     Some(bytes) => {
                         c.write_all(bytes).unwrap();
@@ -3591,7 +3596,7 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
             let got = read_connect(&mut sock);
-            writer.join().ok();
+            writer.join().unwrap();
             got
         }
 
