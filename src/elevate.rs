@@ -54,7 +54,7 @@ pub fn revert_files(inst: &Path) -> Reverted {
             Err(e) => out.errors.push(format!("{label}: {e}")),
         }
     }
-    if let Err(e) = crate::restore_pristine_asar(&inst.join("resources")) {
+    if let Err(e) = crate::restore_pristine_asar(&crate::resources_dir(inst)) {
         out.warnings.push(format!("app.asar не восстановлен: {e}"));
     }
     out
@@ -93,10 +93,7 @@ fn written_dirs(inst: &Path) -> Vec<PathBuf> {
         .filter(|t| t.is_file())
         .filter_map(|t| t.parent().map(Path::to_path_buf))
         .collect();
-    #[cfg(target_os = "macos")]
-    let app = crate::macos::resources_dir(inst).join("app");
-    #[cfg(not(target_os = "macos"))]
-    let app = inst.join("resources").join("app");
+    let app = crate::resources_dir(inst).join("app");
     for js in [
         app.join("out").join("main.js"),
         app.join("dist").join("main.js"),

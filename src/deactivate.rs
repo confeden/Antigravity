@@ -211,10 +211,7 @@ fn revert_install(inst: &Path) -> Vec<String> {
         errors.push(e);
     }
     if errors.is_empty() {
-        #[cfg(target_os = "macos")]
-        let resources = crate::macos::resources_dir(inst);
-        #[cfg(not(target_os = "macos"))]
-        let resources = inst.join("resources");
+        let resources = crate::resources_dir(inst);
         let backup = resources.join("app.asar.bak");
         if backup.exists() {
             if let Err(e) = std::fs::remove_file(&backup) {
