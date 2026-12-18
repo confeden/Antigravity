@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-26
+          - runner: macos-15
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
@@ -56,6 +56,14 @@ jobs:
         run: cargo build --locked --quiet --bin ag_unlocker
       - name: Install Universal 2 and upgrade to the native build
         run: bash tests/macos_install.sh target/debug/ag_unlocker
+      - name: Verify the native Antigravity CLI before and after patching
+        if: ${{ !cancelled() }}
+        run: bash tests/macos_agy.sh target/debug/ag_unlocker
       - name: Run Rust tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --quiet --all-targets -- --test-threads=1
+      - name: Verify the user LaunchAgent lifecycle
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked --quiet --bin ag_unlocker -- \
+            --ignored --exact macos::tests::launch_agent_installs_restarts_and_unloads

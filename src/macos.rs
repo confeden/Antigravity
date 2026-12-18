@@ -524,6 +524,42 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "loads a temporary LaunchAgent in a disposable macOS login session"]
+    fn launch_agent_installs_restarts_and_unloads() {
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                agent_remove(&self.0);
+            }
+        }
+        let label = format!("{LABEL_PREFIX}.test.{}", crate::paid::next_conn_id());
+        assert!(!agent_exists(&label) && !agent_is_loaded(&label));
+        let cleanup = Cleanup(label.clone());
+        let plist = agent_plist(
+            &label,
+            &["/bin/sleep".into(), "90".into()],
+            &[("AIU_TEST", "spaces & <xml>".into())],
+            true,
+        );
+        assert!(agent_install(&label, &plist).unwrap());
+        let running = || {
+            for _ in 0..100 {
+                if agent_is_running(&label) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            false
+        };
+        assert!(running(), "RunAtLoad did not start the agent");
+        assert!(!agent_install(&label, &plist).unwrap());
+        assert!(agent_restart(&label));
+        assert!(running(), "kickstart did not restart the agent");
+        drop(cleanup);
+        assert!(!agent_exists(&label) && !agent_is_loaded(&label));
+    }
+
+    #[test]
     fn macho_magics_are_recognised() {
         assert!(is_macho(&[0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1]));
         assert!(is_macho(&[0xca, 0xfe, 0xba, 0xbe]));
