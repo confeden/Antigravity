@@ -701,16 +701,32 @@ const CLOCK_SLACK: u32 = 5;
 /// can compute is not one to guess at.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn newest_refusal(paths: &[PathBuf], within: Duration) -> Option<Sighting> {
+    newest_refusal_at(paths, within, crate::utils::local_clock()?)
+}
+
+fn newest_refusal_at(
+    paths: &[PathBuf],
+    within: Duration,
+    now: crate::utils::LocalClock,
+) -> Option<Sighting> {
     // Occurrences, not lines: one line can carry more than one, and
     // `Episode.count` on the relay's side counts them the same way.
-    newest_matching(paths, within, |line| count_refusals(line.as_bytes()))
+    newest_matching(paths, within, now, |line| count_refusals(line.as_bytes()))
 }
 
 /// The newest model answer any client log carries inside `within`, and how many
 /// there are. The window's proof that the bypass works right now.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn newest_answer(paths: &[PathBuf], within: Duration) -> Option<Sighting> {
-    newest_matching(paths, within, |line| is_answer(line.as_bytes()) as usize)
+    newest_answer_at(paths, within, crate::utils::local_clock()?)
+}
+
+fn newest_answer_at(
+    paths: &[PathBuf],
+    within: Duration,
+    now: crate::utils::LocalClock,
+) -> Option<Sighting> {
+    newest_matching(paths, within, now, |line| is_answer(line.as_bytes()) as usize)
 }
 
 /// Everything the window asks of the logs, in one read of each tail.
@@ -822,6 +838,15 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
     let Some(now) = crate::utils::local_clock() else {
         return History::default();
     };
+    history_at(paths, recent, horizon, now)
+}
+
+fn history_at(
+    paths: &[PathBuf],
+    recent: Duration,
+    horizon: Duration,
+    now: crate::utils::LocalClock,
+) -> History {
     let mut out = History::default();
     let bump = |slot: &mut Option<Sighting>, ago: Duration, hits: usize| {
         *slot = Some(match *slot {
@@ -941,9 +966,9 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
 fn newest_matching(
     paths: &[PathBuf],
     within: Duration,
+    now: crate::utils::LocalClock,
     hits_in: impl Fn(&str) -> usize,
 ) -> Option<Sighting> {
-    let now = crate::utils::local_clock()?;
     let mut newest: Option<Duration> = None;
     let mut count = 0usize;
     for path in paths {
@@ -1685,12 +1710,8 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
     /// it replaced, window by window.
     #[test]
     fn one_pass_history_matches_the_single_questions() {
-        let Some(now) = crate::utils::local_clock() else {
-            return;
-        };
-        if now.second_of_day < 3600 {
-            return;
-        }
+        // All four reads must use the same second, even across a clock tick.
+        let now = clock(9, 25, 12, 0, 0);
         let stamp = |back: u32, level: char| {
             let sod = now.second_of_day - back;
             format!(
@@ -1744,13 +1765,13 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             ),
         );
         let files = [path.clone()];
-        let h = history(&files, Duration::from_secs(600), Duration::from_secs(3600));
-        assert_eq!(
-            h.refused_recent,
-            newest_refusal(&files, Duration::from_secs(600))
-        );
-        assert_eq!(h.refused, newest_refusal(&files, Duration::from_secs(3600)));
-        assert_eq!(h.answered, newest_answer(&files, Duration::from_secs(3600)));
+        let recent = Duration::from_secs(600);
+        let horizon = Duration::from_secs(3600);
+        let h = history_at(&files, recent, horizon, now);
+        assert_eq!(h.refused_recent, newest_refusal_at(&files, recent, now));
+        assert_eq!(h.refused, newest_refusal_at(&files, horizon, now));
+        assert_eq!(h.answered, newest_answer_at(&files, horizon, now));
+        assert_eq!(h.answered.unwrap().ago, Duration::from_secs(900));
         assert_eq!(h.refused_recent.map(|s| s.count), Some(2));
         assert_eq!(h.refused.map(|s| s.count), Some(3));
         assert_eq!(h.answered.map(|s| s.count), Some(1));
