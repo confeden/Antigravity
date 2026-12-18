@@ -1,6 +1,6 @@
 //! PAID discovery and launch settings for Linux applications.
 
-use crate::paid::{Device, PaidApp};
+use crate::paid::{require_paid, PaidApp};
 use crate::patch_binary::{self, RepatchOutcome};
 use std::ffi::OsString;
 use std::fs;
@@ -142,52 +142,6 @@ fn patch_backends(app: PaidApp, backends: &[PathBuf]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn require_paid() -> Result<(), String> {
-    let device = Device::load()?;
-    let license = device.check().map_err(String::from)?;
-    let _ = crate::paid::save_license_cache(&crate::paid::LicenseCache {
-        device_code: device.code,
-        checked_at: crate::gate::now_unix(),
-        eligible: license.eligible,
-        started: license.started,
-        expires_at: license.expires_at,
-        reason: license.reason,
-        device_usage: license.device_usage,
-    });
-    if !license.eligible {
-        return Err(license
-            .reason
-            .and_then(|reason| reason.user_message())
-            .unwrap_or(crate::paid::AUTHORIZATION_REQUIRED)
-            .into());
-    }
-
-    Ok(())
-}
-
-/// Non-blocking license status summary for Linux TUI rendering.
-pub(crate) fn cached_license_summary() -> String {
-    let Ok(device) = Device::load() else {
-        return if Device::exists() {
-            crate::paid::AUTHORIZATION_REQUIRED.into()
-        } else {
-            "не подключена".into()
-        };
-    };
-    match crate::paid::load_license_cache(&device.code) {
-        Some(cache) if cache.eligible => match cache.expires_at {
-            Some(until) => format!("активна до {}", crate::paid::format_moscow_expiry(until)),
-            None => "подключена".into(),
-        },
-        Some(cache) => cache
-            .reason
-            .and_then(|r| r.user_message())
-            .unwrap_or("неактивна")
-            .into(),
-        None => "ожидает проверки (Enter — обновить)".into(),
-    }
 }
 
 fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {

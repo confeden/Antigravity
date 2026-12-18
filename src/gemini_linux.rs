@@ -160,7 +160,7 @@ fn configure(route: Option<bool>, free: FreeChoice<'_>) -> io::Result<()> {
         return Err(io::Error::other(MISSING));
     }
     if route == Some(true) {
-        crate::paid_linux::require_paid().map_err(io::Error::other)?;
+        crate::paid::require_paid().map_err(io::Error::other)?;
     }
     match free {
         FreeChoice::Keep => {}
@@ -394,7 +394,7 @@ fn launch(windows: Option<(&Path, Route)>) -> Result<i32, String> {
         .map_err(|e| e.to_string())?
     {
         Some(Entry { paid: true, .. }) => {
-            crate::paid_linux::require_paid()?;
+            crate::paid::require_paid()?;
             launch_paid()
         }
         Some(entry) => {

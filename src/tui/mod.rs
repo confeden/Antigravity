@@ -116,7 +116,7 @@ enum Input {
     OwnProxy { text: String },
     CustomDns { text: String },
     PaidDirectBypass { text: String },
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     PaidPin { text: String },
     GroupKey { text: String },
 }
@@ -137,13 +137,12 @@ enum Row {
     Provider(usize),
     OwnProxyText,
     CustomDnsText,
-    #[cfg(any(windows, target_os = "linux"))]
     PaidSystemRoute,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     PaidLicenseStatus,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     PaidConnectPin,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     PaidOpenStorefront,
     #[cfg(target_os = "linux")]
     PaidLinuxDirectNet,
@@ -346,7 +345,7 @@ impl App {
         {
             t.push_str(text);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(Input::PaidPin { text: t }) = &mut self.input {
             t.push_str(text);
         }
@@ -360,7 +359,7 @@ impl App {
             | Input::CustomDns { text }
             | Input::PaidDirectBypass { text }
             | Input::GroupKey { text } => text,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Input::PaidPin { text } => text,
         };
         match k.code {
@@ -404,7 +403,7 @@ impl App {
             Some(Input::PaidDirectBypass { text }) => {
                 self.worker.send(Cmd::SetPaidDirectBypass(text.trim().to_string()))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Some(Input::PaidPin { text }) => {
                 let pin = text.trim().to_string();
                 if !pin.is_empty() {
@@ -630,7 +629,6 @@ impl App {
                     text: self.custom_dns_text(),
                 })
             }
-            #[cfg(any(windows, target_os = "linux"))]
             Row::PaidSystemRoute => {
                 if self.busy_refusal() {
                     return;
@@ -638,14 +636,14 @@ impl App {
                 let on = crate::settings::paid_system_route();
                 self.worker.send(Cmd::SetPaidSystemRoute(!on));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidLicenseStatus => {
                 if self.busy_refusal() {
                     return;
                 }
                 self.worker.send(Cmd::CheckPaidLicense);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidConnectPin => {
                 if self.busy_refusal() {
                     return;
@@ -655,7 +653,7 @@ impl App {
                     .unwrap_or_default();
                 self.input = Some(Input::PaidPin { text: prefill });
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidOpenStorefront => {
                 if self.busy_refusal() {
                     return;
@@ -861,15 +859,16 @@ impl App {
             rows.push(Row::GroupProxyPaste);
             rows.push(Row::Cap(Cap::OwnProxy));
             rows.push(Row::OwnProxyText);
-            #[cfg(any(windows, target_os = "linux"))]
             rows.push(Row::PaidSystemRoute);
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             {
                 rows.push(Row::PaidLicenseStatus);
                 rows.push(Row::PaidConnectPin);
                 rows.push(Row::PaidOpenStorefront);
+                #[cfg(target_os = "linux")]
                 rows.push(Row::PaidLinuxDirectNet);
             }
+            #[cfg(not(target_os = "macos"))]
             rows.push(Row::PaidDirectBypassText);
         }
         if crate::gui::report::ENABLED {
@@ -918,15 +917,14 @@ impl App {
             Row::OwnProxyText => {
                 "Enter — изменить адрес: логин:пароль@адрес:порт (или адрес:порт без пароля).".into()
             }
-            #[cfg(any(windows, target_os = "linux"))]
             Row::PaidSystemRoute => {
                 "Использовать системную таблицу маршрутов для PAID вместо привязки к физическому интерфейсу (split tunneling VPN / Kill Switch).".into()
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidLicenseStatus => "Enter — проверить статус и срок действия лицензии PAID.".into(),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidConnectPin => "Enter — ввести 8-значный код подключения с основного устройства или Витрины.".into(),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidOpenStorefront => "Enter — зарегистрировать устройство и открыть Витрину PAID в браузере.".into(),
             #[cfg(target_os = "linux")]
             Row::PaidLinuxDirectNet => {
@@ -1097,7 +1095,6 @@ impl App {
                     Span::styled(shown, Style::new().fg(Color::Gray)),
                 ]))
             }
-            #[cfg(any(windows, target_os = "linux"))]
             Row::PaidSystemRoute => {
                 let state = if crate::settings::paid_system_route() {
                     State::On
@@ -1107,15 +1104,15 @@ impl App {
                 switch_line_tagged(
                     "      ",
                     "Системная маршрутизация для PAID",
-                    cfg!(target_os = "linux").then_some("BETA"),
+                    cfg!(unix).then_some("BETA"),
                     &state,
                     busy,
                     width,
                 )
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidLicenseStatus => {
-                let summary = crate::paid_linux::cached_license_summary();
+                let summary = crate::paid::cached_license_summary();
                 ListItem::new(Line::from(vec![
                     Span::raw("      Лицензия PAID"),
                     Span::styled(" [BETA]", Style::new().fg(Color::Yellow)),
@@ -1123,7 +1120,7 @@ impl App {
                     Span::styled(summary, Style::new().fg(Color::Gray)),
                 ]))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidConnectPin => ListItem::new(Line::from(vec![
                 Span::styled(
                     "      > Подключить устройство по коду (8 цифр)",
@@ -1131,7 +1128,7 @@ impl App {
                 ),
                 Span::styled(" [BETA]", Style::new().fg(Color::Yellow)),
             ])),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Row::PaidOpenStorefront => ListItem::new(Line::from(vec![Span::styled(
                 "      > Открыть Витрину PAID",
                 Style::new().fg(Color::Cyan),
@@ -1397,7 +1394,7 @@ impl App {
                 text,
                 None,
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Some(Input::PaidPin { text }) => (
                 " Код подключения PAID (8 цифр) ",
                 "Введите 8-значный код подключения с основного устройства или из Витрины PAID.",

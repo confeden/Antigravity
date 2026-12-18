@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
@@ -111,10 +111,7 @@ pub fn connection_note() -> String {
             paths.push(relay_str);
         }
     }
-    #[cfg(any(windows, target_os = "linux"))]
     let hint = "\nПри раздельном туннелировании VPN можно также включить «Системная маршрутизация для PAID» в «Настройки» → «Дополнительные параметры сети».";
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let hint = "";
     format!(
         "{message} Отключите VPN или добавьте в его исключения:\n{}{hint}",
         paths.join("\n")
@@ -503,7 +500,7 @@ impl Device {
         ));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         options.mode(0o600);
         let mut file = options.open(&tmp).map_err(|err| err.to_string())?;
         let written = file.write_all(&data);
@@ -579,7 +576,7 @@ impl Device {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn read_identity(path: &Path) -> io::Result<Vec<u8>> {
         let mut file = fs::OpenOptions::new()
             .read(true)
@@ -600,7 +597,7 @@ impl Device {
         Ok(data)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     fn read_identity(path: &Path) -> io::Result<Vec<u8>> {
         fs::read(path)
     }
@@ -631,7 +628,7 @@ impl Device {
         let data = device.encode_for_disk()?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         options.mode(0o600);
         let mut file = options.open(&scratch).map_err(|err| err.to_string())?;
         let written = file.write_all(&data);
@@ -792,6 +789,54 @@ impl Device {
             return Err(DeviceError::Unreachable);
         }
         Ok(raw)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn require_paid() -> Result<(), String> {
+    let device = Device::load()?;
+    let license = device.check().map_err(String::from)?;
+    let _ = save_license_cache(&LicenseCache {
+        device_code: device.code,
+        checked_at: crate::gate::now_unix(),
+        eligible: license.eligible,
+        started: license.started,
+        expires_at: license.expires_at,
+        reason: license.reason,
+        device_usage: license.device_usage,
+    });
+    if !license.eligible {
+        return Err(license
+            .reason
+            .and_then(|reason| reason.user_message())
+            .unwrap_or(AUTHORIZATION_REQUIRED)
+            .into());
+    }
+
+    Ok(())
+}
+
+/// Non-blocking license status summary for the terminal UI.
+#[cfg(unix)]
+pub(crate) fn cached_license_summary() -> String {
+    let Ok(device) = Device::load() else {
+        return if Device::exists() {
+            AUTHORIZATION_REQUIRED.into()
+        } else {
+            "не подключена".into()
+        };
+    };
+    match load_license_cache(&device.code) {
+        Some(cache) if cache.eligible => match cache.expires_at {
+            Some(until) => format!("активна до {}", format_moscow_expiry(until)),
+            None => "подключена".into(),
+        },
+        Some(cache) => cache
+            .reason
+            .and_then(|r| r.user_message())
+            .unwrap_or("неактивна")
+            .into(),
+        None => "ожидает проверки (Enter — обновить)".into(),
     }
 }
 
@@ -3514,14 +3559,14 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
 
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn new_device_is_private_and_retains_its_identity() {
         let dir = std::env::temp_dir().join(format!("ag-paid-device-{}", next_conn_id()));
@@ -3533,6 +3578,20 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_refuses_symlinks_and_non_regular_files() {
+        let dir = std::env::temp_dir().join(format!("ag-paid-link-{}", next_conn_id()));
+        let original = dir.join("original.json");
+        let link = dir.join("paid-device.json");
+        let device = Device::load_or_create_at(&original).unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        assert!(Device::load_or_create_at(&link).is_err());
+        assert!(Device::load_from(&dir).is_err());
+        assert_eq!(Device::load_from(&original).unwrap().code, device.code);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

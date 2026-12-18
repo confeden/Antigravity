@@ -343,11 +343,11 @@ pub enum Cmd {
     SetLinuxPaidRoute(crate::paid::PaidApp, bool, Option<PathBuf>),
     #[cfg(target_os = "linux")]
     SetAllLinuxPaidRoutes(bool),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     ConnectPaidPin(String),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     CheckPaidLicense,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     OpenPaidStorefront,
     #[cfg(windows)]
     ScanWsl,
@@ -794,7 +794,7 @@ fn run_worker(
             Cmd::SetLinuxPaidRoute(app, paid, install) => {
                 ctx.busy(Some("Меняю маршрут приложения"));
                 if paid && app != crate::paid::PaidApp::GeminiDesktop {
-                    if let Err(error) = crate::paid_linux::require_paid() {
+                    if let Err(error) = crate::paid::require_paid() {
                         let message = format!("{}: {error}", app.label());
                         ctx.log(Level::Err, &message);
                         linux_error_popup(&message);
@@ -830,7 +830,7 @@ fn run_worker(
             Cmd::SetAllLinuxPaidRoutes(paid) => {
                 ctx.busy(Some(if paid { "Включаю PAID" } else { "Отключаю PAID" }));
                 if paid {
-                    if let Err(error) = crate::paid_linux::require_paid() {
+                    if let Err(error) = crate::paid::require_paid() {
                         ctx.log(Level::Err, format!("PAID: {error}"));
                         linux_error_popup(&error);
                         push_status(&mut ctx, Scan::System);
@@ -895,7 +895,7 @@ fn run_worker(
                 push_status(&mut ctx, Scan::System);
                 ctx.busy(None);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Cmd::ConnectPaidPin(raw_pin) => {
                 ctx.busy(Some("Подключение к лицензии PAID"));
                 let res = (|| -> Result<(), String> {
@@ -922,15 +922,15 @@ fn run_worker(
                 }
                 ctx.busy(None);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Cmd::CheckPaidLicense => {
                 ctx.busy(Some("Проверка лицензии PAID"));
-                match crate::paid_linux::require_paid() {
+                match crate::paid::require_paid() {
                     Ok(()) => ctx.log(
                         Level::Ok,
                         format!(
                             "Лицензия PAID: {}.",
-                            crate::paid_linux::cached_license_summary()
+                            crate::paid::cached_license_summary()
                         ),
                     ),
                     Err(error) => ctx.log(Level::Warn, format!("Лицензия PAID: {error}")),
@@ -938,7 +938,7 @@ fn run_worker(
                 push_status(&mut ctx, Scan::Settings);
                 ctx.busy(None);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Cmd::OpenPaidStorefront => {
                 ctx.busy(Some("Открываем Витрину PAID"));
                 let res = (|| -> Result<String, String> {
@@ -1087,7 +1087,7 @@ fn linux_error_popup(message: &str) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn load_or_rotate_paid_device() -> Result<crate::paid::Device, String> {
     if crate::paid::Device::exists() {
         match crate::paid::Device::load() {

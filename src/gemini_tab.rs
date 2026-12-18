@@ -233,7 +233,7 @@ fn start(msg: Open) -> Result<(fs::File, Option<Arc<FreeSession>>, TcpListener),
         .map_err(|_| NEED_ENTRY)?
         .ok_or(NEED_ENTRY)?;
     let free = if entry.paid {
-        crate::paid_linux::require_paid()?;
+        crate::paid::require_paid()?;
         None
     } else if let Some(helper) = entry.windows_free {
         Some(
