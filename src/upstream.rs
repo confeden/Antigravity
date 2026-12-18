@@ -330,7 +330,7 @@ pub fn available() -> bool {
     configured().is_some() && OWN.usable()
 }
 
-fn basic(auth: &str) -> String {
+pub(crate) fn basic(auth: &str) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let data = auth.as_bytes();
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);

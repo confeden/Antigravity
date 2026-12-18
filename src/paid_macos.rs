@@ -1,0 +1,310 @@
+//! Opt-in Antigravity CLI launch. No shell wrappers, global proxy or persistent port.
+//! The child inherits a network restriction. Only the parent opens PAID tunnels.
+use crate::paid::{self, PaidApp};
+use crate::patch_binary::{self, FileState};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::{Arc, Weak};
+use std::thread;
+use std::time::Duration;
+
+pub(crate) const LAUNCH_FLAG: &str = "--paid-launch";
+const SANDBOX: &str = "/usr/bin/sandbox-exec";
+
+pub(crate) fn launch_command(exe: &Path) -> String {
+    format!(
+        "{} {LAUNCH_FLAG} {} --",
+        crate::elevate::shell_quote(&exe.to_string_lossy()),
+        PaidApp::AntigravityCli.id()
+    )
+}
+
+pub(crate) fn run() -> i32 {
+    let mut args = std::env::args_os().skip(2).peekable();
+    if args.next().as_deref() != Some(PaidApp::AntigravityCli.id().as_ref()) {
+        eprintln!("На macOS для PAID используйте {LAUNCH_FLAG} antigravity-cli -- [аргументы agy]");
+        return 2;
+    }
+    args.next_if(|arg| arg == "--");
+    match launch(args) {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("Antigravity CLI · PAID: {error}");
+            1
+        }
+    }
+}
+
+fn agy_path() -> Result<PathBuf, String> {
+    let install = crate::ops::collect_install_rows_fast()
+        .into_iter()
+        .find(|row| row.label == PaidApp::AntigravityCli.label())
+        .and_then(|row| row.path)
+        .or_else(crate::find_agy_dir)
+        .filter(|dir| dir.is_absolute())
+        .ok_or("Не найден agy. Укажите путь к Antigravity CLI в «Интеграции».")?;
+    let exe = install
+        .join("agy")
+        .canonicalize()
+        .map_err(|e| format!("agy: {e}"))?;
+    let mut magic = [0; 4];
+    if !exe.is_file()
+        || fs::File::open(&exe)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_err()
+        || !crate::macos::is_macho(&magic)
+    {
+        return Err("Нужен нативный исполняемый файл agy для macOS.".into());
+    }
+    match patch_binary::inspect_file(&exe) {
+        FileState::Patched => Ok(exe),
+        FileState::Unreadable(error) => Err(error),
+        FileState::Unpatched => {
+            Err("Сначала примените патч Antigravity CLI в «Интеграции».".into())
+        }
+        FileState::SignatureMissing => Err("Эта версия agy не распознана.".into()),
+    }
+}
+
+fn launch(args: impl Iterator<Item = OsString>) -> Result<i32, String> {
+    if !paid::Device::exists() {
+        return Err("Подключите устройство к PAID в настройках AI Unlocker.".into());
+    }
+    if !Path::new(SANDBOX).is_file() {
+        return Err("В этой версии macOS недоступна сетевая изоляция. Запуск отменён.".into());
+    }
+    if crate::endpoint::foreign_proxy(&crate::proxy::proxy_url()).is_some() {
+        return Err(
+            "Обнаружен сторонний HTTPS-прокси. Настройки не изменены, запуск отменён.".into(),
+        );
+    }
+    let exe = agy_path()?;
+    // A cached license is for display only. Never start the CLI on a stale grant.
+    paid::require_paid()?;
+    let session =
+        Session::bind().map_err(|e| format!("Не удалось открыть локальный прокси: {e}"))?;
+    let mut command = session
+        .command(&exe, &crate::dns_forwarder::log_dir())
+        .map_err(|e| format!("Не удалось подготовить изоляцию: {e}"))?;
+    let mut child = command
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить agy в изоляции: {e}"))?;
+    session.wait(&mut child).map_err(|error| {
+        // The relay cannot continue. Do not retry the launch without the sandbox.
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        format!("Сеанс прерван: {error}")
+    })
+}
+
+struct Session {
+    listener: TcpListener,
+    url: String,
+    authorization: Arc<str>,
+}
+
+impl Session {
+    fn bind() -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let mut bytes = [0u8; 32];
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("не удалось создать пароль сеанса"))?;
+        let login = format!("agy:{}", hex::encode(bytes));
+        Ok(Self {
+            listener,
+            url: format!("http://{login}@127.0.0.1:{port}"),
+            authorization: format!("Basic {}", crate::upstream::basic(&login)).into(),
+        })
+    }
+
+    fn command(&self, exe: &Path, private_dir: &Path) -> io::Result<Command> {
+        let port = self.listener.local_addr()?.port();
+        // Only a kernel-assigned port enters the profile. Pass the canonical
+        // directory as data so quotes and parentheses in a home path are safe.
+        let profile = format!(
+            r#"(version 1)
+               (allow default)
+               (deny network*)
+               (allow network-outbound (remote tcp "localhost:{port}"))
+               (deny file-read* file-write* (subpath (param "PRIVATE_DIR")))"#
+        );
+        let mut private = OsString::from("PRIVATE_DIR=");
+        private.push(private_dir.canonicalize()?);
+        let mut command = Command::new(SANDBOX);
+        command
+            .arg("-D")
+            .arg(private)
+            .arg("-p")
+            .arg(profile)
+            .arg(exe);
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env_remove(name);
+        }
+        command.env(crate::endpoint::PROXY_ENV_VAR, &self.url);
+        Ok(command)
+    }
+
+    fn wait(self, child: &mut Child) -> io::Result<i32> {
+        // Client threads hold only weak references. Dropping the owner revokes
+        // pending handshakes and the existing PAID pump checks live tunnels.
+        let owner = Arc::new(());
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+            }
+            match self.listener.accept() {
+                Ok((client, _)) => {
+                    if Arc::weak_count(&owner) >= 64 {
+                        continue;
+                    }
+                    let authorization = self.authorization.clone();
+                    let alive = Arc::downgrade(&owner);
+                    thread::Builder::new()
+                        .name("agy-paid".into())
+                        .spawn(move || {
+                            if let Err(error) = serve(client, &authorization, alive) {
+                                if !matches!(
+                                    error.kind(),
+                                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                                ) {
+                                    eprintln!("Antigravity CLI · PAID: {error}");
+                                }
+                            }
+                        })?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn serve(mut client: TcpStream, authorization: &str, alive: Weak<()>) -> io::Result<()> {
+    client.set_read_timeout(Some(Duration::from_secs(10)))?;
+    client.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let Some(host) = crate::proxy::read_agy_connect(&mut client, authorization) else {
+        return client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    };
+    if alive.strong_count() == 0 {
+        return Ok(());
+    }
+    client.set_read_timeout(None)?;
+    // No direct exceptions, HTTP forwarding or FREE fallback on this listener.
+    if let Err(error) = paid::serve(client.try_clone()?, &host, 443, None, || {
+        alive.strong_count() != 0
+    }) {
+        crate::dns_forwarder::log_proxy(&error);
+        client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv6Addr, UdpSocket};
+    use std::time::Instant;
+
+    #[test]
+    fn terminal_command_quotes_the_app_and_forwards_argv() {
+        let exe = Path::new("/Users/O'Brien/AI Unlocker.app/Contents/MacOS/ag_unlocker");
+        let shown = launch_command(exe);
+        assert_eq!(
+            shown,
+            r#"'/Users/O'\''Brien/AI Unlocker.app/Contents/MacOS/ag_unlocker' --paid-launch antigravity-cli --"#
+        );
+    }
+
+    #[test]
+    fn session_authorization_is_unique_and_not_a_command_argument() {
+        let a = Session::bind().unwrap();
+        let b = Session::bind().unwrap();
+        assert!(a.authorization != b.authorization);
+        let cmd = a
+            .command(Path::new("/usr/bin/true"), &std::env::temp_dir())
+            .unwrap();
+        assert_eq!(cmd.get_program(), SANDBOX);
+        assert!(cmd
+            .get_args()
+            .all(|arg| !arg.to_string_lossy().contains(&a.url)));
+    }
+
+    #[test]
+    #[ignore = "requires macOS sandbox-exec and Xcode Python"]
+    fn sandbox_restricts_sockets_and_private_files_even_after_relay_loss() {
+        let private = std::env::temp_dir().join(format!("AIU (private) {}", paid::next_conn_id()));
+        fs::create_dir(&private).unwrap();
+        let identity = private.join("paid-device.json");
+        fs::write(&identity, b"fixture").unwrap();
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let session = Session::bind().unwrap();
+        let mut cmd = session
+            .command(Path::new("/usr/bin/python3"), &private)
+            .unwrap();
+        cmd.args(["-I", "-c", include_str!("../tests/macos_sandbox.py")])
+            .arg(v4.local_addr().unwrap().port().to_string())
+            .arg(v6.local_addr().unwrap().port().to_string())
+            .arg(udp.local_addr().unwrap().port().to_string())
+            .arg(&identity);
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut socket = loop {
+                match session.listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("no sandbox connection: {e}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let host = crate::proxy::read_agy_connect(&mut socket, &session.authorization);
+            assert_eq!(host.as_deref(), Some("cloudcode-pa.googleapis.com"));
+            drop(session);
+            socket.write_all(crate::proxy::RESP_ESTABLISHED).unwrap();
+        });
+        let result = crate::utils::bounded_output(&mut cmd, Duration::from_secs(20)).unwrap();
+        let unchanged = fs::read(&identity).unwrap() == b"fixture";
+        fs::remove_dir_all(&private).unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, b"isolated\n");
+        assert!(unchanged);
+        server.join().unwrap();
+    }
+}

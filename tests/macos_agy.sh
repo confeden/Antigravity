@@ -35,6 +35,14 @@ check_cli
 "$1" --patch-root "$dir" | tee "$work/patch.log"
 grep -Fxq $'PROXYVAR\t1\t0' "$work/patch.log"
 check_cli
+# The launcher's own version flag must not swallow a child argument. A
+# missing grant blocks even a real patched CLI and never creates an identity.
+if "$1" --paid-launch antigravity-cli -- --version >"$work/no-grant.log" 2>&1; then
+    echo "PAID started without enrollment" >&2
+    exit 1
+fi
+grep -q 'Подключите устройство к PAID' "$work/no-grant.log"
+test ! -e "$XDG_DATA_HOME/agunlocker/paid-device.json"
 "$1" --unpatch-root "$dir" | tee "$work/restore.log"
 grep -Fxq 'DONE' "$work/restore.log"
 grep -Eq '^FILES[[:space:]]+[1-9]' "$work/restore.log"

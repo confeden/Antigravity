@@ -67,3 +67,8 @@ jobs:
         run: |
           cargo test --locked --quiet --bin ag_unlocker -- \
             --ignored --exact macos::tests::launch_agent_installs_restarts_and_unloads
+      - name: Check PAID socket isolation and proxy loss
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked --quiet --bin ag_unlocker -- --ignored --exact \
+            paid_macos::tests::sandbox_restricts_sockets_and_private_files_even_after_relay_loss

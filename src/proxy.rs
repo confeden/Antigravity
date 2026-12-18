@@ -1210,6 +1210,14 @@ fn read_connect(sock: &mut TcpStream) -> Request {
 }
 
 fn read_request(sock: &mut impl Read, paid: bool) -> Request {
+    read_request_checked(sock, paid, |_| true)
+}
+
+fn read_request_checked(
+    sock: &mut impl Read,
+    paid: bool,
+    accept_head: impl FnOnce(&str) -> bool,
+) -> Request {
     let limit = 8 * 1024;
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
@@ -1230,6 +1238,9 @@ fn read_request(sock: &mut impl Read, paid: bool) -> Request {
         }
     }
     let head = String::from_utf8_lossy(&head);
+    if !accept_head(&head) {
+        return Request::Malformed;
+    }
     if let Some((host, port)) = parse_connect(&head) {
         return Request::Connect(host, port);
     }
@@ -1239,6 +1250,27 @@ fn read_request(sock: &mut impl Read, paid: bool) -> Request {
         }
     }
     Request::Malformed
+}
+
+/// One private agy session. Check credentials locally before opening a gateway
+/// connection. Neither the client's headers nor its proxy password go upstream.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn read_agy_connect(sock: &mut impl Read, expected: &str) -> Option<String> {
+    let request = read_request_checked(sock, false, |head| {
+        let mut auth = head.lines().skip(1).filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("Proxy-Authorization").then(|| value.trim())
+        });
+        auth.next().is_some_and(|value| {
+            !expected.is_empty() && crate::group_key::ct_eq(value.as_bytes(), expected.as_bytes())
+        }) && auth.next().is_none()
+    });
+    match request {
+        Request::Connect(host, 443) if is_gate_host(&host) || is_antigravity_support_host(&host) => {
+            Some(host)
+        }
+        _ => None,
+    }
 }
 
 /// What arrived on a freshly accepted socket.
@@ -3489,6 +3521,30 @@ mod tests {
             "tunnel survived {} s idle and still carried a request",
             IDLE.as_secs()
         );
+    }
+
+    #[test]
+    fn agy_session_checks_credentials_port_and_destination_before_forwarding() {
+        let auth = "Basic fixture";
+        let check = |line: &str, headers: &str| {
+            let input = format!("{line} HTTP/1.1\r\n{headers}\r\n\r\nnext");
+            let mut reader = input.as_bytes();
+            let host = read_agy_connect(&mut reader, auth);
+            assert_eq!(reader, b"next");
+            host
+        };
+        let header = "proxy-authorization: Basic fixture";
+        let connect = "CONNECT cloudcode-pa.googleapis.com:443";
+        assert_eq!(check(connect, header).as_deref(), Some("cloudcode-pa.googleapis.com"));
+        assert!(check("CONNECT oauth2.googleapis.com:443", header).is_some());
+        assert!(check(connect, "").is_none());
+        assert!(check(connect, "Proxy-Authorization: Basic other").is_none());
+        assert!(check(connect, &format!("{header}\r\n{header}")).is_none());
+        assert!(check("GET http://www.googleapis.com/", header).is_none());
+        assert!(check("CONNECT accounts.google.com:80", header).is_none());
+        assert!(check("CONNECT cloudcode-pa.googleapis.com.example.org:443", header).is_none());
+        assert!(check("CONNECT 127.0.0.1:443", header).is_none());
+        assert!(check("CONNECT [::1]:443", header).is_none());
     }
 
     #[test]

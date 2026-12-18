@@ -5,7 +5,6 @@
 
 mod icon;
 mod main_view;
-#[cfg(any(windows, target_os = "linux"))]
 mod paid_activation;
 pub(crate) mod renderer;
 pub(crate) mod report;
@@ -46,7 +45,6 @@ enum Screen {
 
 pub struct App {
     screen: Screen,
-    #[cfg(any(windows, target_os = "linux"))]
     paid_activation: paid_activation::PaidActivation,
     #[cfg(debug_assertions)]
     store_test: Option<store_test::Activation>,
@@ -152,7 +150,6 @@ impl App {
             screen: Screen::Main,
             #[cfg(debug_assertions)]
             store_test: store_test::Activation::from_env(),
-            #[cfg(any(windows, target_os = "linux"))]
             paid_activation: paid_activation::PaidActivation::new(),
             update: None,
             update_watcher,
@@ -199,7 +196,6 @@ impl App {
         if self.startup.applying() || self.main_view.web.busy() {
             return true;
         }
-        #[cfg(any(windows, target_os = "linux"))]
         if self.paid_activation.busy() {
             return true;
         }
@@ -350,7 +346,6 @@ impl eframe::App for App {
             Screen::Main => {
                 #[cfg(windows)]
                 self.startup.tick();
-                #[cfg(any(windows, target_os = "linux"))]
                 {
                     self.paid_activation.tick(ui.ctx());
                     for line in self.paid_activation.take_logs() {

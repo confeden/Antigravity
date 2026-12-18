@@ -1422,6 +1422,7 @@ pub fn run() -> Result<(), String> {
             log_proxy(&format!("not started: {}", e));
         }
     });
+    #[cfg(not(target_os = "macos"))]
     thread::spawn(|| {
         if let Err(e) = proxy::run_paid() {
             log_proxy(&format!("paid proxy not started: {}", e));
@@ -1452,6 +1453,8 @@ pub fn run_proxy_service() -> Result<(), String> {
     crate::dns_route::start();
     thread::spawn(watch_client_logs);
     spawn_proxy_env_maintainer();
+    // macOS agy owns a separate authenticated listener for each launch.
+    #[cfg(not(target_os = "macos"))]
     thread::spawn(|| {
         if let Err(e) = proxy::run_paid() {
             log_proxy(&format!("paid proxy not started: {}", e));

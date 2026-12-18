@@ -893,7 +893,6 @@ mod tests {
             assert!(note.lines().any(|line| {
                 line == crate::background::installed_exe().to_string_lossy().as_ref()
             }));
-            #[cfg(any(windows, target_os = "linux"))]
             assert!(note.contains("Системная маршрутизация для PAID"));
             assert!(activation.take_logs().is_empty());
         }

@@ -61,6 +61,8 @@ mod paid_linux;
 mod paid_linux_entries;
 #[cfg(target_os = "linux")]
 mod paid_linux_sandbox;
+#[cfg(target_os = "macos")]
+mod paid_macos;
 #[cfg(windows)]
 mod paid_firewall;
 #[cfg(windows)]
@@ -699,6 +701,11 @@ fn main() {
     #[cfg(target_os = "linux")]
     if env::args_os().nth(1).is_some_and(|arg| arg == paid_linux::LAUNCH_FLAG) {
         std::process::exit(paid_linux::run());
+    }
+    // Forward even --version and --help to agy before handling our own flags.
+    #[cfg(target_os = "macos")]
+    if env::args_os().nth(1).is_some_and(|arg| arg == paid_macos::LAUNCH_FLAG) {
+        std::process::exit(paid_macos::run());
     }
     #[cfg(debug_assertions)]
     if env::args_os().nth(1).is_some_and(|arg| arg == "--check-paid-gateways") {

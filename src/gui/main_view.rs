@@ -152,7 +152,6 @@ impl ViewState {
 pub fn view(app: &mut App, ui: &mut egui::Ui) {
     #[cfg(windows)]
     app.main_view.web.poll();
-    #[cfg(any(windows, target_os = "linux"))]
     if app.main_view.page != Page::Overview {
         app.paid_activation.dismiss_device_popup();
     }
@@ -739,7 +738,6 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
     let group = app.status.as_ref().map(|status| status.group_proxy.clone());
     let saved = proxy_configured(app, Cap::GroupProxy);
     let free_rejected = saved && matches!(group.as_ref(), Some(State::Partial(_)));
-    #[cfg(any(windows, target_os = "linux"))]
     let found_paid: Vec<crate::paid::PaidApp> = app
         .status
         .as_ref()
@@ -760,7 +758,6 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
         .stroke(egui::Stroke::new(1.0, colors.line))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            #[cfg(any(windows, target_os = "linux"))]
             {
                 let total_w = ui.available_width();
                 let gap = 16.0;
@@ -813,10 +810,6 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                     egui::Stroke::new(1.0, colors.line),
                 );
             }
-            #[cfg(not(any(windows, target_os = "linux")))]
-            let _ = paid;
-            #[cfg(not(any(windows, target_os = "linux")))]
-            free_license_block(app, ui, saved, group.as_ref());
 
             if !saved || free_rejected {
                 let free_status_checked =
@@ -1060,7 +1053,6 @@ fn get_free_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     widgets::green_compact_accent(ui, "Получить FREE", enabled)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn paid_license_block(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -1078,6 +1070,15 @@ fn paid_license_block(
     ui.add_space(3.0);
     #[cfg(windows)]
     app.paid_activation.view_compact(ui, found_paid, &mut app.main_view.web);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = found_paid;
+        ui.horizontal_wrapped(|ui| {
+            app.paid_activation.view_storefront(ui);
+            widgets::beta_badge(ui);
+        });
+        widgets::hint(ui, "На Mac через PAID можно запускать Antigravity CLI. Команда — в «Интеграции».");
+    }
     #[cfg(target_os = "linux")]
     {
         let idle = !app.is_busy() && !app.paid_activation.busy();
@@ -1120,7 +1121,6 @@ fn paid_license_block(
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn paid_status_line(
     app: &App,
     colors: &theme::Palette,
@@ -1155,7 +1155,7 @@ fn paid_status_line(
     } else if app.paid_activation.eligible() {
         #[cfg(windows)]
         let status = "Лицензия PAID выдана, не включена";
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         let status = "Лицензия PAID подключена";
         let msg = if let Some(until) = app.paid_activation.expires_at() {
             format!(
@@ -1637,10 +1637,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     };
     #[cfg(not(windows))]
     let (paid_active, paid_protected) = (false, false);
-    #[cfg(any(windows, target_os = "linux"))]
     let paid_eligible = app.paid_activation.eligible();
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let paid_eligible = false;
     #[cfg(windows)]
     let paid_busy = app.paid_activation.busy();
     #[cfg(not(windows))]
@@ -1652,7 +1649,21 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         .stroke(egui::Stroke::new(1.0, colors.line))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if paid_protected {
+            if cfg!(target_os = "macos") {
+                widgets::hint(ui, "PAID включается только для отдельного запуска agy из Терминала. Обычный запуск остаётся без изменений.");
+                #[cfg(target_os = "macos")]
+                ui.horizontal_wrapped(|ui| {
+                    if let Ok(exe) = std::env::current_exe() {
+                        if ui.button("Скопировать команду PAID для agy").clicked() {
+                            ui.ctx().copy_text(crate::paid_macos::launch_command(&exe));
+                        }
+                    }
+                    widgets::beta_badge(ui);
+                    if !paid_eligible {
+                        widgets::hint(ui, "Подключите PAID на вкладке «Обзор» или в «Настройках».");
+                    }
+                });
+            } else if paid_protected {
                 ui.colored_label(
                     colors.ok,
                     "Для выбранных приложений настроена защита PAID.",
@@ -2233,7 +2244,6 @@ fn advanced_network(app: &mut App, ui: &mut egui::Ui) {
     if let Some(facts) = facts.as_ref().filter(|f| !f.relay_uses_vpn) {
         vpn_exclusion_button(app, ui, facts);
     }
-    #[cfg(any(windows, target_os = "linux"))]
     {
         ui.separator();
         let hint = if cfg!(windows) {
@@ -2255,7 +2265,7 @@ fn advanced_network(app: &mut App, ui: &mut egui::Ui) {
                         "Системная маршрутизация для PAID",
                         hint,
                     );
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     widgets::beta_badge(ui);
                 });
                 ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
@@ -2604,7 +2614,6 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
     update_settings_section(app, ui);
     ui.add_space(4.0);
     ui.separator();
-    #[cfg(any(windows, target_os = "linux"))]
     {
         let color = theme::palette(ui);
         section_title(ui, "Подключить устройство к действующей лицензии");
@@ -2624,9 +2633,12 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
     custom_dns_field(app, ui);
     ui.add_space(4.0);
     ui.separator();
-    paid_network_settings(app, ui);
-    ui.add_space(4.0);
-    ui.separator();
+    #[cfg(not(target_os = "macos"))]
+    {
+        paid_network_settings(app, ui);
+        ui.add_space(4.0);
+        ui.separator();
+    }
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Дополнительные параметры сети")
         .default_open(dev_open())
@@ -3068,7 +3080,6 @@ fn log_keys(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn progress_message(app: &App) -> Option<&str> {
-    #[cfg(any(windows, target_os = "linux"))]
     if let Some(message) = app.paid_activation.progress_message() {
         return Some(message);
     }
@@ -3702,7 +3713,6 @@ mod panel_tests {
         };
         let mut app = App {
             screen: super::super::Screen::Main,
-            #[cfg(any(windows, target_os = "linux"))]
             paid_activation: super::super::paid_activation::PaidActivation::default(),
             #[cfg(debug_assertions)]
             store_test: None,
