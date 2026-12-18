@@ -649,8 +649,7 @@ fn is_windows_desktop_image(target: &Path) -> bool {
 /// touched; only the IDE's `out/main.js` is.
 fn targets(inst: &Path) -> Vec<PathBuf> {
     let mut list = patch_binary::binary_targets(inst);
-    let ide_js = inst
-        .join("resources")
+    let ide_js = crate::resources_dir(inst)
         .join("app")
         .join("out")
         .join("main.js");
@@ -789,17 +788,19 @@ mod tests {
     /// on the second poll, never the first.
     #[test]
     fn a_reverted_binary_in_an_install_is_repatched_after_settling() {
-        let inst = std::env::temp_dir().join("ag_watchdog_wiring");
+        let inst = std::env::temp_dir().join(format!("ag_watchdog_wiring_{}", std::process::id()));
         fs::create_dir_all(&inst).expect("temp inst");
-        let agy = inst.join("agy.exe");
+        let agy = inst.join(if cfg!(windows) { "agy.exe" } else { "agy" });
         // Stand-in for a Language Server an update reverted to the gated name.
         fs::write(&agy, b"header..ineligible..tail").unwrap();
 
-        // `binary_targets` finds it.
+        // Unix discovery resolves symlinks, including macOS /var -> /private/var.
+        #[cfg(unix)]
+        let agy = agy.canonicalize().unwrap();
         let found = targets(&inst);
         assert!(
             found.contains(&agy),
-            "agy.exe must be a target: {:?}",
+            "agy must be a target: {:?}",
             found
         );
 
@@ -826,6 +827,27 @@ mod tests {
         assert_eq!(st.handled, before);
 
         fs::remove_dir_all(&inst).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ide_watcher_and_restore_use_the_bundle_resources_spelling() {
+        let root = std::env::temp_dir().join(format!("ag-ide-{}", crate::paid::next_conn_id()));
+        let inst = root.join("Antigravity IDE.app/Contents");
+        let app = inst.join("Resources/app");
+        let main = app.join("out/main.js");
+        let ext = app.join("extensions/antigravity/dist/extension.js");
+        fs::create_dir_all(main.parent().unwrap()).unwrap();
+        fs::create_dir_all(ext.parent().unwrap()).unwrap();
+        fs::write(&main, "// fixture").unwrap();
+        fs::write(&ext, "/*[AG_EXT_PATCHED]*/").unwrap();
+        // Check the spelling even on case-insensitive APFS.
+        assert!(targets(&inst).contains(&main));
+        assert!(patch_ide::patch_extension_js(&inst).unwrap());
+        let restored = patch_ide::unpatch_ide_js(&inst);
+        assert_eq!(restored.len(), 2);
+        assert!(restored.iter().all(|(_, result)| result.is_ok()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A binary whose signature is gone is left exactly as the update left it,

@@ -2101,11 +2101,7 @@ fn defer_for_updater(dirs: &[PathBuf]) -> Option<RepatchOutcome> {
 /// `language_server*` file - whatever the exact suffix, the signature scan then
 /// decides whether it is really a target.
 pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
-    // A macOS bundle spells it `Contents/Resources`.
-    #[cfg(target_os = "macos")]
-    let resources = crate::macos::resources_dir(inst);
-    #[cfg(not(target_os = "macos"))]
-    let resources = inst.join("resources");
+    let resources = crate::resources_dir(inst);
     let resources_bin = resources.join("bin");
     let ext_bin = resources
         .join("app")

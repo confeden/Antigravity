@@ -95,6 +95,14 @@ use patch_ide::{is_new_desktop_architecture, patch_desktop, patch_extension_js, 
 
 pub(crate) const APP_NAME: &str = "AI Unlocker";
 
+#[cfg(target_os = "macos")]
+use macos::resources_dir;
+
+#[cfg(not(target_os = "macos"))]
+fn resources_dir(install: &Path) -> PathBuf {
+    install.join("resources")
+}
+
 pub fn clean_input_path(input: &str) -> String {
     let mut s = input.trim();
     if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
@@ -134,10 +142,7 @@ fn is_install_root(path: &Path) -> bool {
         return false;
     }
 
-    #[cfg(target_os = "macos")]
-    let resources = macos::resources_dir(path);
-    #[cfg(not(target_os = "macos"))]
-    let resources = path.join("resources");
+    let resources = resources_dir(path);
     if resources.exists() && resources.is_dir() {
         if resources.join("app.asar").exists()
             || resources.join("app").exists()
@@ -474,10 +479,7 @@ pub fn process_install(install: &Path) -> Result<InstallOutcome, String> {
     let bin_summary = patch_all_binaries(install);
     let mut warnings: Vec<String> = Vec::new();
 
-    #[cfg(target_os = "macos")]
-    let resources = macos::resources_dir(install);
-    #[cfg(not(target_os = "macos"))]
-    let resources = install.join("resources");
+    let resources = resources_dir(install);
     let app_dir = resources.join("app");
     let app_asar = resources.join("app.asar");
 
