@@ -61,6 +61,7 @@ const ROUTE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const ROUTER_GRACE: Duration = Duration::from_millis(400);
 const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
 const ISP_DIRECT_FAIL_LIMIT: usize = 3;
+const SYSTEM_FAIL_LIMIT_PER_PATH: usize = 2;
 const SYSTEM_FALLBACK_TTL: Duration = Duration::from_secs(600);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
@@ -2231,13 +2232,14 @@ fn execute_gateway_hops_tracked<T>(
     attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
     status_of: impl Fn(&T) -> u16,
 ) -> Result<(usize, T, Vec<String>), String> {
-    execute_gateway_hops_with_limit(hops, reply_timeout, None, attempt, status_of)
+    execute_gateway_hops_with_limit(hops, reply_timeout, None, None, attempt, status_of)
 }
 
 fn execute_gateway_hops_with_limit<T>(
     hops: &[RouteHop],
     reply_timeout: Duration,
     max_direct_failures: Option<usize>,
+    max_relay_failures: Option<usize>,
     mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
     status_of: impl Fn(&T) -> u16,
 ) -> Result<(usize, T, Vec<String>), String> {
@@ -2249,6 +2251,7 @@ fn execute_gateway_hops_with_limit<T>(
     let mut skipped_nodes: Vec<String> = Vec::new();
     let mut bad_upstream_count: usize = 0;
     let mut direct_failures: usize = 0;
+    let mut relay_failures: usize = 0;
     let mut record_degraded = |host: &str| {
         if !degraded_hosts.iter().any(|h| h == host) {
             degraded_hosts.push(host.to_string());
@@ -2261,6 +2264,9 @@ fn execute_gateway_hops_with_limit<T>(
             continue;
         }
         if !hop.via_relay && max_direct_failures.is_some_and(|limit| direct_failures >= limit) {
+            continue;
+        }
+        if hop.via_relay && max_relay_failures.is_some_and(|limit| relay_failures >= limit) {
             continue;
         }
         if let Some(fs) = failover_started {
@@ -2302,7 +2308,9 @@ fn execute_gateway_hops_with_limit<T>(
                 _ => return Ok((idx, reply, degraded_hosts)),
             },
             Err(error) => {
-                if !hop.via_relay {
+                if hop.via_relay {
+                    relay_failures += 1;
+                } else {
                     direct_failures += 1;
                     record_degraded(&hop.tls_sni);
                 }
@@ -2378,26 +2386,14 @@ fn execute_isp_then_system_plan<T>(
         attempt: &mut impl FnMut(&RouteHop, Duration, u32) -> io::Result<T>,
         status_of: &impl Fn(&T) -> u16,
     ) -> Result<(usize, T, Vec<String>), String> {
-        let mut system_failures = 0usize;
+        // A blocked direct path says nothing about relay reachability (and vice versa).
+        // Bound each path independently, including when a pinned relay comes first.
         execute_gateway_hops_with_limit(
             sys_hops,
             reply_timeout,
-            None,
-            |hop, hop_timeout| {
-                if system_failures >= 2 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "system route unreachable",
-                    ));
-                }
-                match attempt(hop, hop_timeout, 0) {
-                    Ok(v) => Ok(v),
-                    Err(err) => {
-                        system_failures += 1;
-                        Err(err)
-                    }
-                }
-            },
+            Some(SYSTEM_FAIL_LIMIT_PER_PATH),
+            Some(SYSTEM_FAIL_LIMIT_PER_PATH),
+            |hop, hop_timeout| attempt(hop, hop_timeout, 0),
             status_of,
         )
     }
@@ -2413,6 +2409,7 @@ fn execute_isp_then_system_plan<T>(
                 hops,
                 reply_timeout,
                 Some(ISP_DIRECT_FAIL_LIMIT),
+                None,
                 |hop, hop_timeout| attempt(hop, hop_timeout, isp),
                 &status_of,
             ) {
@@ -4527,7 +4524,7 @@ mod tests {
         assert!(used_fb2);
         assert_eq!(calls2.last().unwrap().1, 0);
 
-        // Case 3: SystemOnly goes straight to if_index=0 and caps dead system route after 2 failures.
+        // Case 3: SystemOnly caps dead direct nodes but still tries the relay.
         let mut calls3 = Vec::new();
         let err = execute_isp_then_system_plan(
             PaidConnectPlan::SystemOnly,
@@ -4541,7 +4538,38 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err.is_empty());
-        assert_eq!(calls3.len(), 2);
+        assert_eq!(calls3.len(), 3);
+        assert_eq!(calls3[2].0, hops[5].label());
         assert!(calls3.iter().all(|(_, if_idx)| *if_idx == 0));
+    }
+
+    #[test]
+    fn system_route_falls_back_between_direct_and_relay_after_timeouts() {
+        let direct = RouteHop::direct("eu1-aiu.nova-app.eu", 443);
+        let relay = RouteHop::relay_via("ru1.relay-aiu.nova-app.eu", "eu1-aiu.nova-app.eu", 443);
+        for (blocked, reachable) in [(&direct, &relay), (&relay, &direct)] {
+            let hops = [blocked.clone(), blocked.clone(), blocked.clone(), reachable.clone()];
+            let mut attempts = Vec::new();
+            let (idx, _, degraded, fallback) = execute_isp_then_system_plan(
+                PaidConnectPlan::SystemOnly,
+                &hops,
+                Duration::from_secs(5),
+                |hop, _, if_idx| {
+                    assert_eq!(if_idx, 0);
+                    attempts.push(hop.via_relay);
+                    if hop.via_relay == blocked.via_relay {
+                        Err(io::Error::from(io::ErrorKind::TimedOut))
+                    } else {
+                        Ok(200u16)
+                    }
+                },
+                |&s| s,
+            )
+            .unwrap();
+            assert_eq!(idx, 3);
+            assert_eq!(attempts, [blocked.via_relay, blocked.via_relay, reachable.via_relay]);
+            assert_eq!(degraded.is_empty(), blocked.via_relay);
+            assert!(!fallback);
+        }
     }
 }
