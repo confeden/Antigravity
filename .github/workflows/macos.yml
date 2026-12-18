@@ -1,0 +1,61 @@
+name: macOS
+
+on:
+  push:
+    branches: [main, codex/macos-ci]
+    paths: &inputs
+      - .github/workflows/macos.yml
+      - .cargo/**
+      - Cargo.*
+      - build.rs
+      - build_rust.py
+      - src/**
+      - assets/**
+      - macos/**
+      - tests/macos*
+      - tariffs.json
+  pull_request:
+    paths: *inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.runner }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check native environment
+        run: |
+          sw_vers
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc -vV
+      - name: Build from public sources
+        run: cargo build --locked --quiet --bin ag_unlocker
+      - name: Install Universal 2 and upgrade to the native build
+        run: bash tests/macos_install.sh target/debug/ag_unlocker
+      - name: Run Rust tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --quiet --all-targets -- --test-threads=1
