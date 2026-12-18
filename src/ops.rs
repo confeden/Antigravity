@@ -1328,7 +1328,7 @@ fn settings_only_status(ctx: &Ctx, prev: Status) -> Status {
 }
 
 impl Status {
-    /// The four switches that are nothing but a field of `settings.json`, plus
+    /// The switches that are nothing but a field of `settings.json`, plus
     /// the provider list they order. Written once so `read_status` and
     /// `settings_only_status` cannot drift apart — the bug that would produce is
     /// a switch that answers differently depending on which path drew it.
@@ -1357,6 +1357,8 @@ impl Status {
             };
         }
         self.custom_dns_text = s.custom_dns.clone();
+        self.paid_linux_direct_net = s.paid_linux_direct_net;
+        self.paid_direct_bypass.clone_from(&s.paid_direct_bypass);
         self.dns_rotation = if s.rotate_providers {
             State::On
         } else {
@@ -1505,8 +1507,8 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         own_proxy,
         own_proxy_text,
         custom_dns_text: ctx.settings.custom_dns.clone(),
-        paid_linux_direct_net: ctx.settings.paid_linux_direct_net,
-        paid_direct_bypass: ctx.settings.paid_direct_bypass.clone(),
+        paid_linux_direct_net: false,
+        paid_direct_bypass: String::new(),
         group_proxy: State::Off,
         own_proxy_configured: false,
         group_proxy_configured: false,
@@ -3314,6 +3316,21 @@ mod tests {
             settings,
             system
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_refresh_tracks_both_directions_of_linux_paid_direct_net() {
+        let mut settings = Settings::default();
+        settings.paid_linux_direct_net = true;
+        settings.paid_direct_bypass = "203.0.113.10:22".into();
+        let on = blank_status().with_settings_switches(&settings);
+        assert!(on.paid_linux_direct_net);
+        assert_eq!(on.paid_direct_bypass, settings.paid_direct_bypass);
+
+        let off = on.with_settings_switches(&Settings::default());
+        assert!(!off.paid_linux_direct_net);
+        assert!(off.paid_direct_bypass.is_empty());
     }
 
     #[cfg(target_os = "linux")]
