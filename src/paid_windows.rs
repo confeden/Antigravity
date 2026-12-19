@@ -2108,9 +2108,13 @@ fn build_elevated_worker_script(exe: &Path, args: &str) -> String {
 }
 
 pub fn transition_apps(desired: &[PaidApp]) -> Result<(), String> {
+    transition_apps_with_report(desired).map(|_| ())
+}
+
+pub fn transition_apps_with_report(desired: &[PaidApp]) -> Result<Option<String>, String> {
     let normalized = normalize_apps(desired);
     if crate::utils::is_admin() || !needs_admin_for(&normalized) {
-        return apply_apps(&normalized);
+        return apply_apps_with_report(&normalized);
     }
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let arg = if normalized.is_empty() {
@@ -2139,7 +2143,9 @@ pub fn transition_apps(desired: &[PaidApp]) -> Result<(), String> {
     let _ = fs::remove_file(&err_path);
     let output = output.ok_or("Windows не ответила при настройке режима PAID")?;
     if output.status.success() {
-        return Ok(());
+        return Ok(worker_err
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()));
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.code() == Some(1223) || stderr.contains("AIU_UAC_CANCELLED") {
@@ -2248,6 +2254,24 @@ fn current_claude_deployments() -> Vec<String> {
     items
 }
 
+fn chatgpt_deployments_covered(
+    recorded_deployments: &[String],
+    verified_families: &std::collections::HashSet<String>,
+    package_families_and_deployments: &[(&str, String)],
+    daemon_deployments: &[String],
+) -> bool {
+    let daemon_ok = daemon_deployments
+        .iter()
+        .all(|dep| recorded_deployments.iter().any(|rec| rec == dep));
+    if !daemon_ok {
+        return false;
+    }
+    package_families_and_deployments.iter().all(|(family, dep)| {
+        verified_families.contains(&family.to_ascii_lowercase())
+            || recorded_deployments.iter().any(|rec| rec == dep)
+    })
+}
+
 impl PolicyState {
     fn current() -> Option<Self> {
         serde_json::from_str(&fs::read_to_string(policy_file()).ok()?).ok()
@@ -2332,14 +2356,24 @@ impl PolicyState {
     }
 
     fn verified_chatgpt_packages(&self) -> Result<Vec<chatgpt_desktop::Package>, String> {
-        crate::paid_firewall::verify_receipt(&self.chatgpt_receipt)?;
+        let verified_families =
+            crate::paid_firewall::verify_receipt_families(&self.chatgpt_receipt)?;
         let packages = chatgpt_desktop::packages()?;
         let daemon = chatgpt_desktop::daemon_programs()?;
-        let deployments = packages
+        let pkg_entries: Vec<(&str, String)> = packages
             .iter()
-            .map(|pkg| pkg.deployment())
-            .chain(daemon.iter().map(|path| chatgpt_desktop::daemon_deployment(path)));
-        if !self.chatgpt_packages.iter().cloned().eq(deployments) {
+            .map(|pkg| (pkg.family.as_str(), pkg.deployment()))
+            .collect();
+        let daemon_entries: Vec<String> = daemon
+            .iter()
+            .map(|path| chatgpt_desktop::daemon_deployment(path))
+            .collect();
+        if !chatgpt_deployments_covered(
+            &self.chatgpt_packages,
+            &verified_families,
+            &pkg_entries,
+            &daemon_entries,
+        ) {
             return Err("Пакеты ChatGPT изменились. Обновите защиту PAID перед запуском.".into());
         }
         Ok(packages)
@@ -2465,10 +2499,58 @@ struct StrictTargets {
     hub: Option<crate::paid_ide_hub::Hub>,
 }
 
+enum ApplyError {
+    ChatGpt(String),
+    Other(String),
+}
+
+impl ApplyError {
+    fn into_string(self) -> String {
+        match self {
+            Self::ChatGpt(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+fn apply_with_chatgpt_fallback<F>(desired: &[PaidApp], mut apply: F) -> Result<Option<String>, String>
+where
+    F: FnMut(&[PaidApp]) -> Result<(), ApplyError>,
+{
+    match apply(desired) {
+        Ok(()) => Ok(None),
+        Err(ApplyError::Other(err)) => Err(err),
+        Err(ApplyError::ChatGpt(reason)) => {
+            let without_chatgpt: Vec<PaidApp> = desired
+                .iter()
+                .copied()
+                .filter(|&app| app != PaidApp::ChatGptDesktop)
+                .collect();
+            if !desired.contains(&PaidApp::ChatGptDesktop) || without_chatgpt.is_empty() {
+                return Err(reason);
+            }
+            let log_msg = format!(
+                "ChatGPT Desktop не включён в режим PAID ({reason}); включаю PAID для остальных приложений."
+            );
+            crate::dns_forwarder::log_proxy(&log_msg);
+            crate::portable_log::write("paid", &log_msg);
+            apply(&without_chatgpt).map_err(ApplyError::into_string)?;
+            Ok(Some(format!(
+                "ChatGPT Desktop не включён в режим PAID: {reason}"
+            )))
+        }
+    }
+}
+
 impl StrictTargets {
     fn find(apps: &[PaidApp]) -> Result<Self, String> {
+        Self::find_classified(apps).map_err(ApplyError::into_string)
+    }
+
+    fn find_classified(apps: &[PaidApp]) -> Result<Self, ApplyError> {
         if apps.iter().any(|app| app.is_browser()) {
-            return Err("Для браузеров подключите расширение AI Unlocker.".into());
+            return Err(ApplyError::Other(
+                "Для браузеров подключите расширение AI Unlocker.".into(),
+            ));
         }
         let mut targets = Self {
             programs: Vec::new(),
@@ -2484,30 +2566,34 @@ impl StrictTargets {
         };
 
         if apps.contains(&PaidApp::AntigravityIde) {
-            targets.ides = installations();
-            if targets.ides.is_empty() {
-                return Err("Поддерживаемая Antigravity IDE не найдена".into());
-            }
-            let settings = crate::paid_ide_hub::settings_path()?;
-            let mut listeners = Vec::new();
-            for ide in &targets.ides {
-                let root = ide.exe.parent().ok_or("Не найден каталог Antigravity IDE")?;
-                if crate::endpoint::ide_settings_path(root).as_deref() != Some(settings.as_path()) {
-                    return Err("Защита PAID поддерживает стандартный профиль Antigravity IDE".into());
+            (|| -> Result<(), String> {
+                targets.ides = installations();
+                if targets.ides.is_empty() {
+                    return Err("Поддерживаемая Antigravity IDE не найдена".into());
                 }
-                collect_programs(root, &mut targets.ide_programs).map_err(|error| error.to_string())?;
-                listeners.push(ide.exe.clone());
-            }
-            let home = std::env::var_os("USERPROFILE").ok_or("Не найден профиль Windows")?;
-            let agy = PathBuf::from(home).join(r".gemini\bin\agy.exe");
-            if !agy.is_file() {
-                return Err("Antigravity IDE ещё не установила backend agy.exe. Откройте IDE один раз и закройте её.".into());
-            }
-            listeners.push(agy.clone());
-            targets.ide_programs.push(agy);
-            targets.loopback_programs.extend(targets.ide_programs.iter().cloned());
-            targets.programs.extend(targets.ide_programs.iter().cloned());
-            targets.hub = Some(crate::paid_ide_hub::Hub::find(settings, listeners)?);
+                let settings = crate::paid_ide_hub::settings_path()?;
+                let mut listeners = Vec::new();
+                for ide in &targets.ides {
+                    let root = ide.exe.parent().ok_or("Не найден каталог Antigravity IDE")?;
+                    if crate::endpoint::ide_settings_path(root).as_deref() != Some(settings.as_path()) {
+                        return Err("Защита PAID поддерживает стандартный профиль Antigravity IDE".into());
+                    }
+                    collect_programs(root, &mut targets.ide_programs).map_err(|error| error.to_string())?;
+                    listeners.push(ide.exe.clone());
+                }
+                let home = std::env::var_os("USERPROFILE").ok_or("Не найден профиль Windows")?;
+                let agy = PathBuf::from(home).join(r".gemini\bin\agy.exe");
+                if !agy.is_file() {
+                    return Err("Antigravity IDE ещё не установила backend agy.exe. Откройте IDE один раз и закройте её.".into());
+                }
+                listeners.push(agy.clone());
+                targets.ide_programs.push(agy);
+                targets.loopback_programs.extend(targets.ide_programs.iter().cloned());
+                targets.programs.extend(targets.ide_programs.iter().cloned());
+                targets.hub = Some(crate::paid_ide_hub::Hub::find(settings, listeners)?);
+                Ok(())
+            })()
+            .map_err(ApplyError::Other)?;
         }
 
         if apps.iter().any(|app| matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityCli | PaidApp::AntigravityVscode)) {
@@ -2523,7 +2609,9 @@ impl StrictTargets {
                 }
                 let programs = antigravity_paid_programs(&installs, label);
                 if programs.is_empty() {
-                    return Err(format!("Не найдены сетевые компоненты {label} для защиты PAID"));
+                    return Err(ApplyError::Other(format!(
+                        "Не найдены сетевые компоненты {label} для защиты PAID"
+                    )));
                 }
                 if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityCli) {
                     targets.desktop_programs.extend(programs.iter().cloned());
@@ -2534,47 +2622,58 @@ impl StrictTargets {
         }
 
         if apps.contains(&PaidApp::AntigravityCliWsl) && !crate::paid_wsl::has_any_install() {
-            return Err("Не найдена установка Antigravity CLI (WSL)".into());
+            return Err(ApplyError::Other(
+                "Не найдена установка Antigravity CLI (WSL)".into(),
+            ));
         }
 
         if apps.contains(&PaidApp::ClaudeDesktop) {
-            let msix_exes = claude_msix_exes_optional()?;
-            let installer_roots = claude_desktop_installer_roots();
-            if msix_exes.is_empty() && installer_roots.is_empty() {
-                return Err(
-                    "Не найден установленный Claude Desktop (Microsoft Store или установщик)"
-                        .into(),
-                );
-            }
-            let mut claude_programs = Vec::new();
-            for exe in msix_exes {
-                let root = exe.parent().ok_or("Не найден каталог Claude Desktop")?;
-                collect_programs(root, &mut claude_programs).map_err(|error| error.to_string())?;
-            }
-            for root in installer_roots {
-                collect_programs(&root, &mut claude_programs)
-                    .map_err(|error| error.to_string())?;
-            }
-            claude_programs.extend(claude_desktop_code_bins());
-            targets.loopback_programs.extend(claude_programs.iter().cloned());
-            targets.programs.extend(claude_programs);
-            targets.packages.extend(CLAUDE_FAMILIES);
+            (|| -> Result<(), String> {
+                let msix_exes = claude_msix_exes_optional()?;
+                let installer_roots = claude_desktop_installer_roots();
+                if msix_exes.is_empty() && installer_roots.is_empty() {
+                    return Err(
+                        "Не найден установленный Claude Desktop (Microsoft Store или установщик)"
+                            .into(),
+                    );
+                }
+                let mut claude_programs = Vec::new();
+                for exe in msix_exes {
+                    let root = exe.parent().ok_or("Не найден каталог Claude Desktop")?;
+                    collect_programs(root, &mut claude_programs).map_err(|error| error.to_string())?;
+                }
+                for root in installer_roots {
+                    collect_programs(&root, &mut claude_programs)
+                        .map_err(|error| error.to_string())?;
+                }
+                claude_programs.extend(claude_desktop_code_bins());
+                targets.loopback_programs.extend(claude_programs.iter().cloned());
+                targets.programs.extend(claude_programs);
+                targets.packages.extend(CLAUDE_FAMILIES);
+                Ok(())
+            })()
+            .map_err(ApplyError::Other)?;
         }
         if apps.contains(&PaidApp::ChatGptDesktop) {
-            targets.chatgpt_families.extend(chatgpt_desktop::desktop_families());
-            for package in chatgpt_desktop::packages()? {
-                chatgpt_desktop::collect_exes(&package.root, &mut targets.chatgpt_programs)?;
-                targets.chatgpt_packages.push(package.deployment());
-                targets.chatgpt_families.push(package.family);
-            }
-            targets.chatgpt_families.sort();
-            targets.chatgpt_families.dedup();
-            let daemon = chatgpt_desktop::daemon_programs()?;
-            targets
-                .chatgpt_packages
-                .extend(daemon.iter().map(|path| chatgpt_desktop::daemon_deployment(path)));
-            targets.chatgpt_programs.extend(daemon);
-            targets.chatgpt_programs = dedup_paths_canonical(targets.chatgpt_programs);
+            (|| -> Result<(), String> {
+                targets.chatgpt_families.extend(chatgpt_desktop::desktop_families());
+                for package in chatgpt_desktop::packages()? {
+                    chatgpt_desktop::collect_exes(&package.root, &mut targets.chatgpt_programs)?;
+                    targets.chatgpt_packages.push(package.deployment());
+                    targets.chatgpt_families.push(package.family);
+                }
+                targets.chatgpt_families.sort();
+                targets.chatgpt_families.dedup();
+                let daemon = chatgpt_desktop::daemon_programs()?;
+                targets
+                    .chatgpt_packages
+                    .extend(daemon.iter().map(|path| chatgpt_desktop::daemon_deployment(path)));
+                targets.chatgpt_programs.extend(daemon);
+                targets.chatgpt_programs =
+                    dedup_paths_canonical(std::mem::take(&mut targets.chatgpt_programs));
+                Ok(())
+            })()
+            .map_err(ApplyError::ChatGpt)?;
         }
         if apps.contains(&PaidApp::ClaudeCode) {
             match find_claude_code().as_deref().and_then(claude_code_native_exe) {
@@ -2595,14 +2694,24 @@ impl StrictTargets {
         if apps.contains(&PaidApp::CodexCli) {
             codex_cli_path()
                 .filter(|path| path.is_file())
-                .ok_or("Для PAID нужна нативная установка Codex CLI для Windows.")?;
+                .ok_or_else(|| {
+                    ApplyError::Other(
+                        "Для PAID нужна нативная установка Codex CLI для Windows.".into(),
+                    )
+                })?;
             targets.programs.extend(codex_cli_targets());
         }
         if apps.contains(&PaidApp::GeminiDesktop) {
-            let exe = find_gemini_desktop()
-                .ok_or("Приложение Gemini не найдено в %LOCALAPPDATA%\\Google\\Gemini")?;
-            let root = exe.parent().ok_or("Не найден каталог Gemini")?;
-            collect_programs(root, &mut targets.programs).map_err(|error| error.to_string())?;
+            let exe = find_gemini_desktop().ok_or_else(|| {
+                ApplyError::Other(
+                    "Приложение Gemini не найдено в %LOCALAPPDATA%\\Google\\Gemini".into(),
+                )
+            })?;
+            let root = exe
+                .parent()
+                .ok_or_else(|| ApplyError::Other("Не найден каталог Gemini".into()))?;
+            collect_programs(root, &mut targets.programs)
+                .map_err(|error| ApplyError::Other(error.to_string()))?;
         }
         targets.programs = dedup_paths_canonical(targets.programs);
         targets.desktop_programs = dedup_paths_canonical(targets.desktop_programs);
@@ -2693,9 +2802,14 @@ impl StrictTargets {
     }
 
     fn install(&self, apps: &[PaidApp], port: u16) -> Result<(), String> {
-        verify_paid_listener(port)?;
+        self.install_classified(apps, port)
+            .map_err(ApplyError::into_string)
+    }
+
+    fn install_classified(&self, apps: &[PaidApp], port: u16) -> Result<(), ApplyError> {
+        verify_paid_listener(port).map_err(ApplyError::Other)?;
         let ipc = if let Some(hub) = &self.hub {
-            hub.verify(port)?;
+            hub.verify(port).map_err(ApplyError::Other)?;
             Some(crate::paid_firewall::IdeIpc {
                 port: hub.port,
                 programs: &self.ide_programs,
@@ -2723,9 +2837,10 @@ impl StrictTargets {
         let previous = match fs::read_to_string(&marker) {
             Ok(text) => Some(text),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(ApplyError::Other(error.to_string())),
         };
-        crate::patch_ide::write_atomic(&marker, "pending").map_err(|error| error.to_string())?;
+        crate::patch_ide::write_atomic(&marker, "pending")
+            .map_err(|error| ApplyError::Other(error.to_string()))?;
         let chatgpt_receipt = match crate::paid_firewall::install(
             &self.programs,
             &self.packages,
@@ -2743,24 +2858,37 @@ impl StrictTargets {
                         .map_err(|error| error.to_string()),
                     None => remove_file_if_exists(&marker),
                 };
-                return match restore {
-                    Ok(()) => Err(error),
-                    Err(restore) => Err(format!("{error}. Восстановление состояния правил: {restore}")),
+                return match (error, restore) {
+                    (crate::paid_firewall::InstallError::ChatGpt(msg), Ok(())) => {
+                        Err(ApplyError::ChatGpt(msg))
+                    }
+                    (crate::paid_firewall::InstallError::Other(msg), Ok(())) => {
+                        Err(ApplyError::Other(msg))
+                    }
+                    (install_err, Err(restore)) => Err(ApplyError::Other(format!(
+                        "{}. Восстановление состояния правил: {restore}",
+                        install_err.into_string()
+                    ))),
                 };
             }
         };
-        self.publish_state(apps, port, chatgpt_receipt)
+        self.publish_state_classified(apps, port, chatgpt_receipt)
     }
 
-    fn publish_state(&self, apps: &[PaidApp], port: u16, chatgpt_receipt: String) -> Result<(), String> {
-        verify_paid_listener(port)?;
+    fn publish_state_classified(
+        &self,
+        apps: &[PaidApp],
+        port: u16,
+        chatgpt_receipt: String,
+    ) -> Result<(), ApplyError> {
+        verify_paid_listener(port).map_err(ApplyError::Other)?;
         let claude_deployments = if apps.contains(&PaidApp::ClaudeDesktop) {
             current_claude_deployments()
         } else {
             Vec::new()
         };
-        let relay_app_id =
-            crate::paid_firewall::app_id_string(&crate::background::installed_exe())?;
+        let relay_app_id = crate::paid_firewall::app_id_string(&crate::background::installed_exe())
+            .map_err(ApplyError::Other)?;
         let state = PolicyState {
             schema: POLICY_SCHEMA,
             port,
@@ -2774,9 +2902,17 @@ impl StrictTargets {
             allow_plugin_direct: false,
             relay_app_id,
         };
-        state.verify(apps)?;
-        let state = serde_json::to_string(&state).map_err(|error| error.to_string())?;
-        crate::patch_ide::write_atomic(&policy_file(), &state).map_err(|error| error.to_string())
+        if let Err(err) = state.verify(apps) {
+            if apps.contains(&PaidApp::ChatGptDesktop) && state.verified_chatgpt_packages().is_err()
+            {
+                return Err(ApplyError::ChatGpt(err));
+            }
+            return Err(ApplyError::Other(err));
+        }
+        let state = serde_json::to_string(&state)
+            .map_err(|error| ApplyError::Other(error.to_string()))?;
+        crate::patch_ide::write_atomic(&policy_file(), &state)
+            .map_err(|error| ApplyError::Other(error.to_string()))
     }
 }
 
@@ -2821,9 +2957,9 @@ fn antigravity_proxy_scope(apps: &[PaidApp]) -> (bool, bool) {
 
 fn configure_app_proxies(
     previous: &[PaidApp], apps: &[PaidApp], port: u16, refresh: bool,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     let paid_url = &crate::proxy::url_at(port);
-    browsers::configure(previous, apps, port)?;
+    browsers::configure(previous, apps, port).map_err(ApplyError::Other)?;
     if browser_only_transition(previous, apps, refresh) {
         // A browser-only change must not reconfigure FREE Gemini or NRPT.
         return Ok(());
@@ -2831,36 +2967,38 @@ fn configure_app_proxies(
     let (ag, ag_env) = antigravity_proxy_scope(apps);
     if antigravity_proxy_scope(previous) != (ag, ag_env) || (refresh && ag) {
         if ag {
-            backup_and_clear_antigravity_foreign_proxy()?;
+            backup_and_clear_antigravity_foreign_proxy().map_err(ApplyError::Other)?;
         }
         if ag_env {
-            crate::endpoint::ensure_paid_proxy_env(paid_url)?;
+            crate::endpoint::ensure_paid_proxy_env(paid_url).map_err(ApplyError::Other)?;
         } else if ag {
-            crate::endpoint::remove_proxy(&crate::proxy::proxy_url(), "")?;
+            crate::endpoint::remove_proxy(&crate::proxy::proxy_url(), "")
+                .map_err(ApplyError::Other)?;
         } else {
-            crate::endpoint::remove_paid_proxy_env()?;
-            restore_antigravity_foreign_proxy()?;
+            crate::endpoint::remove_paid_proxy_env().map_err(ApplyError::Other)?;
+            restore_antigravity_foreign_proxy().map_err(ApplyError::Other)?;
         }
     }
     let wsl_cli = apps.contains(&PaidApp::AntigravityCliWsl);
     if previous.contains(&PaidApp::AntigravityCliWsl) != wsl_cli || (refresh && wsl_cli) {
         if wsl_cli {
-            crate::paid_wsl::enable_all()?;
+            crate::paid_wsl::enable_all().map_err(ApplyError::Other)?;
         } else {
-            crate::paid_wsl::disable_all()?;
+            crate::paid_wsl::disable_all().map_err(ApplyError::Other)?;
         }
     }
     let claude_code = apps.contains(&PaidApp::ClaudeCode);
     if previous.contains(&PaidApp::ClaudeCode) != claude_code || (refresh && claude_code) {
         if claude_code {
-            enable_claude_code(paid_url)?;
+            enable_claude_code(paid_url).map_err(ApplyError::Other)?;
         } else {
-            disable_claude_code()?;
+            disable_claude_code().map_err(ApplyError::Other)?;
         }
     }
     let claude_desktop = apps.contains(&PaidApp::ClaudeDesktop);
     if previous.contains(&PaidApp::ClaudeDesktop) != claude_desktop || (refresh && claude_desktop) {
-        claude_proxy_policy(if claude_desktop { "set" } else { "remove" }, paid_url)?;
+        claude_proxy_policy(if claude_desktop { "set" } else { "remove" }, paid_url)
+            .map_err(ApplyError::Other)?;
     }
     let codex_cli = apps.contains(&PaidApp::CodexCli);
     if previous.contains(&PaidApp::CodexCli) != codex_cli || (refresh && codex_cli) {
@@ -2868,7 +3006,7 @@ fn configure_app_proxies(
             // The shell hook only serves Codex CLI; do not take every other app down with it
             // unless Codex CLI is the only app that was asked for.
             if !codex_cli || apps.len() <= 1 {
-                return Err(error);
+                return Err(ApplyError::Other(error));
             }
             let msg = format!("Codex CLI: не удалось настроить профиль PowerShell, пропускаю ({error})");
             crate::portable_log::write("paid", &msg);
@@ -2895,9 +3033,10 @@ fn configure_app_proxies(
         if gemini_desktop {
             let _ = std::fs::remove_file(crate::dns_forwarder::log_dir().join("free-gemini-enabled"));
             crate::dns::invalidate_cache();
-            configure_gemini_desktop(true)?;
+            configure_gemini_desktop(true).map_err(ApplyError::Other)?;
         } else {
-            apply_gemini_desktop_free(free_active, crate::proxy::port())?;
+            apply_gemini_desktop_free(free_active, crate::proxy::port())
+                .map_err(ApplyError::Other)?;
         }
         if crate::settings::free_bypass_wanted() {
             let _ = crate::dns::setup_dns_nrpt();
@@ -2908,7 +3047,13 @@ fn configure_app_proxies(
     if previous.contains(&PaidApp::ChatGptDesktop) != chatgpt_desktop
         || (refresh && chatgpt_desktop)
     {
-        chatgpt_desktop::configure_shortcut(chatgpt_desktop)?;
+        chatgpt_desktop::configure_shortcut(chatgpt_desktop).map_err(|err| {
+            if chatgpt_desktop {
+                ApplyError::ChatGpt(err)
+            } else {
+                ApplyError::Other(err)
+            }
+        })?;
     }
     Ok(())
 }
@@ -3080,25 +3225,38 @@ pub(crate) fn check_paid_cleanup() -> Result<(), String> {
 }
 
 pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
+    apply_apps_with_report(desired).map(|_| ())
+}
+
+pub fn apply_apps_with_report(desired: &[PaidApp]) -> Result<Option<String>, String> {
     let desired = normalize_apps(desired);
     if needs_admin_for(&desired) {
         require_admin()?;
     }
     let _transition = lock_transition()?;
+    apply_with_chatgpt_fallback(&desired, apply_apps_locked)
+}
+
+fn apply_apps_locked(desired: &[PaidApp]) -> Result<(), ApplyError> {
     let previous = crate::paid::active_apps();
     if !previous.is_empty() {
-        require_admin()?;
+        require_admin().map_err(ApplyError::Other)?;
     }
     let removes = previous.iter().any(|app| !desired.contains(app));
     let adds = desired.iter().any(|app| !previous.contains(app));
     if adds {
-        let license = crate::paid::Device::load()?.check()?;
+        let license = crate::paid::Device::load()
+            .map_err(ApplyError::Other)?
+            .check()
+            .map_err(|e| ApplyError::Other(e.into()))?;
         if !license.eligible {
-            return Err(license
-                .reason
-                .and_then(crate::paid::LicenseReason::user_message)
-                .unwrap_or("Для активации нужна выданная лицензия")
-                .into());
+            return Err(ApplyError::Other(
+                license
+                    .reason
+                    .and_then(crate::paid::LicenseReason::user_message)
+                    .unwrap_or("Для активации нужна выданная лицензия")
+                    .into(),
+            ));
         }
     }
     let policy = PolicyState::current();
@@ -3108,23 +3266,38 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
             .as_ref()
             .is_none_or(|state| !state.matches_route(&previous) || state.verified_chatgpt_packages().is_err());
     let reapply = refresh || (!previous.is_empty() && desired == previous);
-    let browser_change = browser_only_transition(&previous, &desired, reapply);
-    let require_closed_chatgpt =
-        || check_chatgpt_transition(&previous, &desired, chatgpt_refresh, running_for);
+    let browser_change = browser_only_transition(&previous, desired, reapply);
+    let want_chatgpt = desired.contains(&PaidApp::ChatGptDesktop);
+    let require_closed_chatgpt = || {
+        check_chatgpt_transition(&previous, desired, chatgpt_refresh, running_for).map_err(|err| {
+            if want_chatgpt {
+                ApplyError::ChatGpt(err)
+            } else {
+                ApplyError::Other(err)
+            }
+        })
+    };
     require_closed_chatgpt()?;
     let had_claude_desktop = previous.contains(&PaidApp::ClaudeDesktop);
     let want_claude_desktop = desired.contains(&PaidApp::ClaudeDesktop);
     if want_claude_desktop && (!had_claude_desktop || reapply) {
-        claude_proxy_policy("check", "")?;
-    } else if had_claude_desktop && !want_claude_desktop
-        && !running_for(&[PaidApp::ClaudeDesktop])?.is_empty()
+        claude_proxy_policy("check", "").map_err(ApplyError::Other)?;
+    } else if had_claude_desktop
+        && !want_claude_desktop
+        && !running_for(&[PaidApp::ClaudeDesktop])
+            .map_err(ApplyError::Other)?
+            .is_empty()
     {
-        return Err("Выйдите из Claude Desktop через значок в трее перед отключением PAID.".into());
+        return Err(ApplyError::Other(
+            "Выйдите из Claude Desktop через значок в трее перед отключением PAID.".into(),
+        ));
     }
 
-    let next = (!desired.is_empty()).then(|| StrictTargets::find(&desired)).transpose()?;
+    let next = (!desired.is_empty())
+        .then(|| StrictTargets::find_classified(desired))
+        .transpose()?;
     let hold = if adds && removes {
-        StrictTargets::find_for_hold(&previous, &desired)?
+        StrictTargets::find_for_hold(&previous, desired).map_err(ApplyError::Other)?
     } else {
         None
     };
@@ -3132,20 +3305,34 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     let had_ide = previous.contains(&PaidApp::AntigravityIde);
     if desired.contains(&PaidApp::AntigravityIde)
         && !had_ide
-        && !running_for(&[PaidApp::AntigravityIde])?.is_empty()
+        && !running_for(&[PaidApp::AntigravityIde])
+            .map_err(ApplyError::Other)?
+            .is_empty()
     {
-        return Err("Закройте Antigravity IDE перед настройкой защиты PAID.".into());
+        return Err(ApplyError::Other(
+            "Закройте Antigravity IDE перед настройкой защиты PAID.".into(),
+        ));
     }
     let had_gemini = previous.contains(&PaidApp::GeminiDesktop);
     let want_gemini = desired.contains(&PaidApp::GeminiDesktop);
-    if had_gemini != want_gemini && !running_for(&[PaidApp::GeminiDesktop])?.is_empty() {
+    if had_gemini != want_gemini
+        && !running_for(&[PaidApp::GeminiDesktop])
+            .map_err(ApplyError::Other)?
+            .is_empty()
+    {
         close_gemini_desktop();
-        if !running_for(&[PaidApp::GeminiDesktop])?.is_empty() {
-            return Err(if want_gemini {
-                "Закройте приложение Gemini перед настройкой защиты PAID.".into()
-            } else {
-                "Закройте приложение Gemini перед отключением PAID.".into()
-            });
+        if !running_for(&[PaidApp::GeminiDesktop])
+            .map_err(ApplyError::Other)?
+            .is_empty()
+        {
+            return Err(ApplyError::Other(
+                if want_gemini {
+                    "Закройте приложение Gemini перед настройкой защиты PAID."
+                } else {
+                    "Закройте приложение Gemini перед отключением PAID."
+                }
+                .into(),
+            ));
         }
     }
 
@@ -3163,7 +3350,9 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
                 if free_port != existing.port {
                     ports.push(free_port);
                 }
-                if crate::paid_firewall::refresh_listener_owners(&installed, &ports)? {
+                if crate::paid_firewall::refresh_listener_owners(&installed, &ports)
+                    .map_err(ApplyError::Other)?
+                {
                     crate::dns_forwarder::log_proxy(
                         "обновлены устаревшие правила WFP для службы обхода (сменился том Windows)",
                     );
@@ -3179,35 +3368,38 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
             || verify_paid_listener(crate::proxy::paid_port()).is_err()
                 && !crate::background::is_running())
     {
-        crate::background::enable()?;
+        crate::background::enable().map_err(ApplyError::Other)?;
     }
     let port = if next.is_some() {
-        crate::proxy::wait_for_our_paid_listener(Duration::from_secs(20))
-            .ok_or("Локальный прокси PAID не запустился")?
+        crate::proxy::wait_for_our_paid_listener(Duration::from_secs(20)).ok_or_else(|| {
+            ApplyError::Other("Локальный прокси PAID не запустился".into())
+        })?
     } else {
         crate::proxy::paid_port()
     };
     if !browser_change {
-        ensure_antigravity_patched(&desired)?;
+        ensure_antigravity_patched(desired).map_err(ApplyError::Other)?;
     }
     if let Some((scope, apps)) = &hold {
-        scope.install(apps, port)?;
+        scope.install_classified(apps, port)?;
     } else if let Some(scope) = next.as_ref().filter(|_| !removes) {
-        scope.install(&desired, port)?;
+        scope.install_classified(desired, port)?;
     }
-    let result = (|| {
+    let result = (|| -> Result<(), ApplyError> {
         if let Some(targets) = next.as_ref().filter(|_| !browser_change) {
             if let Some(hub) = targets.hub.as_ref().filter(|hub| {
-                !had_ide || reapply || !hub.configured
+                !had_ide
+                    || reapply
+                    || !hub.configured
                     || policy.as_ref().and_then(|state| state.ide_port) != Some(hub.port)
                     || !crate::paid::ide_marker().is_file()
             }) {
-                hub.configure()?;
+                hub.configure().map_err(ApplyError::Other)?;
                 for ide in &targets.ides {
-                    install_bootstrap(&ide.entry)?;
+                    install_bootstrap(&ide.entry).map_err(ApplyError::Other)?;
                 }
                 crate::patch_ide::write_atomic(&crate::paid::ide_marker(), IDE_CONFIGURED)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| ApplyError::Other(error.to_string()))?;
             }
         }
         if !browser_change && want_ag && (!was_ag || reapply) {
@@ -3216,25 +3408,28 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
             settings.local_proxy = false;
             settings.group_proxy = false;
             if !settings.save() {
-                return Err("Не удалось сохранить настройки Antigravity для PAID".into());
+                return Err(ApplyError::Other(
+                    "Не удалось сохранить настройки Antigravity для PAID".into(),
+                ));
             }
-            crate::dns::remove_dns_nrpt_checked()?;
+            crate::dns::remove_dns_nrpt_checked().map_err(ApplyError::Other)?;
             crate::dns::invalidate_cache();
             crate::dns::flush_client_cache();
         }
-        configure_app_proxies(&previous, &desired, port, reapply)?;
+        configure_app_proxies(&previous, desired, port, reapply)?;
         if had_ide && !desired.contains(&PaidApp::AntigravityIde) {
-            crate::paid_ide_hub::restore()?;
-            remove_file_if_exists(&crate::paid::ide_marker())?;
+            crate::paid_ide_hub::restore().map_err(ApplyError::Other)?;
+            remove_file_if_exists(&crate::paid::ide_marker()).map_err(ApplyError::Other)?;
         }
         // A stock launch could have opened sockets between the first check and
         // the WFP transaction. Commit alone does not drain pre-existing flows.
         require_closed_chatgpt()?;
-        write_apps(&desired)
+        write_apps(desired).map_err(ApplyError::Other)
     })();
     if let Err(error) = result {
         // Keep the kernel blocks until the previous proxy settings are restored.
-        let restore = configure_app_proxies(&desired, &normalize_apps(&previous), port, reapply)
+        let restore = configure_app_proxies(desired, &normalize_apps(&previous), port, reapply)
+            .map_err(ApplyError::into_string)
             .and_then(|()| {
                 if previous.is_empty() && !desired.is_empty() {
                     if desired.contains(&PaidApp::AntigravityIde) {
@@ -3255,17 +3450,20 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
             });
         return match restore {
             Ok(()) => Err(error),
-            Err(restore) => Err(format!("{error}. Восстановление прокси приложений: {restore}")),
+            Err(restore) => Err(ApplyError::Other(format!(
+                "{}. Восстановление прокси приложений: {restore}",
+                error.into_string()
+            ))),
         };
     }
 
     if let Some(scope) = next.as_ref().filter(|_| removes) {
-        scope.install(&desired, port)?;
+        scope.install_classified(desired, port)?;
     } else if next.is_none() {
-        clear_kill_switch()?;
+        clear_kill_switch().map_err(ApplyError::Other)?;
     }
     if !browser_change && reapply && (!previous.is_empty() || !desired.is_empty()) {
-        remove_firewall_rules()?;
+        remove_firewall_rules().map_err(ApplyError::Other)?;
     }
     Ok(())
 }
@@ -3289,7 +3487,10 @@ pub fn start() -> Result<(), String> {
     if found.is_empty() {
         return Err("Поддерживаемые приложения для PAID не найдены".into());
     }
-    apply_apps(&found)
+    if let Some(warning) = apply_apps_with_report(&found)? {
+        crate::dns_forwarder::log_proxy(&warning);
+    }
+    Ok(())
 }
 
 pub fn disable() -> Result<(), String> {
@@ -3889,6 +4090,166 @@ mod tests {
         policy.port = crate::proxy::DEFAULT_PAID_PORT;
         policy.chatgpt_packages.clear();
         assert!(!policy.covers(&apps));
+    }
+
+    #[test]
+    fn chatgpt_deployments_covered_accepts_family_updates_and_rejects_uncovered_targets() {
+        let recorded = vec![
+            r"c:\program files\windowsapps\openai.codex_26.1215.2850.0_x64__2p2nqsd0c76g0"
+                .to_owned(),
+            r"daemon=c:\users\u\.codex\packages\app-server-daemon\releases\0.172.0\bin\codex.exe"
+                .to_owned(),
+            r"daemon=c:\users\u\.codex\packages\app-server-daemon\releases\0.173.0\bin\codex.exe"
+                .to_owned(),
+        ];
+        let mut verified = std::collections::HashSet::new();
+        verified.insert("openai.codex_2p2nqsd0c76g0".to_owned());
+
+        // Version bump within verified family + pruned old daemon release => covered.
+        let bumped_pkg = [(
+            "OpenAI.Codex_2p2nqsd0c76g0",
+            r"c:\program files\windowsapps\openai.codex_26.1215.5372.0_x64__2p2nqsd0c76g0"
+                .to_owned(),
+        )];
+        let pruned_daemon = [
+            r"daemon=c:\users\u\.codex\packages\app-server-daemon\releases\0.173.0\bin\codex.exe"
+                .to_owned(),
+        ];
+        assert!(chatgpt_deployments_covered(
+            &recorded,
+            &verified,
+            &bumped_pkg,
+            &pruned_daemon
+        ));
+
+        // Legacy Win10 (no verified families): version bump must fail, exact match passes.
+        let empty = std::collections::HashSet::new();
+        assert!(!chatgpt_deployments_covered(
+            &recorded,
+            &empty,
+            &bumped_pkg,
+            &pruned_daemon
+        ));
+        let exact_pkg = [(
+            "OpenAI.Codex_2p2nqsd0c76g0",
+            r"c:\program files\windowsapps\openai.codex_26.1215.2850.0_x64__2p2nqsd0c76g0"
+                .to_owned(),
+        )];
+        assert!(chatgpt_deployments_covered(
+            &recorded,
+            &empty,
+            &exact_pkg,
+            &pruned_daemon
+        ));
+
+        // New uncovered runtime family => rejected.
+        let with_runtime = [
+            bumped_pkg[0].clone(),
+            (
+                "OpenAI.CodexPrimaryRuntime.v26-1_3k8sg7r9htsxt",
+                r"c:\program files\windowsapps\openai.codexprimaryruntime.v26-1_26.1.0.0_x64__3k8sg7r9htsxt"
+                    .to_owned(),
+            ),
+        ];
+        assert!(!chatgpt_deployments_covered(
+            &recorded,
+            &verified,
+            &with_runtime,
+            &pruned_daemon
+        ));
+
+        // New uncovered external daemon binary => rejected.
+        let new_daemon = [
+            r"daemon=c:\users\u\.codex\packages\app-server-daemon\releases\0.174.0\bin\codex.exe"
+                .to_owned(),
+        ];
+        assert!(!chatgpt_deployments_covered(
+            &recorded,
+            &verified,
+            &bumped_pkg,
+            &new_daemon
+        ));
+    }
+
+    #[test]
+    #[ignore = "read-only check requires active installed ChatGPT PAID policy"]
+    fn live_installed_chatgpt_policy_accepts_updated_package() {
+        let policy = PolicyState::current().expect("paid-wfp-state.json must exist");
+        let packages = policy
+            .verified_chatgpt_packages()
+            .expect("installed ChatGPT package should be covered by current WFP policy");
+        assert!(
+            packages
+                .iter()
+                .any(|p| chatgpt_desktop::desktop_full_name(&p.full)),
+            "expected at least one verified desktop package"
+        );
+    }
+
+    #[test]
+    fn apply_with_chatgpt_fallback_retries_other_apps_and_reports_reason() {
+        let both = [PaidApp::AntigravityDesktop, PaidApp::ChatGptDesktop];
+        let mut calls = Vec::new();
+        let res = apply_with_chatgpt_fallback(&both, |apps| {
+            calls.push(apps.to_vec());
+            if apps.contains(&PaidApp::ChatGptDesktop) {
+                Err(ApplyError::ChatGpt("manifest error".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            res.unwrap().as_deref(),
+            Some("ChatGPT Desktop не включён в режим PAID: manifest error")
+        );
+        assert_eq!(
+            calls,
+            vec![both.to_vec(), vec![PaidApp::AntigravityDesktop]]
+        );
+
+        // ChatGPT alone must fail without retrying empty.
+        calls.clear();
+        let res = apply_with_chatgpt_fallback(&[PaidApp::ChatGptDesktop], |apps| {
+            calls.push(apps.to_vec());
+            Err(ApplyError::ChatGpt("manifest error".into()))
+        });
+        assert_eq!(res.unwrap_err(), "manifest error");
+        assert_eq!(calls.len(), 1);
+
+        // Non-ChatGPT error must not drop ChatGPT.
+        calls.clear();
+        let res = apply_with_chatgpt_fallback(&both, |apps| {
+            calls.push(apps.to_vec());
+            Err(ApplyError::Other("no license".into()))
+        });
+        assert_eq!(res.unwrap_err(), "no license");
+        assert_eq!(calls.len(), 1);
+
+        // Fallback failure propagates fallback error.
+        calls.clear();
+        let res = apply_with_chatgpt_fallback(&both, |apps| {
+            calls.push(apps.to_vec());
+            if apps.contains(&PaidApp::ChatGptDesktop) {
+                Err(ApplyError::ChatGpt("manifest error".into()))
+            } else {
+                Err(ApplyError::Other("ide failed".into()))
+            }
+        });
+        assert_eq!(res.unwrap_err(), "ide failed");
+        assert_eq!(calls.len(), 2);
+
+        // ChatGPT absent from desired (e.g. disabling) must not retry.
+        calls.clear();
+        let res = apply_with_chatgpt_fallback(&[PaidApp::AntigravityDesktop], |apps| {
+            calls.push(apps.to_vec());
+            Err(ApplyError::ChatGpt("still open".into()))
+        });
+        assert_eq!(res.unwrap_err(), "still open");
+        assert_eq!(calls.len(), 1);
+
+        // Full success returns Ok(None).
+        let res = apply_with_chatgpt_fallback(&both, |_| Ok(()));
+        assert_eq!(res.unwrap(), None);
     }
 
     #[test]

@@ -299,6 +299,9 @@ impl App {
                         status.paid_restart_needed = list;
                     }
                 }
+                Event::PatchLocked { label, .. } => {
+                    self.toast(format!("{label} запущен — закройте его и повторите патч"));
+                }
                 Event::Deactivated => self.busy = None,
             }
             any = true;

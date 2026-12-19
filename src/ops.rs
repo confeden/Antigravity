@@ -293,6 +293,7 @@ pub enum Event {
     CustomDnsSaved(Result<String, String>),
     PaidDirectBypassSaved(Result<String, String>),
     PaidRestartNeeded(Vec<String>),
+    PatchLocked { path: PathBuf, label: String },
     Deactivated,
 }
 
@@ -357,6 +358,8 @@ pub enum Cmd {
     ForgetPath(PathBuf),
     /// The «Пропатчить» button of one install row.
     PatchInstall(PathBuf),
+    /// Force-close processes holding an install's binaries and then patch it.
+    ForcePatchInstall(PathBuf),
     /// The «Отменить патч» hover button of one install row.
     UnpatchInstall(PathBuf),
     SetOwnProxy { text: String, enable: bool },
@@ -736,8 +739,32 @@ fn run_worker(
                 ctx.busy(None);
             }
             Cmd::PatchInstall(p) => {
+                let label = crate::install_label(&p);
+                if has_locked_binary(&p) {
+                    let _ = ctx.events.send(Event::PatchLocked {
+                        path: p,
+                        label: label.to_string(),
+                    });
+                    (ctx.wake)();
+                    continue;
+                }
+                ctx.busy(Some("Патч"));
+                let wrote = patch_found(&mut ctx, vec![(label, p.clone())]);
+                if !wrote && has_locked_binary(&p) {
+                    let _ = ctx.events.send(Event::PatchLocked {
+                        path: p,
+                        label: label.to_string(),
+                    });
+                } else if !wrote {
+                    ctx.log(Level::Warn, format!("{}: патч не записан, см. выше", label));
+                }
+                push_status(&mut ctx, Scan::Deep);
+                ctx.busy(None);
+            }
+            Cmd::ForcePatchInstall(p) => {
                 ctx.busy(Some("Патч"));
                 let label = crate::install_label(&p);
+                force_close_install(&p);
                 if !patch_found(&mut ctx, vec![(label, p)]) {
                     ctx.log(Level::Warn, format!("{}: патч не записан, см. выше", label));
                 }
@@ -1132,10 +1159,13 @@ fn startup_housekeeping(ctx: &mut Ctx) -> bool {
             false
         } else {
             ctx.busy(Some("Настраиваем защиту PAID…"));
-            match crate::paid_windows::transition_apps(&apps) {
-                Ok(()) => {
+            match crate::paid_windows::transition_apps_with_report(&apps) {
+                Ok(warning) => {
                     ctx.settings = Settings::load();
                     ctx.log(Level::Ok, "Защита PAID применена автоматически.");
+                    if let Some(msg) = warning {
+                        ctx.log(Level::Warn, msg);
+                    }
                 }
                 Err(error) => ctx.log(
                     Level::Err,
@@ -2092,8 +2122,13 @@ fn repair(ctx: &mut Ctx) {
                 );
                 apps.retain(|app| !missing.contains(app));
             }
-            match crate::paid_windows::apply_apps(&apps) {
-                Ok(()) => ctx.log(Level::Ok, "Защита PAID применена."),
+            match crate::paid_windows::apply_apps_with_report(&apps) {
+                Ok(warning) => {
+                    ctx.log(Level::Ok, "Защита PAID применена.");
+                    if let Some(msg) = warning {
+                        ctx.log(Level::Warn, msg);
+                    }
+                }
                 Err(error) => ctx.log(Level::Err, format!("Не удалось применить защиту PAID: {error}")),
             }
             if apps.iter().any(|app| app.is_antigravity()) {
@@ -2145,6 +2180,49 @@ fn settle_decline(ctx: &mut Ctx) {
 /// closes a process only when a binary it holds cannot be written otherwise -
 /// and Desktop restarts its language server by itself and reloads the window,
 /// which is what brings a black window back to life.
+fn has_locked_binary(inst: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        crate::patch_binary::binary_targets(inst)
+            .iter()
+            .any(|t| crate::patch_binary::is_image_locked(t))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = inst;
+        false
+    }
+}
+
+fn force_close_install(inst: &Path) {
+    #[cfg(windows)]
+    {
+        let targets = crate::patch_binary::binary_targets(inst);
+        let mut apps: Vec<PathBuf> = Vec::new();
+        for t in &targets {
+            if let Some(app) = crate::patch_binary::owner_app(t) {
+                if !apps.contains(&app) {
+                    apps.push(app);
+                }
+            }
+        }
+        for app in &apps {
+            crate::patch_binary::quit_app(app);
+        }
+        for t in &targets {
+            crate::patch_binary::kill_holder(t);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while has_locked_binary(inst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = inst;
+    }
+}
+
 fn auto_patch_found(ctx: &mut Ctx) -> bool {
     // Only while the switch is drawn on («при включенной опции»). Its state is
     // the standalone task, which a user without admin rights cannot have and
@@ -3455,5 +3533,31 @@ mod tests {
         let cleared = set_custom_dns(&mut ctx, "   ").expect("empty input should clear");
         assert!(cleared.contains("убран"));
         assert!(ctx.settings.custom_dns.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn has_locked_binary_detects_exclusive_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ag-lock-test-{}", std::process::id()));
+        let bin_dir = dir.join("resources").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("language_server.exe");
+        std::fs::write(&bin, b"test").unwrap();
+
+        assert!(!has_locked_binary(&dir));
+
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&bin)
+            .unwrap();
+        assert!(has_locked_binary(&dir));
+
+        drop(guard);
+        assert!(!has_locked_binary(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

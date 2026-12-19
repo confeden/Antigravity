@@ -1,6 +1,7 @@
 //! Persistent WFP policy for the network identities selected for strict PAID routing.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -16,11 +17,13 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW,
 };
 use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
-    FreeSid, GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
+    FreeSid, GetTokenInformation, TokenUser, DACL_SECURITY_INFORMATION, PSID, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::System::Rpc::{UuidCreate, RPC_C_AUTHN_WINNT};
 use windows_sys::Win32::System::Threading::{
@@ -223,15 +226,25 @@ impl Engine {
     }
 
     fn transaction(&self, work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        self.transaction_res(work, |e| e)
+    }
+
+    fn transaction_res<E>(
+        &self,
+        work: impl FnOnce() -> Result<(), E>,
+        mut map_err: impl FnMut(String) -> E,
+    ) -> Result<(), E> {
         check(
             unsafe { FwpmTransactionBegin0(self.session.0, 0) },
             "FwpmTransactionBegin0",
-        )?;
+        )
+        .map_err(&mut map_err)?;
         let result = work().and_then(|()| {
             check(
                 unsafe { FwpmTransactionCommit0(self.session.0) },
                 "FwpmTransactionCommit0",
             )
+            .map_err(&mut map_err)
         });
         if result.is_err() {
             // Closing the engine also aborts an outstanding transaction.
@@ -1227,6 +1240,19 @@ pub(super) fn verify_app_ids(programs: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) enum InstallError {
+    ChatGpt(String),
+    Other(String),
+}
+
+impl InstallError {
+    pub(super) fn into_string(self) -> String {
+        match self {
+            Self::ChatGpt(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
 pub(super) fn install(
     programs: &[PathBuf],
     packages: &[&str],
@@ -1236,8 +1262,8 @@ pub(super) fn install(
     desktop_extra: Option<DesktopExtraProxy<'_>>,
     loopback_programs: &[PathBuf],
     chatgpt: Option<ChatGptGuard<'_>>,
-) -> Result<String, String> {
-    let relay_owners = [AppId::from_path(relay)?];
+) -> Result<String, InstallError> {
+    let relay_owners = [AppId::from_path(relay).map_err(InstallError::Other)?];
     let programs: Vec<(AppId, Option<u16>, bool)> = programs
         .iter()
         .map(|path| {
@@ -1248,87 +1274,114 @@ pub(super) fn install(
                 .map(|extra| extra.port);
             let allow_loopback = loopback_programs.contains(path);
             Ok((
-                AppId::from_path(path)?,
+                AppId::from_path(path).map_err(InstallError::Other)?,
                 ipc.map(|rule| rule.port).or(extra),
                 allow_loopback,
             ))
         })
-        .collect::<Result<_, String>>()?;
-    let engine = Engine::open(SUBLAYER, true)?;
-    let sid = current_sid()?;
-    let guard = engine.chatgpt_layer(&sid, chatgpt.is_some())?;
+        .collect::<Result<_, InstallError>>()?;
+    let engine = Engine::open(SUBLAYER, true).map_err(InstallError::Other)?;
+    let sid = current_sid().map_err(InstallError::Other)?;
+    let has_chatgpt = chatgpt.is_some();
+    let guard = engine.chatgpt_layer(&sid, has_chatgpt).map_err(|e| {
+        if has_chatgpt {
+            InstallError::ChatGpt(e)
+        } else {
+            InstallError::Other(e)
+        }
+    })?;
     let verified = chatgpt
         .as_ref()
         .map(|targets| select_family_filter(&guard, targets.packages, port))
-        .transpose()?;
+        .transpose()
+        .map_err(InstallError::ChatGpt)?;
     let mut receipt = String::new();
-    engine.transaction(|| {
-        guard.delete_sublayer()?;
-        if let (Some(targets), Some((family_field, services))) = (chatgpt, verified) {
-            if targets.programs.is_empty() || targets.packages.is_empty() {
-                return Err(
-                    "Не найдены процессы и семейство MSIX для защиты ChatGPT Desktop".into(),
-                );
+    engine.transaction_res(
+        || {
+            guard.delete_sublayer().map_err(InstallError::Other)?;
+            if let (Some(targets), Some((family_field, services))) = (chatgpt, verified) {
+                (|| -> Result<(), String> {
+                    if targets.programs.is_empty() || targets.packages.is_empty() {
+                        return Err(
+                            "Не найдены процессы и семейство MSIX для защиты ChatGPT Desktop"
+                                .into(),
+                        );
+                    }
+                    guard.add_sublayer()?;
+                    for name in targets.packages {
+                        if let Some(field) = family_field {
+                            guard.allow_package_family(name, field, port, targets.ipc_port)?;
+                        }
+                        guard.allow_only_proxy(
+                            PackageSid::from_name(name)?.condition(),
+                            port,
+                            targets.ipc_port,
+                            false,
+                            false,
+                        )?;
+                    }
+                    for sid in &services {
+                        guard.allow_service_sid(sid, port, targets.ipc_port)?;
+                    }
+                    for path in targets.programs {
+                        guard.allow_only_proxy(
+                            AppId::from_path(path)?.condition(FWP_MATCH_EQUAL),
+                            port,
+                            targets.ipc_port,
+                            false,
+                            false,
+                        )?;
+                    }
+                    guard.reserve_listener(&relay_owners, port)?;
+                    receipt = guard.seal_guard(port)?;
+                    Ok(())
+                })()
+                .map_err(InstallError::ChatGpt)?;
             }
-            guard.add_sublayer()?;
-            for name in targets.packages {
-                if let Some(field) = family_field {
-                    guard.allow_package_family(name, field, port, targets.ipc_port)?;
-                }
-                guard.allow_only_proxy(
-                    PackageSid::from_name(name)?.condition(),
-                    port,
-                    targets.ipc_port,
-                    false,
-                    false,
-                )?;
+            engine.add_sublayer().map_err(InstallError::Other)?;
+            engine.clear_filters().map_err(InstallError::Other)?;
+            for (program, second_port, allow_loopback) in &programs {
+                engine
+                    .allow_only_proxy(
+                        program.condition(FWP_MATCH_EQUAL),
+                        port,
+                        *second_port,
+                        *allow_loopback,
+                        true,
+                    )
+                    .map_err(InstallError::Other)?;
             }
-            for sid in &services {
-                guard.allow_service_sid(sid, port, targets.ipc_port)?;
-            }
-            for path in targets.programs {
-                guard.allow_only_proxy(
-                    AppId::from_path(path)?.condition(FWP_MATCH_EQUAL),
-                    port,
-                    targets.ipc_port,
-                    false,
-                    false,
-                )?;
-            }
-            guard.reserve_listener(&relay_owners, port)?;
-            receipt = guard.seal_guard(port)?;
-        }
-        engine.add_sublayer()?;
-        engine.clear_filters()?;
-        for (program, second_port, allow_loopback) in &programs {
-            engine.allow_only_proxy(
-                program.condition(FWP_MATCH_EQUAL),
-                port,
-                *second_port,
-                *allow_loopback,
-                true,
-            )?;
-        }
 
-        for package in packages {
-            let sid = PackageSid::from_name(package)?;
-            engine.allow_only_proxy(sid.condition(), port, None, false, true)?;
-        }
+            for package in packages {
+                let sid = PackageSid::from_name(package).map_err(InstallError::Other)?;
+                engine
+                    .allow_only_proxy(sid.condition(), port, None, false, true)
+                    .map_err(InstallError::Other)?;
+            }
 
-        engine.reserve_listener(&relay_owners, port)?;
-        if let Some(extra) = desktop_extra.filter(|extra| extra.port != port) {
-            engine.reserve_listener(&relay_owners, extra.port)?;
-        }
-        if let Some(ipc) = ide_ipc {
-            let owners: Vec<AppId> = ipc
-                .listeners
-                .iter()
-                .map(|owner| AppId::from_path(owner))
-                .collect::<Result<_, _>>()?;
-            engine.reserve_listener(&owners, ipc.port)?;
-        }
-        Ok(())
-    })?;
+            engine
+                .reserve_listener(&relay_owners, port)
+                .map_err(InstallError::Other)?;
+            if let Some(extra) = desktop_extra.filter(|extra| extra.port != port) {
+                engine
+                    .reserve_listener(&relay_owners, extra.port)
+                    .map_err(InstallError::Other)?;
+            }
+            if let Some(ipc) = ide_ipc {
+                let owners: Vec<AppId> = ipc
+                    .listeners
+                    .iter()
+                    .map(|owner| AppId::from_path(owner))
+                    .collect::<Result<_, _>>()
+                    .map_err(InstallError::Other)?;
+                engine
+                    .reserve_listener(&owners, ipc.port)
+                    .map_err(InstallError::Other)?;
+            }
+            Ok(())
+        },
+        InstallError::Other,
+    )?;
     Ok(receipt)
 }
 
@@ -1502,17 +1555,137 @@ fn parse_receipt(receipt: &str) -> Option<(u128, u32)> {
     (nonce != 0 && (1..=MAX_GUARD_FILTERS).contains(&count)).then_some((nonce, count))
 }
 
-pub(super) fn verify_receipt(expected: &str) -> Result<(), String> {
+fn extract_sysappid_family_from_sddl(sddl_str: &str) -> Option<String> {
+    let lower = sddl_str.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("win://sysappid") {
+        let after_claim = from + rel + "win://sysappid".len();
+        let rest = &sddl_str[after_claim..];
+        let trimmed = rest.trim_start();
+        if trimmed.len() == rest.len() {
+            from = after_claim;
+            continue;
+        }
+        let Some(after_op) = trimmed
+            .get(.."contains".len())
+            .filter(|op| op.eq_ignore_ascii_case("contains"))
+            .map(|_| &trimmed["contains".len()..])
+        else {
+            from = after_claim;
+            continue;
+        };
+        let after_op_trimmed = after_op.trim_start();
+        if after_op_trimmed.len() == after_op.len() {
+            from = after_claim;
+            continue;
+        }
+        let Some(quoted) = after_op_trimmed.strip_prefix('"') else {
+            from = after_claim;
+            continue;
+        };
+        let Some(end_quote) = quoted.find('"') else {
+            return None;
+        };
+        let family = &quoted[..end_quote];
+        if valid_family(family) {
+            return Some(family.to_owned());
+        }
+        from = after_claim;
+    }
+    None
+}
+
+fn extract_sysappid_family_from_sd(blob: *const FWP_BYTE_BLOB) -> Option<String> {
+    if blob.is_null() {
+        return None;
+    }
+    let blob = unsafe { &*blob };
+    if blob.data.is_null() || blob.size == 0 {
+        return None;
+    }
+    let mut str_ptr: *mut u16 = null_mut();
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            blob.data.cast(),
+            1, // SDDL_REVISION_1
+            DACL_SECURITY_INFORMATION,
+            &mut str_ptr,
+            null_mut(),
+        )
+    };
+    if ok == 0 || str_ptr.is_null() {
+        return None;
+    }
+    let _free = LocalAllocation(str_ptr.cast());
+    let mut len = 0;
+    while unsafe { *str_ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let sddl_str = String::from_utf16(unsafe { std::slice::from_raw_parts(str_ptr, len) }).ok()?;
+    extract_sysappid_family_from_sddl(&sddl_str)
+}
+
+fn family_from_filter_condition(cond: &FWPM_FILTER_CONDITION0) -> Option<String> {
+    let field = guid_value(&cond.fieldKey);
+    let is_family_name = field == guid_value(&FAMILY_NAME);
+    let is_user_id = field == guid_value(&FWPM_CONDITION_ALE_USER_ID);
+    if !is_family_name && !is_user_id {
+        return None;
+    }
+    match cond.conditionValue.r#type {
+        FWP_UNICODE_STRING_TYPE if is_family_name => {
+            let ptr = unsafe { cond.conditionValue.Anonymous.unicodeString };
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0;
+            while unsafe { *ptr.add(len) } != 0 {
+                len += 1;
+            }
+            let family = String::from_utf16(unsafe { std::slice::from_raw_parts(ptr, len) }).ok()?;
+            valid_family(&family).then_some(family)
+        }
+        FWP_BYTE_BLOB_TYPE if is_family_name => {
+            let family = decode_app_id_blob(unsafe { cond.conditionValue.Anonymous.byteBlob })?;
+            valid_family(&family).then_some(family)
+        }
+        FWP_SECURITY_DESCRIPTOR_TYPE => {
+            extract_sysappid_family_from_sd(unsafe { cond.conditionValue.Anonymous.sd })
+        }
+        _ => None,
+    }
+}
+
+fn ale_layer_bit(layer_key: &GUID) -> u8 {
+    let key = guid_value(layer_key);
+    if key == guid_value(&FWPM_LAYER_ALE_AUTH_CONNECT_V4) {
+        0b0001
+    } else if key == guid_value(&FWPM_LAYER_ALE_AUTH_CONNECT_V6) {
+        0b0010
+    } else if key == guid_value(&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4) {
+        0b0100
+    } else if key == guid_value(&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6) {
+        0b1000
+    } else {
+        0
+    }
+}
+
+pub(super) fn verify_receipt_families(expected: &str) -> Result<HashSet<String>, String> {
     let (nonce, count) =
         parse_receipt(expected).ok_or("Недействительный идентификатор правил ChatGPT Desktop")?;
     let layer = guard_sublayer(&current_sid()?);
     let engine = Engine::open(layer, true)?;
+    let mut family_layers: HashMap<String, u8> = HashMap::new();
     // Enumerating the machine's filters requires administrator rights. Read
     // exactly this installation's keys. Check the count-bound seal first.
-    let keys = [guard_filter_key(nonce, count, true), CHATGPT_OWNER]
-        .into_iter()
-        .chain((0..count).map(|index| guard_filter_key(nonce, index, false)));
-    for key in keys {
+    let keys = [
+        (guard_filter_key(nonce, count, true), false),
+        (CHATGPT_OWNER, false),
+    ]
+    .into_iter()
+    .chain((0..count).map(|index| (guard_filter_key(nonce, index, false), true)));
+    for (key, inspect_family) in keys {
         let mut filter = null_mut();
         check(
             unsafe { FwpmFilterGetByKey0(engine.session.0, &key, &mut filter) },
@@ -1522,12 +1695,41 @@ pub(super) fn verify_receipt(expected: &str) -> Result<(), String> {
         let matches = guid_value(&installed.subLayerKey) == guid_value(&layer)
             && installed.flags & (FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_DISABLED)
                 == FWPM_FILTER_FLAG_PERSISTENT;
+        if matches && inspect_family && installed.action.r#type == FWP_ACTION_BLOCK {
+            let bit = ale_layer_bit(&installed.layerKey);
+            if bit != 0
+                && installed.numFilterConditions > 0
+                && !installed.filterCondition.is_null()
+            {
+                let conds = unsafe {
+                    std::slice::from_raw_parts(
+                        installed.filterCondition,
+                        installed.numFilterConditions as usize,
+                    )
+                };
+                for cond in conds {
+                    if let Some(family) = family_from_filter_condition(cond) {
+                        *family_layers
+                            .entry(family.to_ascii_lowercase())
+                            .or_default() |= bit;
+                    }
+                }
+            }
+        }
         free(filter);
         if !matches {
             return Err("Правило ChatGPT Desktop находится вне защищённого слоя WFP".into());
         }
     }
-    Ok(())
+    Ok(family_layers
+        .into_iter()
+        .filter(|&(_, mask)| mask == 0b1111)
+        .map(|(family, _)| family)
+        .collect())
+}
+
+pub(super) fn verify_receipt(expected: &str) -> Result<(), String> {
+    verify_receipt_families(expected).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1686,6 +1888,40 @@ Write-Output ('S-1-5-80-' + ((0..4 | ForEach-Object { [BitConverter]::ToUInt32($
         assert_ne!(
             guid_value(&guard_filter_key(7, 9, false)),
             guid_value(&guard_filter_key(8, 9, false))
+        );
+    }
+
+    #[test]
+    fn sysappid_sddl_round_trip_extracts_valid_family_and_ignores_service_sid() {
+        let family = "OpenAI.Codex_2p2nqsd0c76g0";
+        let acl = format!(
+            "O:SYG:SYD:(XA;;0x{FWP_ACTRL_MATCH_FILTER:x};;;WD;(WIN://SYSAPPID Contains \"{family}\"))"
+        );
+        let (sd, size) = sddl(&acl).expect("compile sysappid SDDL");
+        let blob = FWP_BYTE_BLOB {
+            size,
+            data: sd.0.cast(),
+        };
+        assert_eq!(
+            extract_sysappid_family_from_sd(&blob).as_deref(),
+            Some(family)
+        );
+
+        let svc_acl = format!(
+            "O:SYG:SYD:(A;;0x{FWP_ACTRL_MATCH_FILTER:x};;;S-1-5-80-962688170-1743086823-1891847376-3789296431-3491434164)"
+        );
+        let (svc_sd, svc_size) = sddl(&svc_acl).expect("compile service SID SDDL");
+        let svc_blob = FWP_BYTE_BLOB {
+            size: svc_size,
+            data: svc_sd.0.cast(),
+        };
+        assert_eq!(extract_sysappid_family_from_sd(&svc_blob), None);
+
+        assert_eq!(
+            extract_sysappid_family_from_sddl(
+                r#"D:(XA;;0x1;;;WD;(win://sysappid   contains   "bad family!"))"#
+            ),
+            None
         );
     }
 

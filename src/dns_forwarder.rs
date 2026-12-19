@@ -202,7 +202,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 85 = Linux direct-net mode and PAID direct-bypass rules.
 /// 86 = Try RU1 relay over ISP before falling back to system/VPN route in PAID mode, with 600s kill-switch latch.
 /// 87 = Watchdog embeds updated Gemini Desktop bootstrap forcing enableProxyResolver: true on argoLib.initialize so libcurl OAuth honors HTTPS_PROXY.
-pub const RELAY_VERSION: u32 = 87;
+/// 88 = Support multi-Application ChatGPT MSIX manifests, accept version updates covered by WFP package-family filters, and auto-relaunch non-PAID ChatGPT launches in PAID mode.
+pub const RELAY_VERSION: u32 = 88;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

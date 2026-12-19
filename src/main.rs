@@ -815,14 +815,23 @@ fn main() {
                     if apps.iter().any(|app| app.is_browser()) {
                         return Err("Для браузеров подключите расширение на вкладке «Интеграция».".into());
                     }
-                    paid_windows::apply_apps(&apps)
+                    paid_windows::apply_apps_with_report(&apps)
                 });
-            if let Err(error) = result {
-                dns_forwarder::log_proxy(&error);
-                if let Some(path) = err_file {
-                    let _ = fs::write(path, &error);
+            match result {
+                Ok(Some(warning)) => {
+                    dns_forwarder::log_proxy(&warning);
+                    if let Some(path) = err_file {
+                        let _ = fs::write(path, &warning);
+                    }
                 }
-                std::process::exit(1);
+                Ok(None) => {}
+                Err(error) => {
+                    dns_forwarder::log_proxy(&error);
+                    if let Some(path) = err_file {
+                        let _ = fs::write(path, &error);
+                    }
+                    std::process::exit(1);
+                }
             }
             return;
         }

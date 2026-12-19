@@ -74,7 +74,7 @@ enum ResultValue {
     #[cfg(windows)]
     Inspected(Vec<&'static str>),
     #[cfg(windows)]
-    Applied,
+    Applied(Option<String>),
 }
 
 #[derive(Default)]
@@ -364,9 +364,13 @@ impl PaidActivation {
                         .map(ResultValue::Inspected)
                         .map_err(DeviceError::from),
                     #[cfg(windows)]
-                    Action::Apply => crate::paid_windows::transition_apps(&apply_apps)
-                        .and_then(|()| if disable_web { crate::browser_web::disable_paid() } else { Ok(()) })
-                        .map(|()| ResultValue::Applied)
+                    Action::Apply => crate::paid_windows::transition_apps_with_report(&apply_apps)
+                        .and_then(|warning| {
+                            if disable_web {
+                                crate::browser_web::disable_paid()?;
+                            }
+                            Ok(ResultValue::Applied(warning))
+                        })
                         .map_err(DeviceError::from),
                     Action::Register => device
                         .ok_or_else(|| DeviceError::from("Сначала получите код устройства"))
@@ -491,9 +495,13 @@ impl PaidActivation {
                     }
                 }
                 #[cfg(windows)]
-                Ok(ResultValue::Applied) => {
+                Ok(ResultValue::Applied(warning)) => {
                     self.pending_transition = None;
-                    self.note = None;
+                    if let Some(msg) = &warning {
+                        crate::portable_log::write("paid-ui", msg);
+                        self.pending_logs.push(msg.clone());
+                    }
+                    self.note = warning;
                     self.applied = true;
                     if self.waiting_for_expiry() {
                         self.next_check = Some(now + POST_ENABLE_TIMER_CHECK_DELAY);

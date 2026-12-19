@@ -306,6 +306,9 @@ impl App {
                         status.paid_restart_needed = list;
                     }
                 }
+                Event::PatchLocked { path, label } => {
+                    self.main_view.prompt_force_patch(path, label);
+                }
                 Event::Deactivated => {
                     self.busy = None;
                     self.screen = Screen::Deactivated;

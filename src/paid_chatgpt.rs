@@ -122,7 +122,7 @@ pub(super) fn daemon_root() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".codex")))?;
     home.is_absolute()
-        .then(|| home.join("packages/app-server-daemon"))
+        .then(|| home.join("packages").join("app-server-daemon"))
 }
 
 pub(super) fn daemon_programs() -> Result<Vec<PathBuf>, String> {
@@ -157,6 +157,50 @@ pub(super) fn is_shared_daemon_image(image: &Path) -> bool {
         .any(|p| image.starts_with(&format!("{}\\", super::strip_extended_prefix(&p))))
 }
 
+fn resolve_reparse_target(path: &Path) -> std::io::Result<PathBuf> {
+    resolve_reparse_target_with(path, |p| fs::canonicalize(p))
+}
+
+fn resolve_reparse_target_with<F>(path: &Path, canonicalize: F) -> std::io::Result<PathBuf>
+where
+    F: Fn(&Path) -> std::io::Result<PathBuf>,
+{
+    const ERROR_UNTRUSTED_MOUNT_POINT: i32 = 448;
+    const MAX_REPARSE_HOPS: usize = 8;
+
+    let err = match canonicalize(path) {
+        Ok(resolved) => return Ok(resolved),
+        Err(err) => err,
+    };
+    if err.raw_os_error() != Some(ERROR_UNTRUSTED_MOUNT_POINT) {
+        return Err(err);
+    }
+
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_REPARSE_HOPS {
+        // Windows Redirection Guard / Administrator Protection rejects traversing a
+        // user-owned junction with ERROR_UNTRUSTED_MOUNT_POINT (448), while
+        // fs::read_link opens the reparse point without traversing it.
+        let target = fs::read_link(&current)?;
+        current = if target.is_relative() {
+            current
+                .parent()
+                .map(|parent| parent.join(&target))
+                .unwrap_or(target)
+        } else {
+            target
+        };
+        match canonicalize(&current) {
+            Ok(resolved) => return Ok(resolved),
+            Err(next_err) if next_err.raw_os_error() == Some(ERROR_UNTRUSTED_MOUNT_POINT) => {
+                continue;
+            }
+            Err(next_err) => return Err(next_err),
+        }
+    }
+    Err(err)
+}
+
 pub(super) fn collect_exes(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     // Enumerate the complete package, including helper programs that do not
     // share the GUI process name. Deployment roots are immutable. Never
@@ -167,7 +211,7 @@ pub(super) fn collect_exes(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), St
             let metadata = entry.metadata()?;
             let path = entry.path();
             if metadata.file_attributes() & 0x400 != 0 {
-                let resolved = fs::canonicalize(&path)?;
+                let resolved = resolve_reparse_target(&path)?;
                 if !resolved.starts_with(boundary) {
                     return Err(std::io::Error::other(format!(
                         "Ссылка за пределы пакета: {}",
@@ -203,11 +247,14 @@ pub(super) struct Package {
     pub(super) family: String,
     pub(super) full: String,
     pub(super) root: PathBuf,
+    #[serde(default)]
     entry: Option<PathBuf>,
     #[serde(default)]
     app_id: Option<String>,
     #[serde(default)]
     alias: Option<String>,
+    #[serde(default)]
+    applications_xml: Option<String>,
 }
 
 impl Package {
@@ -305,59 +352,235 @@ fn app_execution_alias(family: &str, alias: Option<&str>) -> Option<PathBuf> {
     fs::symlink_metadata(&path).is_ok().then_some(path)
 }
 
-fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+fn xml_attr_matching<'a>(tag: &'a str, name: &str, allow_namespace_prefix: bool) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
     for quote_char in ['"', '\''] {
         let needle = format!("{name}={quote_char}");
-        if let Some(idx) = tag.find(&needle) {
-            let rest = &tag[idx + needle.len()..];
-            if let Some(end) = rest.find(quote_char) {
-                return Some(&rest[..end]);
+        let mut from = 0;
+        while let Some(rel) = tag[from..].find(&needle) {
+            let idx = from + rel;
+            let boundary_ok = idx > 0
+                && (bytes[idx - 1].is_ascii_whitespace()
+                    || (allow_namespace_prefix && bytes[idx - 1] == b':'));
+            if boundary_ok {
+                let rest = &tag[idx + needle.len()..];
+                if let Some(end) = rest.find(quote_char) {
+                    return Some(&rest[..end]);
+                }
             }
+            from = idx + 1;
         }
     }
     None
 }
 
-fn manifest_app_info_from_xml(xml: &str, exe_name: &str) -> Option<(String, Option<String>)> {
-    let mut rest = xml;
-    while let Some(start) = rest.find("<Application") {
-        rest = &rest[start..];
-        let tag_end = rest.find('>')?;
-        let tag = &rest[..tag_end];
-        let is_empty = tag.ends_with('/');
-        let after_tag = &rest[tag_end + 1..];
-        let (block, next_rest) = if is_empty {
+fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    xml_attr_matching(tag, name, false)
+}
+
+fn xml_attr_local<'a>(tag: &'a str, local_name: &str) -> Option<&'a str> {
+    xml_attr_matching(tag, local_name, true)
+}
+
+fn normalize_manifest_path(path: &str) -> String {
+    let normalized = path.trim().replace('/', "\\");
+    let stripped = normalized.strip_prefix(".\\").unwrap_or(&normalized);
+    stripped.to_ascii_lowercase()
+}
+
+fn find_xml_open_tag(xml: &str, local_name: &str, allow_prefix: bool) -> Option<(usize, usize)> {
+    let bytes = xml.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = xml[from..].find('<') {
+        let lt = from + rel;
+        let name_start = lt + 1;
+        if name_start >= bytes.len() || bytes[name_start] == b'/' || bytes[name_start] == b'!' {
+            from = name_start;
+            continue;
+        }
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && !matches!(bytes[name_end], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+        {
+            name_end += 1;
+        }
+        let raw_name = &xml[name_start..name_end];
+        let matched = raw_name.eq_ignore_ascii_case(local_name)
+            || (allow_prefix
+                && raw_name
+                    .rsplit_once(':')
+                    .is_some_and(|(_, local)| local.eq_ignore_ascii_case(local_name)));
+        if matched && name_end < bytes.len() && bytes[name_end].is_ascii_whitespace() {
+            let gt_rel = xml[name_end..].find('>')?;
+            return Some((lt, name_end + gt_rel));
+        }
+        from = name_end.max(lt + 1);
+    }
+    None
+}
+
+fn find_matching_close_tag(xml: &str, local_name: &str, allow_prefix: bool) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = xml[from..].find("</") {
+        let start = from + rel;
+        let name_start = start + 2;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && !matches!(bytes[name_end], b' ' | b'\t' | b'\r' | b'\n' | b'>')
+        {
+            name_end += 1;
+        }
+        let raw_name = &xml[name_start..name_end];
+        let matched = raw_name.eq_ignore_ascii_case(local_name)
+            || (allow_prefix
+                && raw_name
+                    .rsplit_once(':')
+                    .is_some_and(|(_, local)| local.eq_ignore_ascii_case(local_name)));
+        if matched {
+            return Some(start);
+        }
+        from = name_end.max(start + 2);
+    }
+    None
+}
+
+fn extract_execution_alias(block: &str, app_exe_norm: &str) -> Option<String> {
+    let mut rest = block;
+    while let Some((lt, gt)) = find_xml_open_tag(rest, "Extension", true) {
+        let tag = &rest[lt..gt];
+        let is_empty = tag.trim_end().ends_with('/');
+        let after_tag = &rest[gt + 1..];
+        let (ext_body, next_rest) = if is_empty {
             ("", after_tag)
         } else {
-            let block_end = after_tag
-                .find("</Application>")
+            let end = find_matching_close_tag(after_tag, "Extension", true)
                 .unwrap_or(after_tag.len());
-            (&after_tag[..block_end], &after_tag[block_end..])
+            (&after_tag[..end], &after_tag[end..])
         };
-        let matches_exe = xml_attr(tag, "Executable").is_some_and(|path| {
-            Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(exe_name))
-        });
-        if matches_exe {
-            let app_id = xml_attr(tag, "Id")?.to_owned();
-            let mut search = block;
-            let mut alias = None;
-            while let Some(pos) = search.find("ExecutionAlias") {
-                let slice = &search[pos..];
-                let Some(end) = slice.find('>') else { break };
-                if let Some(found) = xml_attr(&slice[..end], "Alias") {
-                    alias = Some(found.to_owned());
-                    break;
+        let is_alias_ext = xml_attr(tag, "Category")
+            .is_some_and(|cat| cat.eq_ignore_ascii_case("windows.appExecutionAlias"));
+        let exe_matches = xml_attr(tag, "Executable")
+            .is_none_or(|ext_exe| normalize_manifest_path(ext_exe) == app_exe_norm);
+        if is_alias_ext && exe_matches {
+            let mut search = ext_body;
+            while let Some((a_lt, a_gt)) = find_xml_open_tag(search, "ExecutionAlias", true) {
+                let alias_tag = &search[a_lt..a_gt];
+                if let Some(found) = xml_attr(alias_tag, "Alias").filter(|a| !a.trim().is_empty()) {
+                    return Some(found.trim().to_owned());
                 }
-                search = &slice[end + 1..];
+                search = &search[a_gt + 1..];
             }
-            return Some((app_id, alias));
         }
         rest = next_rest;
     }
     None
+}
+
+fn is_visual_elements_hidden(block: &str) -> bool {
+    let mut rest = block;
+    while let Some((lt, gt)) = find_xml_open_tag(rest, "VisualElements", true) {
+        let tag = &rest[lt..gt];
+        if xml_attr(tag, "AppListEntry").is_some_and(|v| v.eq_ignore_ascii_case("none")) {
+            return true;
+        }
+        rest = &rest[gt + 1..];
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestApp {
+    id: String,
+    executable: PathBuf,
+    alias: Option<String>,
+}
+
+fn select_manifest_application(xml: &str, filter_exe_name: Option<&str>) -> Option<ManifestApp> {
+    let mut rest = xml;
+    let mut candidates: Vec<(ManifestApp, bool, String)> = Vec::new();
+    while let Some((lt, gt)) = find_xml_open_tag(rest, "Application", false) {
+        let tag = &rest[lt..gt];
+        let is_empty = tag.trim_end().ends_with('/');
+        let after_tag = &rest[gt + 1..];
+        let (block, next_rest) = if is_empty {
+            ("", after_tag)
+        } else {
+            let block_end = find_matching_close_tag(after_tag, "Application", false)
+                .unwrap_or(after_tag.len());
+            (&after_tag[..block_end], &after_tag[block_end..])
+        };
+        rest = next_rest;
+
+        let entry_point = xml_attr(tag, "EntryPoint");
+        let entry_ok = match filter_exe_name {
+            None => entry_point.is_some_and(|ep| ep.eq_ignore_ascii_case("Windows.FullTrustApplication")),
+            Some(_) => entry_point.is_none_or(|ep| ep.eq_ignore_ascii_case("Windows.FullTrustApplication")),
+        };
+        if !entry_ok {
+            continue;
+        }
+        if xml_attr_local(tag, "Parameters").is_some_and(|p| !p.trim().is_empty()) {
+            continue;
+        }
+        let Some(id) = xml_attr(tag, "Id").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(exe_str) = xml_attr(tag, "Executable").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let exe_path = Path::new(exe_str);
+        let Some(base_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let exe_ok = match filter_exe_name {
+            Some(want) => base_name.eq_ignore_ascii_case(want),
+            None => {
+                is_gui_exe_name(base_name)
+                    && !exe_path
+                        .components()
+                        .any(|c| matches!(c, Component::Normal(s) if s.eq_ignore_ascii_case("resources")))
+            }
+        };
+        if !exe_ok {
+            continue;
+        }
+        let norm_exe = normalize_manifest_path(exe_str);
+        let alias = extract_execution_alias(block, &norm_exe);
+        let hidden = is_visual_elements_hidden(block);
+        candidates.push((
+            ManifestApp {
+                id: id.to_owned(),
+                executable: exe_path.to_path_buf(),
+                alias,
+            },
+            hidden,
+            norm_exe,
+        ));
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.iter().any(|(_, hidden, _)| !*hidden) {
+        candidates.retain(|(_, hidden, _)| !*hidden);
+    }
+    if candidates.len() > 1 && candidates.iter().any(|(app, _, _)| app.id.eq_ignore_ascii_case("App")) {
+        candidates.retain(|(app, _, _)| app.id.eq_ignore_ascii_case("App"));
+    }
+    if candidates.len() > 1 && candidates.iter().any(|(app, _, _)| app.alias.is_some()) {
+        candidates.retain(|(app, _, _)| app.alias.is_some());
+    }
+    let first_exe = &candidates[0].2;
+    if candidates.iter().all(|(_, _, norm)| norm == first_exe) {
+        return Some(candidates.into_iter().next()?.0);
+    }
+    None
+}
+
+fn manifest_app_info_from_xml(xml: &str, exe_name: &str) -> Option<(String, Option<String>)> {
+    let app = select_manifest_application(xml, Some(exe_name))?;
+    Some((app.id, app.alias))
 }
 
 fn manifest_launch_target(image: &Path) -> (Option<PathBuf>, Option<(String, String)>) {
@@ -407,29 +630,17 @@ $packages = @(Get-AppxPackage -Name 'OpenAI.*' | Where-Object {
     ($_.Name -like 'OpenAI.CodexPrimaryRuntime.v*' -and $_.PublisherId -eq '3k8sg7r9htsxt')
 })
 $records = @(foreach ($pkg in $packages) {
-    $entry = $null
-    $appId = $null
-    $alias = $null
+    $applicationsXml = $null
     if ($pkg.PublisherId -eq '2p2nqsd0c76g0') {
         $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName
-        $entries = @($manifest.Package.Applications.Application | Where-Object {
-            $_.EntryPoint -eq 'Windows.FullTrustApplication' -and
-            [IO.Path]::GetFileName($_.Executable) -in @('ChatGPT.exe','ChatGPT Classic.exe','Codex.exe')
-        })
-        if ($entries.Count -ne 1) { throw ('Unsupported ChatGPT MSIX manifest: ' + $pkg.PackageFullName) }
-        $entry = [string]$entries[0].Executable
-        $appId = [string]$entries[0].Id
-        $alias = @($entries[0].Extensions.Extension | Where-Object {
-            $_.Category -eq 'windows.appExecutionAlias'
-        } | ForEach-Object {
-            $_.AppExecutionAlias.ExecutionAlias.Alias
-        } | Where-Object { $_ }) | Select-Object -First 1
-        if ($alias) { $alias = [string]$alias }
+        if ($manifest.Package.Applications) {
+            $applicationsXml = [string]$manifest.Package.Applications.OuterXml
+        }
     }
     [pscustomobject]@{
         name=$pkg.Name; publisher=$pkg.PublisherId; family=$pkg.PackageFamilyName
-        full=$pkg.PackageFullName; root=$pkg.InstallLocation; entry=$entry
-        app_id=$appId; alias=$alias
+        full=$pkg.PackageFullName; root=$pkg.InstallLocation; entry=$null
+        app_id=$null; alias=$null; applications_xml=$applicationsXml
     }
 })
 ConvertTo-Json -InputObject $records -Compress
@@ -446,7 +657,18 @@ pub(super) fn packages() -> Result<Vec<Package>, String> {
     }
     let mut packages: Vec<Package> = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("Список пакетов ChatGPT: {e}"))?;
-    for package in &packages {
+    for package in &mut packages {
+        if is_desktop(&package.name, &package.publisher) && package.entry.is_none() {
+            let xml = package
+                .applications_xml
+                .as_deref()
+                .ok_or_else(|| format!("Unsupported ChatGPT MSIX manifest: {}", package.full))?;
+            let app = select_manifest_application(xml, None)
+                .ok_or_else(|| format!("Unsupported ChatGPT MSIX manifest: {}", package.full))?;
+            package.entry = Some(app.executable);
+            package.app_id = Some(app.id);
+            package.alias = app.alias;
+        }
         package.validate()?;
     }
     if !packages.iter().any(|p| is_desktop(&p.name, &p.publisher)) {
@@ -911,7 +1133,76 @@ pub(super) fn launch(family: Option<&str>) -> Result<(), String> {
         &[],
         cockpit_tools_cdp_port(),
     )?;
+    refresh_shortcut_icon_if_stale(&exe);
     Ok(())
+}
+
+fn contains_bytes_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn contains_utf16le_ignore_ascii_case(haystack: &[u8], needle_lower: &[u16]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() * 2 {
+        return false;
+    }
+    let matches_at = |start: usize| -> bool {
+        needle_lower.iter().enumerate().all(|(i, &want)| {
+            let offset = start + i * 2;
+            let raw = u16::from_le_bytes([haystack[offset], haystack[offset + 1]]);
+            let lower = if (b'A' as u16..=b'Z' as u16).contains(&raw) {
+                raw + 32
+            } else {
+                raw
+            };
+            lower == want
+        })
+    };
+    let last_start = haystack.len() - needle_lower.len() * 2;
+    (0..=last_start).any(matches_at)
+}
+
+fn lnk_references_folder(bytes: &[u8], folder: &str) -> bool {
+    if folder.is_empty() {
+        return false;
+    }
+    let lower = folder.to_ascii_lowercase();
+    let utf16_lower: Vec<u16> = lower.encode_utf16().collect();
+    contains_utf16le_ignore_ascii_case(bytes, &utf16_lower)
+        || contains_bytes_ignore_ascii_case(bytes, lower.as_bytes())
+}
+
+fn refresh_shortcut_icon_if_stale(exe: &Path) {
+    let Some(pkg_folder) = exe
+        .components()
+        .skip_while(|c| !c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+        .nth(1)
+        .and_then(|c| c.as_os_str().to_str())
+    else {
+        return;
+    };
+    let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let lnk = PathBuf::from(appdata)
+        .join(r"Microsoft\Windows\Start Menu\Programs\ChatGPT (PAID).lnk");
+    let Ok(bytes) = fs::read(&lnk) else {
+        return;
+    };
+    if lnk_references_folder(&bytes, pkg_folder) {
+        return;
+    }
+    let _ = configure_shortcut(true);
+}
+
+fn image_in_verified_package(image: &Path, packages: &[Package]) -> bool {
+    let image_key = super::strip_extended_prefix(image);
+    packages.iter().any(|pkg| {
+        is_desktop(&pkg.name, &pkg.publisher)
+            && image_key.starts_with(&format!("{}\\", pkg.deployment()))
+    })
 }
 
 #[derive(Default)]
@@ -1058,9 +1349,16 @@ pub(super) fn launch_cockpit_relaunch() -> Result<(), String> {
         })
         .ok_or("Сначала включите защиту PAID для ChatGPT Desktop.")?;
     super::verify_chatgpt_paid_listener(state.port)?;
+    let verified = state.verified_chatgpt_packages()?;
+    if !image_in_verified_package(&spec.exe, &verified) {
+        return Err(format!(
+            "Отклонён неподтверждённый пакет ChatGPT: {}",
+            spec.exe.display()
+        ));
+    }
     let mut synthetic_args = vec![String::new()];
     synthetic_args.extend(spec.extra_args);
-    let (_, safe_args) = cockpit_forwarded_args(&synthetic_args);
+    let safe_args = safe_relaunch_args(&synthetic_args);
     let safe_envs: Vec<(String, String)> = spec
         .extra_envs
         .into_iter()
@@ -1080,8 +1378,9 @@ pub(super) fn launch_cockpit_relaunch() -> Result<(), String> {
         state.port,
         &safe_args,
         &safe_envs,
-        None,
+        cockpit_tools_cdp_port(),
     )?;
+    refresh_shortcut_icon_if_stale(&spec.exe);
     Ok(())
 }
 
@@ -1214,6 +1513,18 @@ fn cockpit_forwarded_args(args: &[String]) -> (bool, Vec<String>) {
         }
     }
     (is_cockpit_debug, forwarded)
+}
+
+fn safe_relaunch_args(args: &[String]) -> Vec<String> {
+    let mut out = cockpit_forwarded_args(args).1;
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| arg.eq_ignore_ascii_case("--open-skydive"))
+    {
+        out.push("--open-skydive".to_owned());
+    }
+    out
 }
 
 fn parse_env_vars_block(wide_env: &[u16], keys: &[&str]) -> Vec<(String, String)> {
@@ -1551,19 +1862,18 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
     let Some(snapshot) = snapshot_processes() else {
         return;
     };
-    let has_candidates = snapshot
-        .iter()
-        .any(|(_, _, n)| n == "chatgpt.exe" || n == "codex.exe");
+    let has_candidates = snapshot.iter().any(|(_, _, n)| is_gui_exe_name(n));
     if !has_candidates {
         return;
     }
     let paid_port = crate::proxy::paid_port();
     let cockpit_running = snapshot.iter().any(|(_, _, n)| n == "cockpit-tools.exe");
     let mut authorized_pids = HashSet::new();
+    let mut authorized_images = HashSet::new();
     let mut unauthorized = Vec::new();
 
     for &(pid, _, ref name) in &snapshot {
-        if name != "chatgpt.exe" && name != "codex.exe" {
+        if !is_gui_exe_name(name) {
             continue;
         }
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -1586,6 +1896,7 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
         }
         if has_paid_proxy_arg(&args, paid_port) {
             authorized_pids.insert(pid);
+            authorized_images.insert(super::strip_extended_prefix(&image));
             continue;
         }
         unauthorized.push((pid, image, age, args));
@@ -1601,62 +1912,108 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
         return;
     }
 
+    let mut verified_state: Option<Result<Vec<Package>, String>> = None;
     let mut prompt_needed = false;
+    let mut prompt_text: Option<String> = None;
     for (pid, image, age, args) in unauthorized {
         if has_authorized_ancestor(pid, &snapshot, &authorized_pids) {
             continue;
         }
         let (cockpit_debug, forwarded_args) = cockpit_forwarded_args(&args);
-        if cockpit_running && cockpit_debug {
-            if age.is_some_and(|d| d < COCKPIT_SETTLE_AGE) {
-                continue;
-            }
-            let can_relaunch = crate::proxy::listener_answers()
-                && guard
-                    .last_relaunch
-                    .is_none_or(|t| t.elapsed() >= GUARD_RELAUNCH_COOLDOWN);
-            if can_relaunch {
-                let envs = process_peb_envs(pid);
-                terminate_process_tree(pid, &snapshot, true);
-                let launch_res = if in_service_session() {
-                    spawn_cockpit_relaunch_in_user_session(&CockpitRelaunchSpec {
-                        exe: image.clone(),
-                        port: paid_port,
-                        extra_args: forwarded_args,
-                        extra_envs: envs,
-                    })
-                } else {
-                    let (alias, aumid) = manifest_launch_target(&image);
-                    let aumid_ref = aumid
-                        .as_ref()
-                        .map(|(family, id)| (family.as_str(), id.as_str()));
-                    spawn_packaged(
-                        &image,
-                        alias.as_deref(),
-                        aumid_ref,
-                        paid_port,
-                        &forwarded_args,
-                        &envs,
-                        None,
-                    )
-                };
-                match launch_res {
-                    Ok(()) => {
-                        guard.last_relaunch = Some(Instant::now());
-                        log(&format!(
-                            "Relaunched Cockpit Tools ChatGPT Desktop (old pid={pid}) in PAID mode"
-                        ));
-                        continue;
+        let is_cockpit = cockpit_running && cockpit_debug;
+        if is_cockpit && age.is_some_and(|d| d < COCKPIT_SETTLE_AGE) {
+            continue;
+        }
+        if !cockpit_debug
+            && authorized_images.contains(&super::strip_extended_prefix(&image))
+            && age.is_some_and(|d| d < Duration::from_secs(2))
+        {
+            continue;
+        }
+        let can_relaunch = crate::proxy::listener_answers()
+            && guard
+                .last_relaunch
+                .is_none_or(|t| t.elapsed() >= GUARD_RELAUNCH_COOLDOWN);
+        let mut terminated = false;
+        if can_relaunch {
+            let check = verified_state.get_or_insert_with(|| {
+                let state = super::PolicyState::current()
+                    .filter(|s| s.matches_route(&active) && s.port == paid_port)
+                    .ok_or_else(|| "Состояние защиты PAID не совпадает с выбранными приложениями и портом.".to_owned())?;
+                state.verified_chatgpt_packages()
+            });
+            match check {
+                Ok(packages) if image_in_verified_package(&image, packages) => {
+                    let (relaunch_args, envs) = if is_cockpit {
+                        (forwarded_args, process_peb_envs(pid))
+                    } else {
+                        (safe_relaunch_args(&args), Vec::new())
+                    };
+                    terminate_process_tree(pid, &snapshot, true);
+                    terminated = true;
+                    let launch_res = if in_service_session() {
+                        spawn_cockpit_relaunch_in_user_session(&CockpitRelaunchSpec {
+                            exe: image.clone(),
+                            port: paid_port,
+                            extra_args: relaunch_args,
+                            extra_envs: envs,
+                        })
+                    } else {
+                        let (alias, aumid) = manifest_launch_target(&image);
+                        let aumid_ref = aumid
+                            .as_ref()
+                            .map(|(family, id)| (family.as_str(), id.as_str()));
+                        spawn_packaged(
+                            &image,
+                            alias.as_deref(),
+                            aumid_ref,
+                            paid_port,
+                            &relaunch_args,
+                            &envs,
+                            cockpit_tools_cdp_port(),
+                        )
+                    };
+                    match launch_res {
+                        Ok(()) => {
+                            guard.last_relaunch = Some(Instant::now());
+                            if is_cockpit {
+                                log(&format!(
+                                    "Relaunched Cockpit Tools ChatGPT Desktop (old pid={pid}) in PAID mode"
+                                ));
+                            } else {
+                                log(&format!(
+                                    "Relaunched ChatGPT Desktop (old pid={pid}, exe={}) in PAID mode",
+                                    image.display()
+                                ));
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            log(&format!(
+                                "Failed to relaunch ChatGPT Desktop (pid={pid}, cockpit={is_cockpit}): {e}"
+                            ));
+                        }
                     }
-                    Err(e) => {
-                        log(&format!(
-                            "Failed to relaunch Cockpit Tools ChatGPT Desktop (pid={pid}): {e}"
-                        ));
-                    }
+                }
+                Ok(_) => {
+                    log(&format!(
+                        "Skipping auto-relaunch for unverified ChatGPT image (pid={pid}, exe={})",
+                        image.display()
+                    ));
+                }
+                Err(err) => {
+                    log(&format!(
+                        "Cannot auto-relaunch ChatGPT Desktop after update (pid={pid}): {err}"
+                    ));
+                    prompt_text = Some(format!(
+                        "ChatGPT Desktop обновился, требуется обновить защиту PAID в AI Unlocker.\n\n{err}"
+                    ));
                 }
             }
         }
-        terminate_process_tree(pid, &snapshot, false);
+        if !terminated {
+            terminate_process_tree(pid, &snapshot, false);
+        }
         log(&format!(
             "Blocked non-PAID ChatGPT Desktop launch (pid={pid}, exe={})",
             image.display()
@@ -1673,11 +2030,11 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
         guard.last_prompt = Some(Instant::now());
         guard.prompt_open.store(true, Ordering::Relaxed);
         let open_flag = Arc::clone(&guard.prompt_open);
+        let notice = prompt_text.unwrap_or_else(|| {
+            "Обычный запуск ChatGPT Desktop заблокирован, пока включён режим PAID.\n\nЗапускайте приложение через ярлык «ChatGPT (PAID)» в меню «Пуск».".to_owned()
+        });
         std::thread::spawn(move || {
-            if let Err(e) = show_user_notice(
-                crate::APP_NAME,
-                "Обычный запуск ChatGPT Desktop заблокирован, пока включён режим PAID.\n\nЗапускайте приложение через ярлык «ChatGPT (PAID)» в меню «Пуск».",
-            ) {
+            if let Err(e) = show_user_notice(crate::APP_NAME, &notice) {
                 crate::dns_forwarder::log_proxy(&format!("ChatGPT PAID notice failed: {e}"));
             }
             open_flag.store(false, Ordering::Relaxed);
@@ -1736,6 +2093,7 @@ mod tests {
                 entry: None,
                 app_id: None,
                 alias: None,
+                applications_xml: None,
             })
             .collect();
         assert_eq!(
@@ -2104,5 +2462,219 @@ try {
             "Откройте «ChatGPT (PAID)» из меню «Пуск» без прав администратора."
         );
         assert!(read_uac_enable_lua().is_some());
+    }
+
+    fn make_test_dir(tag: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{tag}-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn create_junction(link: &Path, target: &Path) {
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+
+    #[test]
+    fn collect_exes_handles_internal_junction_and_rejects_external_junction() {
+        let root = make_test_dir("aiu-chatgpt-junction");
+        let outside = make_test_dir("aiu-chatgpt-outside");
+        let rel_dir = root.join("releases").join("v1");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let exe = rel_dir.join("codex.exe");
+        fs::write(&exe, b"fixture").unwrap();
+
+        let internal_link = root.join("current");
+        create_junction(&internal_link, &rel_dir);
+
+        let mut out = Vec::new();
+        collect_exes(&root, &mut out).expect("internal junction should succeed");
+        assert_eq!(out, vec![exe.clone()]);
+
+        let escape_link = root.join("escape");
+        create_junction(&escape_link, &outside);
+
+        let mut rejected = Vec::new();
+        let err = collect_exes(&root, &mut rejected)
+            .expect_err("external junction should be rejected");
+        assert!(err.contains("Ссылка за пределы пакета"), "{err}");
+
+        fs::remove_dir(&escape_link).unwrap();
+        fs::remove_dir(&internal_link).unwrap();
+        fs::remove_file(&exe).unwrap();
+        fs::remove_dir(&rel_dir).unwrap();
+        fs::remove_dir(root.join("releases")).unwrap();
+        fs::remove_dir(&root).unwrap();
+        fs::remove_dir(&outside).unwrap();
+    }
+
+    #[test]
+    fn resolve_reparse_target_falls_back_to_read_link_on_error_448() {
+        let root = make_test_dir("aiu-chatgpt-448");
+        let target = root.join("releases").join("v1");
+        fs::create_dir_all(&target).unwrap();
+        let link = root.join("current");
+        create_junction(&link, &target);
+
+        let resolved = resolve_reparse_target_with(&link, |p| {
+            if p == link {
+                Err(std::io::Error::from_raw_os_error(448))
+            } else {
+                fs::canonicalize(p)
+            }
+        })
+        .expect("should resolve via read_link after error 448");
+        assert_eq!(resolved, fs::canonicalize(&target).unwrap());
+
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir(&target).unwrap();
+        fs::remove_dir(root.join("releases")).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn select_manifest_application_handles_real_multi_app_openai_codex_manifest() {
+        let xml = r##"
+<Applications xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Application Id="App" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+    <uap:VisualElements DisplayName="ChatGPT" Description="ChatGPT" BackgroundColor="#3143FF" />
+    <Extensions>
+      <uap3:Extension Category="windows.appExecutionAlias"><uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="chatgpt-desktop.exe" /></uap3:AppExecutionAlias></uap3:Extension>
+      <desktop6:Extension Category="windows.service" Executable="app/resources/codex-windows-sandbox-service.exe" EntryPoint="Windows.FullTrustApplication"><desktop6:Service Name="CodexSandboxService.OpenAI.Codex" StartupType="auto" StartAccount="localSystem" /></desktop6:Extension>
+      <uap5:Extension Category="windows.startupTask" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication"><uap5:StartupTask TaskId="App" Enabled="false" DisplayName="ChatGPT" /></uap5:Extension>
+    </Extensions>
+  </Application>
+  <Application Id="Skydive" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--open-skydive">
+    <uap:VisualElements DisplayName="Skydive" />
+    <Extensions>
+      <uap5:Extension Category="windows.appExecutionAlias" Executable="app/resources/skydive/Skydive.exe" EntryPoint="Windows.FullTrustApplication"><uap5:AppExecutionAlias><uap5:ExecutionAlias Alias="openai-skydive-taskbar.exe" /></uap5:AppExecutionAlias></uap5:Extension>
+    </Extensions>
+  </Application>
+  <Application Id="CodexChromeNativeHost" Executable="app\resources\plugins\openai-bundled\plugins\chrome\extension-host\windows\x64\extension-host.exe" EntryPoint="Windows.FullTrustApplication">
+    <uap:VisualElements DisplayName="ChatGPT Chrome native host" AppListEntry="none" />
+    <Extensions>
+      <uap3:Extension Category="windows.appExecutionAlias" Executable="app\resources\plugins\openai-bundled\plugins\chrome\extension-host\windows\x64\extension-host.exe" EntryPoint="Windows.FullTrustApplication"><uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="codex-chrome-native-host.exe" /></uap3:AppExecutionAlias></uap3:Extension>
+    </Extensions>
+  </Application>
+  <Application Id="CodexCoreCommandRunner" Executable="app/resources/codex-command-runner.exe" EntryPoint="Windows.FullTrustApplication">
+    <uap:VisualElements DisplayName="ChatGPT Core command runner" AppListEntry="none" />
+    <Extensions>
+      <uap3:Extension Category="windows.appExecutionAlias" Executable="app/resources/codex-command-runner.exe" EntryPoint="Windows.FullTrustApplication"><uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="codex-core-command-runner.exe" /></uap3:AppExecutionAlias></uap3:Extension>
+    </Extensions>
+  </Application>
+</Applications>"##;
+
+        let primary = select_manifest_application(xml, None).expect("primary desktop app");
+        assert_eq!(primary.id, "App");
+        assert_eq!(primary.executable, PathBuf::from("app/ChatGPT.exe"));
+        assert_eq!(primary.alias.as_deref(), Some("chatgpt-desktop.exe"));
+
+        assert_eq!(
+            manifest_app_info_from_xml(xml, "ChatGPT.exe"),
+            Some(("App".into(), Some("chatgpt-desktop.exe".into())))
+        );
+        assert_eq!(
+            manifest_app_info_from_xml(xml, "extension-host.exe"),
+            Some((
+                "CodexChromeNativeHost".into(),
+                Some("codex-chrome-native-host.exe".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn select_manifest_application_edge_cases() {
+        // TaskId attribute before Id must not confuse xml_attr.
+        let task_id_xml = r#"<Applications><Application TaskId="wrong" Id="Real" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication" /></Applications>"#;
+        assert_eq!(
+            select_manifest_application(task_id_xml, None)
+                .expect("should pick Real")
+                .id,
+            "Real"
+        );
+
+        // Hidden entry excluded when a visible one exists.
+        let hidden_xml = r#"
+<Applications>
+  <Application Id="Hidden" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+    <uap:VisualElements AppListEntry="none" />
+  </Application>
+  <Application Id="Visible" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+    <uap:VisualElements DisplayName="ChatGPT" />
+  </Application>
+</Applications>"#;
+        assert_eq!(
+            select_manifest_application(hidden_xml, None)
+                .expect("should prefer visible")
+                .id,
+            "Visible"
+        );
+
+        // Extension with mismatched Executable must not donate its alias.
+        let helper_alias_xml = r#"
+<Applications>
+  <Application Id="App" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+    <Extensions>
+      <uap5:Extension Category="windows.appExecutionAlias" Executable="app/resources/other.exe"><uap5:AppExecutionAlias><uap5:ExecutionAlias Alias="wrong.exe" /></uap5:AppExecutionAlias></uap5:Extension>
+    </Extensions>
+  </Application>
+</Applications>"#;
+        assert_eq!(
+            select_manifest_application(helper_alias_xml, None)
+                .expect("should match App")
+                .alias,
+            None
+        );
+
+        // Two distinct GUI executables without App/alias tie-break are ambiguous.
+        let ambiguous_xml = r#"
+<Applications>
+  <Application Id="One" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication" />
+  <Application Id="Two" Executable="app/Codex.exe" EntryPoint="Windows.FullTrustApplication" />
+</Applications>"#;
+        assert!(select_manifest_application(ambiguous_xml, None).is_none());
+    }
+
+    #[test]
+    fn safe_relaunch_args_and_lnk_folder_check() {
+        let args = split_windows_args(
+            r#""C:\Apps\ChatGPT.exe" --open-skydive --proxy-server=http://evil:1234 --remote-debugging-port=5106 --host-resolver-rules=bad"#,
+        );
+        assert_eq!(
+            safe_relaunch_args(&args),
+            vec!["--remote-debugging-port=5106", "--open-skydive"]
+        );
+        assert!(is_gui_exe_name("ChatGPT.exe"));
+        assert!(is_gui_exe_name("chatgpt classic.exe"));
+        assert!(is_gui_exe_name("CODEX.EXE"));
+        assert!(!is_gui_exe_name("helper.exe"));
+
+        let mut utf16_bytes = vec![0x01u8]; // intentionally odd offset
+        utf16_bytes.extend(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        assert!(lnk_references_folder(
+            &utf16_bytes,
+            "openai.codex_26.1215.5372.0_x64__2p2nqsd0c76g0"
+        ));
+        assert!(!lnk_references_folder(
+            &utf16_bytes,
+            "OpenAI.Codex_26.1215.9999.0_x64__2p2nqsd0c76g0"
+        ));
     }
 }

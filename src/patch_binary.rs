@@ -573,6 +573,7 @@ mod plugin_proxy_patch {
     const GOPCLNTAB_MAGIC: [u8; 8] = [0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08];
     const GOPCLNTAB_MAGIC_ARM64: [u8; 8] = [0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x04, 0x08];
     const PROXY_STUB_LEN: usize = 27;
+    const AX_PROXY_STUB_LEN: usize = 24;
     const LEGACY_PROXY_STUB_LEN: usize = 24;
     const DIAL_STUB_LEN: usize = 70;
     const ARM64_PROXY_STUB_LEN: usize = 24;
@@ -580,6 +581,7 @@ mod plugin_proxy_patch {
     const DEFAULT_TRANSPORT_PROXY_OFF: u32 = 0x80;
     // Candidate ModRM base registers for `*Proxy` in `proxy.New` (`rcx`, `rdx`, `rbx`, `rsi`, `rdi`).
     const PROXY_REGS: [u8; 5] = [6, 7, 3, 1, 2];
+    const AX_RET_SEQ: [u8; 6] = [0x31, 0xdb, 0x31, 0xc9, 0xc9, 0xc3];
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PeArch {
@@ -1087,6 +1089,15 @@ mod plugin_proxy_patch {
         [0x48, 0x89, 0xc0 | (reg << 3), 0x31, 0xdb, 0x31, 0xc9, 0xc9, 0xc3]
     }
 
+    fn stores_transport_at_0x20(fn_bytes: &[u8], base_reg: u8) -> bool {
+        fn_bytes.windows(4).any(|w| {
+            matches!(w[0], 0x48 | 0x4c)
+                && w[1] == 0x89
+                && (w[2] & 0xc7) == (0x40 | base_reg)
+                && w[3] == 0x20
+        })
+    }
+
     fn build_proxy_stub(reg: u8, lea_disp32: i32, proxy_field_off: u32) -> [u8; PROXY_STUB_LEN] {
         let mut stub = [0u8; PROXY_STUB_LEN];
         stub[0..4].copy_from_slice(&[0x48, 0x8b, 0x50 | reg, 0x20]);
@@ -1095,6 +1106,17 @@ mod plugin_proxy_patch {
         stub[11..14].copy_from_slice(&[0x48, 0x89, 0x82]);
         stub[14..18].copy_from_slice(&proxy_field_off.to_le_bytes());
         stub[18..27].copy_from_slice(&proxy_ret_seq(reg));
+        stub
+    }
+
+    fn build_ax_proxy_stub(lea_disp32: i32, proxy_field_off: u32) -> [u8; AX_PROXY_STUB_LEN] {
+        let mut stub = [0u8; AX_PROXY_STUB_LEN];
+        stub[0..4].copy_from_slice(&[0x48, 0x8b, 0x50, 0x20]); // mov rdx, [rax+0x20]
+        stub[4..7].copy_from_slice(&[0x48, 0x8d, 0x0d]); // lea rcx, [rip+disp32]
+        stub[7..11].copy_from_slice(&lea_disp32.to_le_bytes());
+        stub[11..14].copy_from_slice(&[0x48, 0x89, 0x8a]); // mov [rdx+proxy_field_off], rcx
+        stub[14..18].copy_from_slice(&proxy_field_off.to_le_bytes());
+        stub[18..24].copy_from_slice(&AX_RET_SEQ);
         stub
     }
 
@@ -1135,11 +1157,14 @@ mod plugin_proxy_patch {
         if references_funcval(fn_bytes, layout.fn_va, layout.funcval_va) {
             return true;
         }
-        if fn_bytes.len() < 9 {
+        if fn_bytes.len() < 6 {
             return false;
         }
-        for i in 0..=fn_bytes.len() - 9 {
-            if fn_bytes[i] == 0xe9 && fn_bytes[i + 5..i + 9] == [0x31, 0xc9, 0xc9, 0xc3] {
+        for i in 0..=fn_bytes.len() - 6 {
+            if i + 9 <= fn_bytes.len()
+                && fn_bytes[i] == 0xe9
+                && fn_bytes[i + 5..i + 9] == [0x31, 0xc9, 0xc9, 0xc3]
+            {
                 let rel32 = i32::from_le_bytes([
                     fn_bytes[i + 1],
                     fn_bytes[i + 2],
@@ -1181,6 +1206,28 @@ mod plugin_proxy_patch {
                     }
                 }
             }
+            if fn_bytes[i] == 0xe9 && fn_bytes[i + 5] == 0xc3 {
+                let rel32 = i32::from_le_bytes([
+                    fn_bytes[i + 1],
+                    fn_bytes[i + 2],
+                    fn_bytes[i + 3],
+                    fn_bytes[i + 4],
+                ]);
+                let ret_va = layout.fn_va + i as u64;
+                let target_va = (ret_va as i128) + 5 + (rel32 as i128);
+                if let Some((cave_fo, cave_va)) = layout.cave {
+                    if target_va == cave_va as i128 {
+                        if let Ok(lea_disp32) =
+                            i32::try_from((layout.funcval_va as i128) - (cave_va as i128 + 11))
+                        {
+                            let expected = build_ax_proxy_stub(lea_disp32, layout.proxy_field_off);
+                            if data[cave_fo..cave_fo + AX_PROXY_STUB_LEN] == expected {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
         }
         false
     }
@@ -1192,17 +1239,10 @@ mod plugin_proxy_patch {
         let Some((cave_fo, cave_va)) = layout.cave else {
             return PartStatus::Failed("no_slack");
         };
-        if !data[cave_fo..cave_fo + PROXY_STUB_LEN]
-            .iter()
-            .all(|&b| b == 0xcc)
-        {
-            return PartStatus::Failed("no_cave_fill");
-        }
         let fn_bytes = &data[layout.fn_fo..layout.fn_fo + layout.fn_size];
         let mut matched: Option<(u8, usize)> = None;
         for reg in PROXY_REGS {
-            let mov_tr = [0x48, 0x89, 0x40 | reg, 0x20];
-            if !fn_bytes.windows(4).any(|w| w == mov_tr) {
+            if !stores_transport_at_0x20(fn_bytes, reg) {
                 continue;
             }
             let ret_seq = proxy_ret_seq(reg);
@@ -1222,9 +1262,34 @@ mod plugin_proxy_patch {
                 matched = Some((reg, pos));
             }
         }
+        if matched.is_none() && stores_transport_at_0x20(fn_bytes, 0) {
+            let mut ax_ret: Option<usize> = None;
+            for (i, win) in fn_bytes.windows(AX_RET_SEQ.len()).enumerate() {
+                if win == AX_RET_SEQ {
+                    if ax_ret.is_some() {
+                        return PartStatus::Failed("no_pattern");
+                    }
+                    ax_ret = Some(i);
+                }
+            }
+            if let Some(pos) = ax_ret {
+                matched = Some((0, pos));
+            }
+        }
         let Some((reg, ret_rel)) = matched else {
             return PartStatus::Failed("no_pattern");
         };
+        let stub_len = if reg == 0 {
+            AX_PROXY_STUB_LEN
+        } else {
+            PROXY_STUB_LEN
+        };
+        if !data[cave_fo..cave_fo + stub_len]
+            .iter()
+            .all(|&b| b == 0xcc)
+        {
+            return PartStatus::Failed("no_cave_fill");
+        }
         let ret_va = layout.fn_va + ret_rel as u64;
         let Ok(jmp_rel32) = i32::try_from((cave_va as i128) - (ret_va as i128 + 5)) else {
             return PartStatus::Failed("no_pattern");
@@ -1233,8 +1298,13 @@ mod plugin_proxy_patch {
         else {
             return PartStatus::Failed("no_pattern");
         };
-        let stub = build_proxy_stub(reg, lea_disp32, layout.proxy_field_off);
-        data[cave_fo..cave_fo + PROXY_STUB_LEN].copy_from_slice(&stub);
+        if reg == 0 {
+            let stub = build_ax_proxy_stub(lea_disp32, layout.proxy_field_off);
+            data[cave_fo..cave_fo + AX_PROXY_STUB_LEN].copy_from_slice(&stub);
+        } else {
+            let stub = build_proxy_stub(reg, lea_disp32, layout.proxy_field_off);
+            data[cave_fo..cave_fo + PROXY_STUB_LEN].copy_from_slice(&stub);
+        }
         let patch_at = layout.fn_fo + ret_rel;
         data[patch_at] = 0xe9;
         data[patch_at + 1..patch_at + 5].copy_from_slice(&jmp_rel32.to_le_bytes());
@@ -1243,11 +1313,14 @@ mod plugin_proxy_patch {
 
     fn unpatch_proxy_new(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
         let fn_bytes = &data[layout.fn_fo..layout.fn_fo + layout.fn_size];
-        if fn_bytes.len() < 9 {
+        if fn_bytes.len() < 6 {
             return false;
         }
-        for i in 0..=fn_bytes.len() - 9 {
-            if fn_bytes[i] == 0xe9 && fn_bytes[i + 5..i + 9] == [0x31, 0xc9, 0xc9, 0xc3] {
+        for i in 0..=fn_bytes.len() - 6 {
+            if i + 9 <= fn_bytes.len()
+                && fn_bytes[i] == 0xe9
+                && fn_bytes[i + 5..i + 9] == [0x31, 0xc9, 0xc9, 0xc3]
+            {
                 let rel32 = i32::from_le_bytes([
                     fn_bytes[i + 1],
                     fn_bytes[i + 2],
@@ -1303,6 +1376,31 @@ mod plugin_proxy_patch {
                                         .fill(0xcc);
                                     return true;
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            if fn_bytes[i] == 0xe9 && fn_bytes[i + 5] == 0xc3 {
+                let rel32 = i32::from_le_bytes([
+                    fn_bytes[i + 1],
+                    fn_bytes[i + 2],
+                    fn_bytes[i + 3],
+                    fn_bytes[i + 4],
+                ]);
+                let ret_va = layout.fn_va + i as u64;
+                let target_va = (ret_va as i128) + 5 + (rel32 as i128);
+                if let Some((cave_fo, cave_va)) = layout.cave {
+                    if target_va == cave_va as i128 {
+                        if let Ok(lea_disp32) =
+                            i32::try_from((layout.funcval_va as i128) - (cave_va as i128 + 11))
+                        {
+                            let expected = build_ax_proxy_stub(lea_disp32, layout.proxy_field_off);
+                            if data[cave_fo..cave_fo + AX_PROXY_STUB_LEN] == expected {
+                                data[layout.fn_fo + i..layout.fn_fo + i + 5]
+                                    .copy_from_slice(&[0x31, 0xdb, 0x31, 0xc9, 0xc9]);
+                                data[cave_fo..cave_fo + AX_PROXY_STUB_LEN].fill(0xcc);
+                                return true;
                             }
                         }
                     }
@@ -3268,18 +3366,23 @@ mod plugin_proxy_tests {
                 put_u32(&mut pe, sd_fo + 20, 0x3600_0080);
             }
         } else {
-            pe[fn_fo..fn_fo + 4].copy_from_slice(&[0x48, 0x89, 0x40 | reg, 0x20]); // mov [reg+0x20], rax
-            pe[fn_fo + 16..fn_fo + 25].copy_from_slice(&[
-                0x48,
-                0x89,
-                0xc0 | (reg << 3),
-                0x31,
-                0xdb,
-                0x31,
-                0xc9,
-                0xc9,
-                0xc3,
-            ]);
+            if reg == 0 {
+                pe[fn_fo..fn_fo + 4].copy_from_slice(&[0x48, 0x89, 0x70, 0x20]); // mov [rax+0x20], rsi
+                pe[fn_fo + 16..fn_fo + 22].copy_from_slice(&[0x31, 0xdb, 0x31, 0xc9, 0xc9, 0xc3]);
+            } else {
+                pe[fn_fo..fn_fo + 4].copy_from_slice(&[0x48, 0x89, 0x40 | reg, 0x20]); // mov [reg+0x20], rax
+                pe[fn_fo + 16..fn_fo + 25].copy_from_slice(&[
+                    0x48,
+                    0x89,
+                    0xc0 | (reg << 3),
+                    0x31,
+                    0xdb,
+                    0x31,
+                    0xc9,
+                    0xc9,
+                    0xc3,
+                ]);
+            }
             pe[0x300..0x400].fill(0xcc);
 
             if include_safe_dial {
@@ -3347,7 +3450,13 @@ mod plugin_proxy_tests {
 
     #[test]
     fn patches_and_reverts_synthetic_pe64_idempotently() {
-        for (reg, include_safe_dial) in [(6u8, false), (6u8, true), (7u8, true)] {
+        for (reg, include_safe_dial) in [
+            (0u8, false),
+            (0u8, true),
+            (6u8, false),
+            (6u8, true),
+            (7u8, true),
+        ] {
             let original = synthetic_pe64(reg, include_safe_dial);
             let mut data = original.clone();
 

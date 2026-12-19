@@ -1,6 +1,7 @@
 //! Navigation and pages for the main window.
 
 use eframe::egui;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::status::{self, Action, Tone};
@@ -84,6 +85,7 @@ pub(super) struct ViewState {
     relay_path_copied: Option<Instant>,
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
+    confirm_force_patch: Option<(PathBuf, String)>,
     product_icons: std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
 }
 
@@ -115,6 +117,10 @@ impl ViewState {
 
     fn is_setting_up(&self, cap: Cap) -> bool {
         self.setup.is_some_and(|step| step.cap() == cap)
+    }
+
+    pub(super) fn prompt_force_patch(&mut self, path: PathBuf, label: String) {
+        self.confirm_force_patch = Some((path, label));
     }
 
     pub(super) fn proxy_saved(&mut self, cap: Cap, result: Result<(), String>) {
@@ -200,6 +206,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     });
         });
     deactivation_dialog(app, ui.ctx());
+    force_patch_dialog(app, ui.ctx());
 }
 
 fn strip_frame(colors: &theme::Palette) -> egui::Frame {
@@ -3169,6 +3176,40 @@ fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+fn force_patch_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some((path, label)) = app.main_view.confirm_force_patch.clone() else {
+        return;
+    };
+    let dialog = egui::Modal::new(egui::Id::new("confirm-force-patch")).show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        section_title(ui, "Antigravity запущен");
+        ui.label(format!(
+            "{label} сейчас запущен и удерживает файлы, поэтому патч нельзя записать. Закрыть принудительно, чтобы продолжить?"
+        ));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let confirm = widgets::command(
+                ui,
+                widgets::POWER,
+                "Закрыть принудительно",
+                false,
+                !app.is_busy(),
+            )
+            .clicked();
+            let cancel = ui.button("Отмена").clicked();
+            (confirm, cancel)
+        })
+        .inner
+    });
+    let (confirm, cancel) = dialog.inner;
+    if confirm {
+        app.busy = Some("Патч".into());
+        app.worker.send(Cmd::ForcePatchInstall(path));
+    }
+    if confirm || cancel || dialog.should_close() {
+        app.main_view.confirm_force_patch = None;
+    }
+}
+
 /// The pencil dialog: type or paste a folder, we resolve it to an install root.
 pub fn path_dialog(app: &mut App, ctx: &egui::Context) {
     let Some(mut text) = app.path_dialog.take() else {
@@ -5092,5 +5133,177 @@ mod panel_tests {
             settings_texts.contains("Проверить обновления"),
             "{settings_texts}"
         );
+    }
+
+    fn force_patch_test_app() -> (App, std::sync::mpsc::Receiver<Cmd>) {
+        let (worker, rx) = crate::ops::test_worker();
+        let app = App {
+            screen: super::super::Screen::Main,
+            paid_activation: super::super::paid_activation::PaidActivation::default(),
+            #[cfg(debug_assertions)]
+            store_test: None,
+            update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
+            update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
+            app_update: super::super::update_controls::Update::default(),
+            startup: super::super::windows_controls::Startup::default(),
+            worker,
+            events: std::sync::mpsc::channel().1,
+            status: None,
+            gate: crate::gate::View::default(),
+            gate_at: Instant::now(),
+            gate_rx: std::sync::mpsc::channel().1,
+            log: Vec::new(),
+            log_all_selected: false,
+            busy: None,
+            main_view: ViewState::default(),
+            own_proxy_input: String::new(),
+            custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
+            group_key_input: String::new(),
+            providers_local: Vec::new(),
+            providers_reordering: false,
+            vpn_path_copied: None,
+            path_dialog: None,
+            path_dialog_error: None,
+            report_saved: None,
+            report_clipboard_at: None,
+            last_paid_restart_check: None,
+            frames: 4,
+            theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
+            paid_linux_direct_net: false,
+            last_icon_dark: None,
+        };
+        (app, rx)
+    }
+
+    fn run_force_patch_modal_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        *time += 0.1;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820.0, 600.0),
+                )),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |_| {});
+                force_patch_dialog(app, root);
+            },
+        );
+        let rects = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        rects
+    }
+
+    fn click_force_patch_button(
+        ctx: &egui::Context,
+        app: &mut App,
+        time: &mut f64,
+        pos: egui::Pos2,
+    ) {
+        for pressed in [true, false] {
+            run_force_patch_modal_frame(
+                ctx,
+                app,
+                time,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn force_patch_dialog_hidden_when_not_prompted() {
+        let (mut app, _rx) = force_patch_test_app();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut time = 0.0;
+        let texts = run_force_patch_modal_frame(&ctx, &mut app, &mut time, Vec::new());
+        assert!(texts.is_empty(), "{texts:?}");
+    }
+
+    #[test]
+    fn force_patch_dialog_confirm_sends_force_patch_cmd_and_closes() {
+        let (mut app, rx) = force_patch_test_app();
+        let target = PathBuf::from(r"C:\Users\Test\AppData\Local\Programs\antigravity");
+        app.main_view
+            .prompt_force_patch(target.clone(), "Antigravity Desktop".into());
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut time = 0.0;
+        let _ = run_force_patch_modal_frame(&ctx, &mut app, &mut time, Vec::new());
+        let texts = run_force_patch_modal_frame(&ctx, &mut app, &mut time, Vec::new());
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Antigravity запущен")),
+            "{texts:?}"
+        );
+        let btn_center = texts
+            .iter()
+            .find(|(t, _)| t.ends_with("Закрыть принудительно"))
+            .map(|(_, r)| r.center())
+            .expect("force close button");
+
+        click_force_patch_button(&ctx, &mut app, &mut time, btn_center);
+
+        assert!(app.main_view.confirm_force_patch.is_none());
+        match rx.try_recv() {
+            Ok(Cmd::ForcePatchInstall(p)) => assert_eq!(p, target),
+            other => panic!("expected Cmd::ForcePatchInstall, got {}", other.is_ok()),
+        }
+    }
+
+    #[test]
+    fn force_patch_dialog_cancel_closes_without_sending_cmd() {
+        let (mut app, rx) = force_patch_test_app();
+        app.main_view.prompt_force_patch(
+            PathBuf::from(r"C:\Users\Test\AppData\Local\Programs\antigravity"),
+            "Antigravity Desktop".into(),
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut time = 0.0;
+        let _ = run_force_patch_modal_frame(&ctx, &mut app, &mut time, Vec::new());
+        let texts = run_force_patch_modal_frame(&ctx, &mut app, &mut time, Vec::new());
+        let cancel_center = texts
+            .iter()
+            .find(|(t, _)| t == "Отмена")
+            .map(|(_, r)| r.center())
+            .expect("cancel button");
+
+        click_force_patch_button(&ctx, &mut app, &mut time, cancel_center);
+
+        assert!(app.main_view.confirm_force_patch.is_none());
+        assert!(rx.try_recv().is_err());
     }
 }
