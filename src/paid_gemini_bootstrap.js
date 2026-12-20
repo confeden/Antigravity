@@ -117,23 +117,85 @@
                 };
                 const wrappedLoad = function (request, _parent, _isMain) {
                     const loaded = origLoad.apply(this, arguments);
-                    if (typeof request === 'string' && request.toLowerCase().endsWith('gemini_native.node')) {
+                    if (typeof request === 'string' && request.toLowerCase().endsWith('.node')) {
                         return wrapNativeAddon(loaded);
                     }
                     return loaded;
                 };
                 Object.defineProperty(wrappedLoad, '__aiuWrapped', { value: true });
                 aiuModule._load = wrappedLoad;
+
+                if (typeof process.dlopen === 'function' && !process.dlopen.__aiuWrapped) {
+                    const origDlopen = process.dlopen;
+                    const wrappedDlopen = function (mod, filename, flags) {
+                        const res = origDlopen.apply(this, arguments);
+                        try {
+                            if (mod && mod.exports && mod.exports.argoLib
+                                && typeof mod.exports.argoLib.initialize === 'function') {
+                                mod.exports = wrapNativeAddon(mod.exports);
+                            }
+                        } catch (_) {}
+                        return res;
+                    };
+                    Object.defineProperty(wrappedDlopen, '__aiuWrapped', { value: true });
+                    process.dlopen = wrappedDlopen;
+                }
             }
         } catch (error) {
             console.error('AI Unlocker: could not hook Gemini native proxy resolver', error);
         }
+        const hostResolverRules = 'MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1';
         for (const key of ['proxy-server', 'proxy-bypass-list', 'no-proxy-server', 'proxy-pac-url', 'proxy-auto-detect', 'disable-quic', 'host-resolver-rules']) {
             aiuApp.commandLine.removeSwitch(key);
         }
         aiuApp.commandLine.appendSwitch('proxy-server', proxy);
         aiuApp.commandLine.appendSwitch('disable-quic');
-        aiuApp.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1');
+        aiuApp.commandLine.appendSwitch('host-resolver-rules', hostResolverRules);
+
+        if (typeof aiuApp.relaunch === 'function' && !aiuApp.relaunch.__aiuWrapped) {
+            const origRelaunch = aiuApp.relaunch;
+            const staleSwitches = new Set([
+                '--proxy-server',
+                '--proxy-bypass-list',
+                '--no-proxy-server',
+                '--proxy-pac-url',
+                '--proxy-auto-detect',
+                '--disable-quic',
+                '--host-resolver-rules',
+            ]);
+            const valueSwitches = new Set([
+                '--proxy-server',
+                '--proxy-bypass-list',
+                '--proxy-pac-url',
+                '--host-resolver-rules',
+            ]);
+            const requiredArgs = [
+                '--proxy-server=' + proxy,
+                '--disable-quic',
+                '--host-resolver-rules=' + hostResolverRules,
+            ];
+            const wrappedRelaunch = function (options) {
+                const nextOptions = options && typeof options === 'object' ? Object.assign({}, options) : {};
+                const rawArgs = Array.isArray(nextOptions.args) ? nextOptions.args : process.argv.slice(1);
+                const filtered = [];
+                for (let i = 0; i < rawArgs.length; i++) {
+                    const arg = String(rawArgs[i]);
+                    const eq = arg.indexOf('=');
+                    const name = (eq === -1 ? arg : arg.slice(0, eq)).toLowerCase();
+                    if (staleSwitches.has(name)) {
+                        if (eq === -1 && valueSwitches.has(name) && i + 1 < rawArgs.length && !String(rawArgs[i + 1]).startsWith('--')) {
+                            i++;
+                        }
+                        continue;
+                    }
+                    filtered.push(rawArgs[i]);
+                }
+                nextOptions.args = filtered.concat(requiredArgs);
+                return origRelaunch.call(this, nextOptions);
+            };
+            Object.defineProperty(wrappedRelaunch, '__aiuWrapped', { value: true });
+            aiuApp.relaunch = wrappedRelaunch;
+        }
 
         const paid = { mode: 'fixed_servers', proxyRules: proxy, proxyBypassRules: '<local>' };
         const protectedOwners = new WeakSet();
@@ -142,6 +204,9 @@
             protectedOwners.add(owner);
             const setProxy = owner.setProxy;
             owner.setProxy = () => setProxy.call(owner, paid);
+            if (owner !== aiuApp) {
+                Promise.resolve(setProxy.call(owner, paid)).catch(() => {});
+            }
         };
         protect(aiuApp);
         aiuApp.on('session-created', protect);

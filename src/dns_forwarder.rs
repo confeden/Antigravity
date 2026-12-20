@@ -203,7 +203,9 @@ pub const LISTEN_PORT: u16 = 53;
 /// 86 = Try RU1 relay over ISP before falling back to system/VPN route in PAID mode, with 600s kill-switch latch.
 /// 87 = Watchdog embeds updated Gemini Desktop bootstrap forcing enableProxyResolver: true on argoLib.initialize so libcurl OAuth honors HTTPS_PROXY.
 /// 88 = Support multi-Application ChatGPT MSIX manifests, accept version updates covered by WFP package-family filters, and auto-relaunch non-PAID ChatGPT launches in PAID mode.
-pub const RELAY_VERSION: u32 = 88;
+/// 89 = Enable Gemini native proxy resolver pref, dynamic asar main entry lookup, relaunch/dlopen hooks, stale-while-revalidate route discovery, and 3s fast auth tunnel timeout.
+/// 90 = Two-stage parallel TCP+TLS gateway failover and startup PAID route warming.
+pub const RELAY_VERSION: u32 = 90;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -1425,6 +1427,9 @@ pub fn run() -> Result<(), String> {
     });
     #[cfg(not(target_os = "macos"))]
     thread::spawn(|| {
+        if crate::paid::enabled() {
+            crate::paid::warm_routes();
+        }
         if let Err(e) = proxy::run_paid() {
             log_proxy(&format!("paid proxy not started: {}", e));
         }
@@ -1457,6 +1462,9 @@ pub fn run_proxy_service() -> Result<(), String> {
     // macOS agy owns a separate authenticated listener for each launch.
     #[cfg(not(target_os = "macos"))]
     thread::spawn(|| {
+        if crate::paid::enabled() {
+            crate::paid::warm_routes();
+        }
         if let Err(e) = proxy::run_paid() {
             log_proxy(&format!("paid proxy not started: {}", e));
         }

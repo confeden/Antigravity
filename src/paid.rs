@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,8 @@ const STOREFRONT_CONNECT_PATH: &str = "/store/api/device/connect";
 // The gateway can retry each of two Store calls (2 * 4 s + 250 ms per
 // call), and the destination dial between them can take another 5 s.
 const TUNNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+// ArgoLib's native libcurl OAuth client enforces a 6s connect timeout.
+const FAST_TUNNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 // Matches gateway.py TUNNEL_IDLE_TIMEOUT (300s) so reasoning pauses do not drop active PAID streams at 60s.
 const PAID_TUNNEL_IDLE_LIMIT: Duration = Duration::from_secs(300);
 const ROUTE_DIR_READ_TIMEOUT: Duration = Duration::from_secs(4);
@@ -60,8 +63,17 @@ const ROUTE_DIR_FAIL_BACKOFF: Duration = Duration::from_secs(30);
 const ROUTE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const ROUTER_GRACE: Duration = Duration::from_millis(400);
 const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
-const ISP_DIRECT_FAIL_LIMIT: usize = 3;
+#[cfg(test)]
+const ISP_DIRECT_FAIL_LIMIT: usize = 2;
+#[cfg(test)]
+const ISP_RELAY_FAIL_LIMIT: usize = 2;
+#[cfg(test)]
 const SYSTEM_FAIL_LIMIT_PER_PATH: usize = 2;
+const PRIMARY_TLS_HEDGE: Duration = Duration::from_millis(600);
+const RACE_BACKUP_STAGGER: Duration = Duration::from_millis(15);
+const MAX_RACE_DIRECT_NODES: usize = 24;
+const MAX_RACE_RELAY_HOPS: usize = 3;
+const MAX_RACE_ERROR_DETAILS: usize = 6;
 const SYSTEM_FALLBACK_TTL: Duration = Duration::from_secs(600);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
@@ -2093,10 +2105,56 @@ fn build_route_plan_with_ports(
     hops
 }
 
-fn current_route_plan() -> Vec<RouteHop> {
+fn refresh_route_state_bg() {
+    let (tx_relay, rx_relay) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx_relay.send(fetch_relays_from_dns());
+    });
+    let router_res = Arc::new(Mutex::new(None::<ParsedRoutes>));
+    let router_slot = Arc::clone(&router_res);
+    let dir = discover_routes(
+        move || {
+            let res = fetch_routes_from_router();
+            let summary = res.as_ref().map(|r| (r.nodes.clone(), r.ttl));
+            if let Ok(mut guard) = router_slot.lock() {
+                *guard = res;
+            }
+            summary
+        },
+        fetch_routes_from_dns,
+    );
+    let router_parsed = router_res.lock().ok().and_then(|mut g| g.take());
+    let mut relays = router_parsed
+        .as_ref()
+        .map(|r| r.relays.clone())
+        .unwrap_or_default();
+    if let Ok(Some(dns_relays)) = rx_relay.try_recv() {
+        for r in dns_relays {
+            if !relays.contains(&r) {
+                relays.push(r);
+            }
+        }
+    }
+    if let Ok(mut state) = route_state().lock() {
+        if let Some((nodes, ttl)) = dir {
+            state.cached_nodes = with_default_nodes(nodes);
+            state.cache_expires_at = Some(Instant::now() + ttl);
+        }
+        if let Some(parsed) = router_parsed {
+            if !parsed.node_ports.is_empty() {
+                state.cached_node_ports = parsed.node_ports;
+            }
+        }
+        if !relays.is_empty() {
+            state.cached_relays = with_default_relays(relays);
+        }
+    }
+}
+
+pub fn warm_routes() {
     let should_refresh = {
         let Ok(mut state) = route_state().lock() else {
-            return build_route_plan_with_relays(None, false, false, &[], &[]);
+            return;
         };
         let now = Instant::now();
         let expired = state
@@ -2109,50 +2167,14 @@ fn current_route_plan() -> Vec<RouteHop> {
         expired
     };
     if should_refresh && !cfg!(test) {
-        let (tx_relay, rx_relay) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx_relay.send(fetch_relays_from_dns());
-        });
-        let router_res = Arc::new(Mutex::new(None::<ParsedRoutes>));
-        let router_slot = Arc::clone(&router_res);
-        let dir = discover_routes(
-            move || {
-                let res = fetch_routes_from_router();
-                let summary = res.as_ref().map(|r| (r.nodes.clone(), r.ttl));
-                if let Ok(mut guard) = router_slot.lock() {
-                    *guard = res;
-                }
-                summary
-            },
-            fetch_routes_from_dns,
-        );
-        let router_parsed = router_res.lock().ok().and_then(|mut g| g.take());
-        let mut relays = router_parsed
-            .as_ref()
-            .map(|r| r.relays.clone())
-            .unwrap_or_default();
-        if let Ok(Some(dns_relays)) = rx_relay.try_recv() {
-            for r in dns_relays {
-                if !relays.contains(&r) {
-                    relays.push(r);
-                }
-            }
-        }
-        if let Ok(mut state) = route_state().lock() {
-            if let Some((nodes, ttl)) = dir {
-                state.cached_nodes = with_default_nodes(nodes);
-                state.cache_expires_at = Some(Instant::now() + ttl);
-            }
-            if let Some(parsed) = router_parsed {
-                if !parsed.node_ports.is_empty() {
-                    state.cached_node_ports = parsed.node_ports;
-                }
-            }
-            if !relays.is_empty() {
-                state.cached_relays = with_default_relays(relays);
-            }
-        }
+        // Stale-while-revalidate: RouteState always has pinned/cached/default
+        // nodes and relays, so never block a live CONNECT (e.g. Gemini's 6s OAuth budget).
+        std::thread::spawn(refresh_route_state_bg);
     }
+}
+
+fn current_route_plan() -> Vec<RouteHop> {
+    warm_routes();
     let Ok(mut state) = route_state().lock() else {
         return build_route_plan_with_relays(None, false, false, &[], &[]);
     };
@@ -2280,8 +2302,10 @@ fn execute_gateway_hops_tracked<T>(
     status_of: impl Fn(&T) -> u16,
 ) -> Result<(usize, T, Vec<String>), String> {
     execute_gateway_hops_with_limit(hops, reply_timeout, None, None, attempt, status_of)
+        .map_err(|(msg, _)| msg)
 }
 
+#[cfg(test)]
 fn execute_gateway_hops_with_limit<T>(
     hops: &[RouteHop],
     reply_timeout: Duration,
@@ -2289,7 +2313,7 @@ fn execute_gateway_hops_with_limit<T>(
     max_relay_failures: Option<usize>,
     mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
     status_of: impl Fn(&T) -> u16,
-) -> Result<(usize, T, Vec<String>), String> {
+) -> Result<(usize, T, Vec<String>), (String, Vec<String>)> {
     let mut failover_started: Option<Instant> = None;
     let mut errors = Vec::new();
     let mut degraded_hosts: Vec<String> = Vec::new();
@@ -2359,8 +2383,8 @@ fn execute_gateway_hops_with_limit<T>(
                     relay_failures += 1;
                 } else {
                     direct_failures += 1;
-                    record_degraded(&hop.tls_sni);
                 }
+                record_degraded(&hop.tls_sni);
                 errors.push(format!("{} — {error}", hop.label()));
             }
         }
@@ -2368,7 +2392,17 @@ fn execute_gateway_hops_with_limit<T>(
     if let Some((idx, hit)) = last_502.or(last_429) {
         return Ok((idx, hit, degraded_hosts));
     }
-    Err(format!("Нет связи с сервером PAID: {}", errors.join(", ")))
+    Err((
+        format!("Нет связи с сервером PAID: {}", errors.join(", ")),
+        degraded_hosts,
+    ))
+}
+
+fn apply_gateway_failure(degraded_hosts: &[String]) {
+    for host in degraded_hosts {
+        note_route_cooldown(host);
+    }
+    clear_system_fallback_latch();
 }
 
 fn apply_gateway_outcome(plan: &[RouteHop], idx: usize, status: u16, degraded_hosts: &[String]) {
@@ -2420,19 +2454,20 @@ fn active_paid_connect_plan() -> PaidConnectPlan {
     }
 }
 
+#[cfg(test)]
 fn execute_isp_then_system_plan<T>(
     plan: PaidConnectPlan,
     hops: &[RouteHop],
     reply_timeout: Duration,
     mut attempt: impl FnMut(&RouteHop, Duration, u32) -> io::Result<T>,
     status_of: impl Fn(&T) -> u16,
-) -> Result<(usize, T, Vec<String>, bool), String> {
+) -> Result<(usize, T, Vec<String>, bool), (String, Vec<String>)> {
     fn run_system<T>(
         sys_hops: &[RouteHop],
         reply_timeout: Duration,
         attempt: &mut impl FnMut(&RouteHop, Duration, u32) -> io::Result<T>,
         status_of: &impl Fn(&T) -> u16,
-    ) -> Result<(usize, T, Vec<String>), String> {
+    ) -> Result<(usize, T, Vec<String>), (String, Vec<String>)> {
         // A blocked direct path says nothing about relay reachability (and vice versa).
         // Bound each path independently, including when a pinned relay comes first.
         execute_gateway_hops_with_limit(
@@ -2450,22 +2485,465 @@ fn execute_isp_then_system_plan<T>(
             Ok((idx, reply, degraded, false))
         }
         PaidConnectPlan::PinnedThenSystem(isp) => {
-            // Pass 1: try direct EU hops (capped at ISP_DIRECT_FAIL_LIMIT) and RU1 relay over ISP
-            // strictly on `isp` so blocked direct EU nodes never leak traffic through user's VPN.
+            // Pass 1: try direct EU hops (capped at ISP_DIRECT_FAIL_LIMIT) and relay hops
+            // (capped at ISP_RELAY_FAIL_LIMIT) strictly on `isp` so blocked direct EU nodes
+            // never leak traffic through user's VPN and a dead relay cannot stall for minutes.
             match execute_gateway_hops_with_limit(
                 hops,
                 reply_timeout,
                 Some(ISP_DIRECT_FAIL_LIMIT),
-                None,
+                Some(ISP_RELAY_FAIL_LIMIT),
                 |hop, hop_timeout| attempt(hop, hop_timeout, isp),
                 &status_of,
             ) {
                 Ok((idx, reply, degraded)) => Ok((idx, reply, degraded, false)),
-                Err(isp_err) => {
-                    // Pass 2: both direct and RU1 relay failed on ISP (e.g. VPN kill-switch).
+                Err((isp_err, mut degraded)) => {
+                    // Pass 2: both direct and relay failed on ISP (e.g. VPN kill-switch).
                     match run_system(hops, reply_timeout, &mut attempt, &status_of) {
-                        Ok((idx, reply, degraded)) => Ok((idx, reply, degraded, true)),
-                        Err(_) => Err(isp_err),
+                        Ok((idx, reply, sys_degraded)) => Ok((idx, reply, sys_degraded, true)),
+                        Err((_, sys_degraded)) => {
+                            for host in sys_degraded {
+                                if !degraded.iter().any(|h| h == &host) {
+                                    degraded.push(host);
+                                }
+                            }
+                            Err((isp_err, degraded))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn select_race_candidates(hops: &[RouteHop]) -> Vec<usize> {
+    if hops.is_empty() {
+        return Vec::new();
+    }
+    let mut selected = vec![0];
+    let mut seen_direct_hosts: Vec<&str> = Vec::new();
+    let mut first_direct_host: Option<&str> = None;
+    let mut first_direct_port: Option<u16> = None;
+    let mut added_first_direct_alt_port = false;
+    let mut relay_port_keys: Vec<(&str, u16)> = Vec::new();
+    let mut relay_sni_seen: Vec<&str> = Vec::new();
+    let mut relay_count = 0usize;
+
+    let first = &hops[0];
+    if first.via_relay {
+        relay_port_keys.push((first.connect_host.as_str(), first.port));
+        relay_sni_seen.push(first.tls_sni.as_str());
+        relay_count = 1;
+    } else {
+        seen_direct_hosts.push(first.tls_sni.as_str());
+        first_direct_host = Some(first.tls_sni.as_str());
+        first_direct_port = Some(first.port);
+    }
+
+    let mut relay_sni_fallbacks: Vec<usize> = Vec::new();
+    for (idx, hop) in hops.iter().enumerate().skip(1) {
+        if !hop.via_relay {
+            if !seen_direct_hosts.contains(&hop.tls_sni.as_str()) {
+                if seen_direct_hosts.len() < MAX_RACE_DIRECT_NODES {
+                    if first_direct_host.is_none() {
+                        first_direct_host = Some(hop.tls_sni.as_str());
+                        first_direct_port = Some(hop.port);
+                    }
+                    seen_direct_hosts.push(hop.tls_sni.as_str());
+                    selected.push(idx);
+                }
+            } else if !added_first_direct_alt_port
+                && first_direct_host == Some(hop.tls_sni.as_str())
+                && first_direct_port != Some(hop.port)
+            {
+                added_first_direct_alt_port = true;
+                selected.push(idx);
+            }
+            continue;
+        }
+        if relay_count >= MAX_RACE_RELAY_HOPS {
+            continue;
+        }
+        let port_key = (hop.connect_host.as_str(), hop.port);
+        if !relay_port_keys.contains(&port_key) {
+            relay_port_keys.push(port_key);
+            if !relay_sni_seen.contains(&hop.tls_sni.as_str()) {
+                relay_sni_seen.push(hop.tls_sni.as_str());
+            }
+            relay_count += 1;
+            selected.push(idx);
+        } else if !relay_sni_seen.contains(&hop.tls_sni.as_str()) {
+            relay_sni_seen.push(hop.tls_sni.as_str());
+            relay_sni_fallbacks.push(idx);
+        }
+    }
+
+    for idx in relay_sni_fallbacks {
+        if relay_count >= MAX_RACE_RELAY_HOPS {
+            break;
+        }
+        relay_count += 1;
+        selected.push(idx);
+    }
+
+    selected
+}
+
+fn connect_tls_hop(
+    hop: &RouteHop,
+    if_index: u32,
+    cancelled: &AtomicBool,
+) -> io::Result<(ClientConnection, TcpStream)> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "race cancelled"));
+    }
+    let addresses = resolve_gateway_host(&hop.connect_host, hop.port)?;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
+    let mut last_v4_err: Option<io::Error> = None;
+    for &ip in &addresses {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "race cancelled"));
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            last = io::Error::new(io::ErrorKind::TimedOut, "connect budget exhausted");
+            break;
+        }
+        let socket = match crate::net::connect(SocketAddr::new(ip, hop.port), rem, if_index) {
+            Ok(sock) => sock,
+            Err(error) => {
+                if ip.is_ipv4() {
+                    last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
+                }
+                last = error;
+                continue;
+            }
+        };
+        match open_tls_with_deadline(socket, &hop.tls_sni, tls_config(), deadline) {
+            Ok(conn) => return Ok(conn),
+            Err(error) => {
+                if ip.is_ipv4() {
+                    last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
+                }
+                last = error;
+            }
+        }
+    }
+    if !cancelled.load(Ordering::Relaxed) {
+        invalidate_gateway_host(&hop.connect_host);
+    }
+    Err(last_v4_err.unwrap_or(last))
+}
+
+fn race_gateway_pass<C, T, FConnect, FSend, FStatus>(
+    hops: &[RouteHop],
+    if_index: u32,
+    reply_timeout: Duration,
+    hedge: Duration,
+    stagger: Duration,
+    connect_fn: Arc<FConnect>,
+    mut send_fn: FSend,
+    status_of: FStatus,
+) -> Result<(usize, T, Vec<String>), (String, Vec<String>)>
+where
+    C: Send + 'static,
+    FConnect: Fn(&RouteHop, u32, Arc<AtomicBool>) -> io::Result<C> + Send + Sync + 'static,
+    FSend: FnMut(&RouteHop, C, Duration) -> io::Result<T>,
+    FStatus: Fn(&T) -> u16,
+{
+    let candidates = select_race_candidates(hops);
+    let Some(&primary_idx) = candidates.first() else {
+        return Err(("Нет доступных шлюзов PAID".to_string(), Vec::new()));
+    };
+
+    let (tx, rx) = mpsc::channel::<(usize, io::Result<C>)>();
+    let mut backup_tx = Some(tx.clone());
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    let primary_hop = hops[primary_idx].clone();
+    let primary_connect = Arc::clone(&connect_fn);
+    let primary_cancel = Arc::clone(&cancelled);
+    std::thread::spawn(move || {
+        let res = primary_connect(&primary_hop, if_index, primary_cancel);
+        let _ = tx.send((primary_idx, res));
+    });
+
+    let mut failover_started: Option<Instant> = None;
+    let mut errors = Vec::new();
+    let mut hidden_errors = 0usize;
+    let mut degraded_hosts: Vec<String> = Vec::new();
+    let mut last_429: Option<(usize, T)> = None;
+    let mut last_502: Option<(usize, T)> = None;
+    let mut skipped_nodes: Vec<String> = Vec::new();
+    let mut bad_upstream_count: usize = 0;
+
+    let record_degraded = |degraded: &mut Vec<String>, host: &str| {
+        if !degraded.iter().any(|h| h == host) {
+            degraded.push(host.to_string());
+        }
+    };
+    let push_error = |errs: &mut Vec<String>, hidden: &mut usize, msg: String| {
+        if errs.len() < MAX_RACE_ERROR_DETAILS {
+            errs.push(msg);
+        } else {
+            *hidden += 1;
+        }
+    };
+
+    let launch_backups = |btx_opt: &mut Option<mpsc::Sender<(usize, io::Result<C>)>>| {
+        let Some(btx) = btx_opt.take() else {
+            return;
+        };
+        if candidates.len() <= 1 {
+            drop(btx);
+            return;
+        }
+        let backup_items: Vec<(usize, RouteHop)> = candidates[1..]
+            .iter()
+            .map(|&idx| (idx, hops[idx].clone()))
+            .collect();
+        let spawner_connect = Arc::clone(&connect_fn);
+        let spawner_cancel = Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            let last_pos = backup_items.len().saturating_sub(1);
+            for (pos, (idx, hop)) in backup_items.into_iter().enumerate() {
+                if spawner_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let worker_tx = btx.clone();
+                let worker_connect = Arc::clone(&spawner_connect);
+                let worker_cancel = Arc::clone(&spawner_cancel);
+                std::thread::spawn(move || {
+                    let res = worker_connect(&hop, if_index, worker_cancel);
+                    let _ = worker_tx.send((idx, res));
+                });
+                if pos < last_pos && !stagger.is_zero() {
+                    if spawner_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(stagger);
+                }
+            }
+            drop(btx);
+        });
+    };
+
+    enum StepOutcome<T> {
+        Done(usize, T),
+        Continue,
+        Stop,
+    }
+
+    let mut handle_result = |idx: usize, res: io::Result<C>| -> StepOutcome<T> {
+        if let Some(fs) = failover_started {
+            if bad_upstream_count > MAX_502_FAILOVERS || fs.elapsed() >= GATEWAY_502_FAILOVER_BUDGET
+            {
+                return StepOutcome::Stop;
+            }
+        }
+        let hop = &hops[idx];
+        match res {
+            Ok(conn) => {
+                // A 502 or 429 came from the exit node itself; retrying another port or
+                // the relay leg to that exact same exit node hits the same degraded node.
+                if skipped_nodes.iter().any(|n| n == &hop.tls_sni) {
+                    return StepOutcome::Continue;
+                }
+                let per_hop_timeout = if let Some(fs) = failover_started {
+                    reply_timeout.min(
+                        GATEWAY_502_FAILOVER_BUDGET
+                            .saturating_sub(fs.elapsed())
+                            .max(CONNECT_TIMEOUT),
+                    )
+                } else {
+                    reply_timeout
+                };
+                match send_fn(hop, conn, per_hop_timeout) {
+                    Ok(reply) => match status_of(&reply) {
+                        429 => {
+                            skipped_nodes.push(hop.tls_sni.clone());
+                            record_degraded(&mut degraded_hosts, &hop.tls_sni);
+                            last_429 = Some((idx, reply));
+                            push_error(
+                                &mut errors,
+                                &mut hidden_errors,
+                                format!("{} — 429", hop.label()),
+                            );
+                            StepOutcome::Continue
+                        }
+                        502 => {
+                            skipped_nodes.push(hop.tls_sni.clone());
+                            record_degraded(&mut degraded_hosts, &hop.tls_sni);
+                            bad_upstream_count += 1;
+                            let fs = *failover_started.get_or_insert_with(Instant::now);
+                            if last_502.is_none() {
+                                last_502 = Some((idx, reply));
+                            }
+                            push_error(
+                                &mut errors,
+                                &mut hidden_errors,
+                                format!("{} — 502", hop.label()),
+                            );
+                            if bad_upstream_count > MAX_502_FAILOVERS
+                                || fs.elapsed() >= GATEWAY_502_FAILOVER_BUDGET
+                            {
+                                StepOutcome::Stop
+                            } else {
+                                StepOutcome::Continue
+                            }
+                        }
+                        _ => StepOutcome::Done(idx, reply),
+                    },
+                    Err(error) => {
+                        record_degraded(&mut degraded_hosts, &hop.tls_sni);
+                        push_error(
+                            &mut errors,
+                            &mut hidden_errors,
+                            format!("{} — {error}", hop.label()),
+                        );
+                        StepOutcome::Continue
+                    }
+                }
+            }
+            Err(error) => {
+                if !(cancelled.load(Ordering::Relaxed)
+                    && error.kind() == io::ErrorKind::Interrupted)
+                {
+                    record_degraded(&mut degraded_hosts, &hop.tls_sni);
+                    push_error(
+                        &mut errors,
+                        &mut hidden_errors,
+                        format!("{} — {error}", hop.label()),
+                    );
+                }
+                StepOutcome::Continue
+            }
+        }
+    };
+
+    // Stage 1: wait for the primary TCP+TLS handshake alone; healthy primary spawns zero backups.
+    match rx.recv_timeout(hedge) {
+        Ok((idx, res)) => match handle_result(idx, res) {
+            StepOutcome::Done(win_idx, reply) => {
+                cancelled.store(true, Ordering::Relaxed);
+                drop(backup_tx);
+                return Ok((win_idx, reply, degraded_hosts));
+            }
+            StepOutcome::Stop => {
+                cancelled.store(true, Ordering::Relaxed);
+                drop(backup_tx);
+                return match last_502.or(last_429) {
+                    Some((win_idx, hit)) => Ok((win_idx, hit, degraded_hosts)),
+                    None => Err(("Нет связи с сервером PAID".to_string(), degraded_hosts)),
+                };
+            }
+            StepOutcome::Continue => launch_backups(&mut backup_tx),
+        },
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            launch_backups(&mut backup_tx);
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            drop(backup_tx);
+        }
+    }
+
+    // Stage 2: race remaining candidates over TCP+TLS only; send request only on winning sockets.
+    while let Ok((idx, res)) = rx.recv() {
+        match handle_result(idx, res) {
+            StepOutcome::Done(win_idx, reply) => {
+                cancelled.store(true, Ordering::Relaxed);
+                while rx.try_recv().is_ok() {}
+                return Ok((win_idx, reply, degraded_hosts));
+            }
+            StepOutcome::Stop => {
+                cancelled.store(true, Ordering::Relaxed);
+                while rx.try_recv().is_ok() {}
+                break;
+            }
+            StepOutcome::Continue => {}
+        }
+    }
+
+    cancelled.store(true, Ordering::Relaxed);
+    if let Some((idx, hit)) = last_502.or(last_429) {
+        return Ok((idx, hit, degraded_hosts));
+    }
+    let summary = if hidden_errors > 0 {
+        format!(
+            "Нет связи с сервером PAID: {} (+{hidden_errors} more)",
+            errors.join(", ")
+        )
+    } else {
+        format!("Нет связи с сервером PAID: {}", errors.join(", "))
+    };
+    Err((summary, degraded_hosts))
+}
+
+fn execute_isp_then_system_race<C, T, FConnect, FSend, FStatus>(
+    plan: PaidConnectPlan,
+    hops: &[RouteHop],
+    reply_timeout: Duration,
+    hedge: Duration,
+    stagger: Duration,
+    connect_fn: Arc<FConnect>,
+    mut send_fn: FSend,
+    status_of: FStatus,
+) -> Result<(usize, T, Vec<String>, bool), (String, Vec<String>)>
+where
+    C: Send + 'static,
+    FConnect: Fn(&RouteHop, u32, Arc<AtomicBool>) -> io::Result<C> + Send + Sync + 'static,
+    FSend: FnMut(&RouteHop, C, Duration) -> io::Result<T>,
+    FStatus: Fn(&T) -> u16,
+{
+    match plan {
+        PaidConnectPlan::SystemOnly => {
+            let (idx, reply, degraded) = race_gateway_pass(
+                hops,
+                0,
+                reply_timeout,
+                hedge,
+                stagger,
+                connect_fn,
+                send_fn,
+                status_of,
+            )?;
+            Ok((idx, reply, degraded, false))
+        }
+        PaidConnectPlan::PinnedThenSystem(isp) => {
+            // Pass 1: strictly bound to `isp` so healthy direct/relay ISP hops never leak via VPN.
+            match race_gateway_pass(
+                hops,
+                isp,
+                reply_timeout,
+                hedge,
+                stagger,
+                Arc::clone(&connect_fn),
+                &mut send_fn,
+                &status_of,
+            ) {
+                Ok((idx, reply, degraded)) => Ok((idx, reply, degraded, false)),
+                Err((isp_err, mut degraded)) => {
+                    // Pass 2: every candidate failed on ISP (e.g. VPN kill-switch).
+                    match race_gateway_pass(
+                        hops,
+                        0,
+                        reply_timeout,
+                        hedge,
+                        stagger,
+                        connect_fn,
+                        &mut send_fn,
+                        &status_of,
+                    ) {
+                        Ok((idx, reply, sys_degraded)) => Ok((idx, reply, sys_degraded, true)),
+                        Err((_, sys_degraded)) => {
+                            for host in sys_degraded {
+                                if !degraded.iter().any(|h| h == &host) {
+                                    degraded.push(host);
+                                }
+                            }
+                            Err((isp_err, degraded))
+                        }
                     }
                 }
             }
@@ -2481,47 +2959,40 @@ fn request_at_if(
     reply_timeout: Duration,
     if_index: u32,
 ) -> io::Result<Reply> {
+    let connect_deadline = Instant::now() + CONNECT_TIMEOUT;
     let socket = crate::net::connect(addr, CONNECT_TIMEOUT, if_index)?;
-    let (tls, socket) = open_tls(socket, tls_sni, tls_config())?;
+    let (tls, socket) = open_tls_with_deadline(socket, tls_sni, tls_config(), connect_deadline)?;
     request_on_tls(tls, socket, route_label, request, reply_timeout)
 }
 
 fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
     let plan = current_route_plan();
-    let try_hop = |hop: &RouteHop, hop_timeout: Duration, if_index: u32| -> io::Result<Reply> {
-        let addresses = resolve_gateway_host(&hop.connect_host, hop.port)?;
-        let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
-        let mut last_v4_err: Option<io::Error> = None;
-        for &ip in &addresses {
-            match request_at_if(
-                SocketAddr::new(ip, hop.port),
-                &hop.label(),
-                &hop.tls_sni,
-                request,
-                hop_timeout,
-                if_index,
-            ) {
-                Ok(reply) => return Ok(reply),
-                Err(error) => {
-                    if ip.is_ipv4() {
-                        last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
-                    }
-                    last = error;
-                }
-            }
-        }
-        invalidate_gateway_host(&hop.connect_host);
-        Err(last_v4_err.unwrap_or(last))
+    let connect_fn = Arc::new(
+        |hop: &RouteHop, if_index: u32, cancelled: Arc<AtomicBool>| {
+            connect_tls_hop(hop, if_index, &cancelled)
+        },
+    );
+    let send_fn = |hop: &RouteHop, (tls, socket): (ClientConnection, TcpStream), hop_timeout| {
+        request_on_tls(tls, socket, &hop.label(), request, hop_timeout)
     };
     let (idx, reply, degraded_hosts) = {
         let connect_plan = active_paid_connect_plan();
-        let (idx, reply, degraded_hosts, used_system_fallback) = execute_isp_then_system_plan(
+        let (idx, reply, degraded_hosts, used_system_fallback) = match execute_isp_then_system_race(
             connect_plan,
             &plan,
             reply_timeout,
-            try_hop,
+            PRIMARY_TLS_HEDGE,
+            RACE_BACKUP_STAGGER,
+            connect_fn,
+            send_fn,
             |reply| reply.status,
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err((err, degraded_hosts)) => {
+                apply_gateway_failure(&degraded_hosts);
+                return Err(err);
+            }
+        };
         if used_system_fallback {
             if let PaidConnectPlan::PinnedThenSystem(isp) = connect_plan {
                 latch_system_fallback(isp, Instant::now());
@@ -2556,17 +3027,45 @@ fn request_with_config(
     request_on_tls(tls, socket, route_label, request, TUNNEL_REPLY_TIMEOUT)
 }
 
+#[cfg(test)]
 fn open_tls(
-    mut socket: TcpStream,
+    socket: TcpStream,
     tls_sni: &str,
     config: Arc<ClientConfig>,
 ) -> io::Result<(ClientConnection, TcpStream)> {
-    socket.set_read_timeout(Some(CONNECT_TIMEOUT))?;
-    socket.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    open_tls_with_deadline(socket, tls_sni, config, Instant::now() + CONNECT_TIMEOUT)
+}
+
+fn open_tls_with_deadline(
+    mut socket: TcpStream,
+    tls_sni: &str,
+    config: Arc<ClientConfig>,
+    deadline: Instant,
+) -> io::Result<(ClientConnection, TcpStream)> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TLS connect budget exhausted",
+        ));
+    }
+    socket.set_read_timeout(Some(rem))?;
+    socket.set_write_timeout(Some(rem))?;
     let name =
         rustls::pki_types::ServerName::try_from(tls_sni.to_string()).map_err(io::Error::other)?;
     let mut tls = ClientConnection::new(config, name).map_err(io::Error::other)?;
-    tls.complete_io(&mut socket)?;
+    while tls.is_handshaking() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TLS handshake budget exhausted",
+            ));
+        }
+        socket.set_read_timeout(Some(left))?;
+        socket.set_write_timeout(Some(left))?;
+        tls.complete_io(&mut socket)?;
+    }
     Ok((tls, socket))
 }
 
@@ -2711,6 +3210,17 @@ fn log_and_record_paid_error(log_line: &str, failure: crate::gate::PaidFailure, 
     }
 }
 
+fn is_fast_connect_auth_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    [
+        "www.googleapis.com",
+        "oauth2.googleapis.com",
+        "accounts.google.com",
+    ]
+    .iter()
+    .any(|target| h.eq_ignore_ascii_case(target))
+}
+
 fn tunnel_request(
     device: &Device, host: &str, port: u16, conn_id: &str,
 ) -> Result<Reply, String> {
@@ -2720,7 +3230,12 @@ fn tunnel_request(
         Proxy-Authorization: Device {}.{}\r\n\r\n",
         device.code, device.proof
     );
-    let reply = request_gateway(request.as_bytes(), TUNNEL_REPLY_TIMEOUT)?;
+    let reply_timeout = if is_fast_connect_auth_host(host) {
+        FAST_TUNNEL_REPLY_TIMEOUT
+    } else {
+        TUNNEL_REPLY_TIMEOUT
+    };
+    let reply = request_gateway(request.as_bytes(), reply_timeout)?;
     crate::net::note_reached();
     Ok(reply)
 }
@@ -2761,6 +3276,7 @@ pub fn serve(
     }
     let conn_id = next_conn_id();
     let device = Device::load()?;
+    let started = Instant::now();
     let reply = match tunnel_request(&device, host, port, &conn_id) {
         Ok(reply) => reply,
         Err(msg) => {
@@ -2780,7 +3296,8 @@ pub fn serve(
             return Err(log_line);
         }
     };
-    serve_with_reply(client, host, port, http, keep_open, &conn_id, reply)
+    let setup_ms = started.elapsed().as_millis();
+    serve_with_reply(client, host, port, http, keep_open, &conn_id, reply, Some(setup_ms))
 }
 
 fn serve_with_reply(
@@ -2791,8 +3308,9 @@ fn serve_with_reply(
     keep_open: impl FnMut() -> bool,
     requested_conn_id: &str,
     reply: Reply,
+    setup_ms: Option<u128>,
 ) -> Result<(), String> {
-    serve_with_reply_impl(
+    serve_with_reply_with_setup(
         client,
         host,
         port,
@@ -2800,6 +3318,7 @@ fn serve_with_reply(
         keep_open,
         requested_conn_id,
         reply,
+        setup_ms,
         |line| crate::dns_forwarder::log_proxy(line),
         log_and_record_paid_error,
     )
@@ -2837,6 +3356,9 @@ fn is_logged_paid_ai_host(host: &str) -> bool {
     let host = host.trim().trim_end_matches('.');
     [
         "gemini.google.com",
+        "www.googleapis.com",
+        "oauth2.googleapis.com",
+        "accounts.google.com",
         "api.anthropic.com",
         "claude.ai",
         "downloads.claude.ai",
@@ -2850,7 +3372,33 @@ fn is_logged_paid_ai_host(host: &str) -> bool {
     .any(|h| host.eq_ignore_ascii_case(h))
 }
 
+#[cfg(any(windows, test))]
 fn serve_with_reply_impl(
+    client: impl crate::group::TunnelClient,
+    host: &str,
+    port: u16,
+    http: Option<&[u8]>,
+    keep_open: impl FnMut() -> bool,
+    requested_conn_id: &str,
+    reply: Reply,
+    on_info: impl FnMut(&str),
+    on_error: impl FnMut(&str, crate::gate::PaidFailure, bool),
+) -> Result<(), String> {
+    serve_with_reply_with_setup(
+        client,
+        host,
+        port,
+        http,
+        keep_open,
+        requested_conn_id,
+        reply,
+        None,
+        on_info,
+        on_error,
+    )
+}
+
+fn serve_with_reply_with_setup(
     mut client: impl crate::group::TunnelClient,
     host: &str,
     port: u16,
@@ -2858,6 +3406,7 @@ fn serve_with_reply_impl(
     mut keep_open: impl FnMut() -> bool,
     requested_conn_id: &str,
     mut reply: Reply,
+    setup_ms: Option<u128>,
     mut on_info: impl FnMut(&str),
     mut on_error: impl FnMut(&str, crate::gate::PaidFailure, bool),
 ) -> Result<(), String> {
@@ -2879,16 +3428,20 @@ fn serve_with_reply_impl(
         .conn_id
         .clone()
         .unwrap_or_else(|| requested_conn_id.to_string());
+    let setup_suffix = match setup_ms {
+        Some(ms) if ms >= 1500 || is_fast_connect_auth_host(host) => format!(" setup={ms}ms"),
+        _ => String::new(),
+    };
     let _paid_gate = is_gate.then(|| {
         on_info(&format!(
-            "PAID -> {host}:{port} [conn={conn_id}] via={}",
+            "PAID -> {host}:{port} [conn={conn_id}] via={}{setup_suffix}",
             reply.route
         ));
         crate::routes::begin_paid_gate_connection(host, &conn_id)
     });
     if !is_gate && port == 443 && is_logged_paid_ai_host(host) {
         on_info(&format!(
-            "PAID -> {host}:{port} [conn={conn_id}] via={}",
+            "PAID -> {host}:{port} [conn={conn_id}] via={}{setup_suffix}",
             reply.route
         ));
     }
@@ -4294,6 +4847,9 @@ mod tests {
     fn is_logged_paid_ai_host_matches_gemini_claude_openai() {
         assert!(is_logged_paid_ai_host("gemini.google.com"));
         assert!(is_logged_paid_ai_host("GEMINI.GOOGLE.COM."));
+        assert!(is_logged_paid_ai_host("www.googleapis.com"));
+        assert!(is_logged_paid_ai_host("oauth2.googleapis.com"));
+        assert!(is_logged_paid_ai_host("accounts.google.com"));
         assert!(is_logged_paid_ai_host("claude.ai"));
         assert!(is_logged_paid_ai_host("api.anthropic.com"));
         assert!(is_logged_paid_ai_host("downloads.claude.ai"));
@@ -4304,6 +4860,32 @@ mod tests {
         assert!(is_logged_paid_ai_host("chatgpt.com"));
         assert!(!is_logged_paid_ai_host("play.googleapis.com"));
         assert!(!is_logged_paid_ai_host("evil-gemini.google.com"));
+    }
+
+    #[test]
+    fn is_fast_connect_auth_host_matches_oauth_hosts_only() {
+        assert!(is_fast_connect_auth_host("www.googleapis.com"));
+        assert!(is_fast_connect_auth_host("WWW.GOOGLEAPIS.COM."));
+        assert!(is_fast_connect_auth_host("oauth2.googleapis.com"));
+        assert!(is_fast_connect_auth_host("accounts.google.com"));
+        assert!(!is_fast_connect_auth_host("daily-cloudcode-pa.googleapis.com"));
+        assert!(!is_fast_connect_auth_host("gemini.google.com"));
+    }
+
+    #[test]
+    fn open_tls_with_deadline_times_out_immediately_when_expired() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let _server = listener.accept().unwrap();
+        let err = open_tls_with_deadline(
+            client,
+            "example.com",
+            tls_config(),
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -4553,13 +5135,12 @@ mod tests {
         assert_eq!(idx, 5);
         assert!(!used_fb);
         assert!(calls.iter().all(|(_, if_idx)| *if_idx == 20));
-        // After ISP_DIRECT_FAIL_LIMIT (3) direct failures, eu4 and eu5 are skipped straight to RU1.
+        // After ISP_DIRECT_FAIL_LIMIT (2) direct failures, eu3..eu5 are skipped straight to RU1.
         assert_eq!(
             calls.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
             [
                 "eu1-aiu.nova-app.eu:443",
                 "eu2-aiu.nova-app.eu:443",
-                "eu3-aiu.nova-app.eu:443",
                 "ru1.relay-aiu.nova-app.eu:443->eu1-aiu.nova-app.eu",
             ]
         );
@@ -4587,7 +5168,7 @@ mod tests {
 
         // Case 3: SystemOnly caps dead direct nodes but still tries the relay.
         let mut calls3 = Vec::new();
-        let err = execute_isp_then_system_plan(
+        let (err, degraded3) = execute_isp_then_system_plan(
             PaidConnectPlan::SystemOnly,
             &hops,
             Duration::from_secs(5),
@@ -4599,9 +5180,66 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err.is_empty());
+        assert!(degraded3.contains(&"eu1-aiu.nova-app.eu".to_string()));
+        assert!(degraded3.contains(&"eu2-aiu.nova-app.eu".to_string()));
         assert_eq!(calls3.len(), 3);
         assert_eq!(calls3[2].0, hops[5].label());
         assert!(calls3.iter().all(|(_, if_idx)| *if_idx == 0));
+    }
+
+    #[test]
+    fn execute_isp_then_system_plan_caps_dead_relay_and_returns_degraded_hosts() {
+        let hops = vec![
+            RouteHop::relay_via("ru1.relay-aiu.nova-app.eu", "eu5-aiu.nova-app.eu", 443),
+            RouteHop::relay_via("ru1.relay-aiu.nova-app.eu", "eu5-aiu.nova-app.eu", 8443),
+            RouteHop::relay_via("ru1.relay-aiu.nova-app.eu", "eu1-aiu.nova-app.eu", 443),
+            RouteHop::relay_via("ru1.relay-aiu.nova-app.eu", "eu2-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu5-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu1-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu13-aiu.nova-app.eu", 443),
+        ];
+        let mut isp_relays = 0usize;
+        let mut isp_directs = 0usize;
+        let (_, degraded) = execute_isp_then_system_plan(
+            PaidConnectPlan::PinnedThenSystem(20),
+            &hops,
+            Duration::from_secs(5),
+            |hop, _, if_idx| {
+                if if_idx == 20 {
+                    if hop.via_relay {
+                        isp_relays += 1;
+                    } else {
+                        isp_directs += 1;
+                    }
+                }
+                Err::<u16, _>(io::Error::new(io::ErrorKind::TimedOut, "timeout"))
+            },
+            |&s| s,
+        )
+        .unwrap_err();
+        assert_eq!(isp_relays, ISP_RELAY_FAIL_LIMIT);
+        assert_eq!(isp_directs, ISP_DIRECT_FAIL_LIMIT);
+        assert!(degraded.contains(&"eu5-aiu.nova-app.eu".to_string()));
+        assert!(degraded.contains(&"eu1-aiu.nova-app.eu".to_string()));
+    }
+
+    #[test]
+    fn apply_gateway_failure_unpins_dead_host_and_clears_system_fallback_latch() {
+        {
+            let mut state = route_state().lock().unwrap();
+            state.pinned = Some("eu5-aiu.nova-app.eu".to_string());
+            state.pinned_port = Some(443);
+            state.pinned_via_relay = true;
+            state.system_fallback_isp = 20;
+            state.system_fallback_until = Some(Instant::now() + SYSTEM_FALLBACK_TTL);
+        }
+        apply_gateway_failure(&["eu5-aiu.nova-app.eu".to_string()]);
+        let state = route_state().lock().unwrap();
+        assert!(state.pinned.is_none());
+        assert!(!state.pinned_via_relay);
+        assert!(state.cooldowns.contains_key("eu5-aiu.nova-app.eu"));
+        assert!(state.system_fallback_until.is_none());
+        assert_eq!(state.system_fallback_isp, 0);
     }
 
     #[test]
@@ -4629,8 +5267,210 @@ mod tests {
             .unwrap();
             assert_eq!(idx, 3);
             assert_eq!(attempts, [blocked.via_relay, blocked.via_relay, reachable.via_relay]);
-            assert_eq!(degraded.is_empty(), blocked.via_relay);
+            assert!(degraded.contains(&"eu1-aiu.nova-app.eu".to_string()));
             assert!(!fallback);
         }
+    }
+
+    #[test]
+    fn select_race_candidates_dedupes_direct_and_caps_relays() {
+        let mut nodes = Vec::new();
+        for i in 1..=23 {
+            if i != 11 {
+                nodes.push(format!("eu{i}-aiu.nova-app.eu"));
+            }
+        }
+        let hops = build_route_plan_with_ports(
+            Some("eu10-aiu.nova-app.eu"),
+            Some(443),
+            false,
+            false,
+            &nodes,
+            &HashMap::new(),
+            &["ru1.relay-aiu.nova-app.eu".to_string()],
+        );
+        let candidates = select_race_candidates(&hops);
+        assert_eq!(candidates[0], 0);
+        let chosen: Vec<&RouteHop> = candidates.iter().map(|&i| &hops[i]).collect();
+        let direct_hosts: Vec<&str> = chosen
+            .iter()
+            .filter(|h| !h.via_relay)
+            .map(|h| h.tls_sni.as_str())
+            .collect();
+        assert_eq!(direct_hosts[0], "eu10-aiu.nova-app.eu");
+        assert!(direct_hosts.contains(&"eu17-aiu.nova-app.eu"));
+        // 22 distinct direct hosts + 1 alt port for the first direct host.
+        assert_eq!(
+            chosen
+                .iter()
+                .filter(|h| !h.via_relay && h.tls_sni == "eu10-aiu.nova-app.eu")
+                .count(),
+            2
+        );
+        assert_eq!(direct_hosts.len(), 23);
+        let relay_count = chosen.iter().filter(|h| h.via_relay).count();
+        assert!(relay_count <= MAX_RACE_RELAY_HOPS && relay_count >= 2);
+    }
+
+    #[test]
+    fn race_gateway_pass_fast_primary_spawns_zero_backups() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hops = vec![
+            RouteHop::direct("eu17-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu19-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu20-aiu.nova-app.eu", 443),
+        ];
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_c = Arc::clone(&connects);
+        let (idx, status, degraded) = race_gateway_pass(
+            &hops,
+            0,
+            Duration::from_secs(5),
+            Duration::from_millis(250),
+            Duration::from_millis(10),
+            Arc::new(move |hop: &RouteHop, _, _| {
+                connects_c.fetch_add(1, Ordering::SeqCst);
+                Ok(hop.tls_sni.clone())
+            }),
+            |_, _, _| Ok(200u16),
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(status, 200);
+        assert!(degraded.is_empty());
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn race_gateway_pass_dead_primary_finds_late_healthy_node_fast() {
+        let mut hops: Vec<RouteHop> = (0..16)
+            .map(|i| RouteHop::direct(&format!("eu{}-aiu.nova-app.eu", i + 1), 443))
+            .collect();
+        hops.push(RouteHop::direct("eu17-aiu.nova-app.eu", 443));
+
+        let started = Instant::now();
+        let (idx, status, _degraded) = race_gateway_pass(
+            &hops,
+            0,
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+            Duration::from_millis(5),
+            Arc::new(|hop: &RouteHop, _, _| {
+                if hop.tls_sni == "eu17-aiu.nova-app.eu" {
+                    std::thread::sleep(Duration::from_millis(15));
+                    Ok(hop.tls_sni.clone())
+                } else {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "dead node"))
+                }
+            }),
+            |_, _, _| Ok(200u16),
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(idx, 16);
+        assert_eq!(status, 200);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected fast parallel failover, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn race_gateway_pass_429_and_502_immediately_uses_next_tls_winner() {
+        for bad_status in [429u16, 502u16] {
+            let hops = vec![
+                RouteHop::direct("eu1-aiu.nova-app.eu", 443),
+                RouteHop::direct("eu1-aiu.nova-app.eu", 8443),
+                RouteHop::direct("eu2-aiu.nova-app.eu", 443),
+            ];
+            let sent_hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sent_hosts_c = Arc::clone(&sent_hosts);
+            let (idx, status, degraded) = race_gateway_pass(
+                &hops,
+                0,
+                Duration::from_secs(5),
+                Duration::from_millis(200),
+                Duration::from_millis(5),
+                Arc::new(|hop: &RouteHop, _, _| Ok(hop.tls_sni.clone())),
+                move |hop, _, _| {
+                    sent_hosts_c.lock().unwrap().push(hop.label());
+                    if hop.tls_sni == "eu1-aiu.nova-app.eu" {
+                        Ok(bad_status)
+                    } else {
+                        Ok(200u16)
+                    }
+                },
+                |&s| s,
+            )
+            .unwrap();
+            assert_eq!(idx, 2);
+            assert_eq!(status, 200);
+            assert_eq!(degraded, vec!["eu1-aiu.nova-app.eu".to_string()]);
+            let sent = sent_hosts.lock().unwrap();
+            assert!(
+                !sent.iter().any(|l| l == "eu1-aiu.nova-app.eu:8443"),
+                "must not retry degraded exit on alternate port: {sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_isp_then_system_race_preserves_isp_before_system_fallback() {
+        let hops = vec![
+            RouteHop::direct("eu1-aiu.nova-app.eu", 443),
+            RouteHop::relay_via("ru1.relay-aiu.nova-app.eu", "eu1-aiu.nova-app.eu", 443),
+        ];
+
+        // Case 1: direct blocked on ISP, relay works on ISP -> never touches if_index = 0.
+        let ifs = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let ifs_c = Arc::clone(&ifs);
+        let (idx, status, _, used_fb) = execute_isp_then_system_race(
+            PaidConnectPlan::PinnedThenSystem(20),
+            &hops,
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+            Duration::from_millis(5),
+            Arc::new(move |hop: &RouteHop, if_idx, _| {
+                ifs_c.lock().unwrap().push(if_idx);
+                if hop.via_relay && if_idx == 20 {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "blocked"))
+                }
+            }),
+            |_, _, _| Ok(200u16),
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(status, 200);
+        assert!(!used_fb);
+        assert!(ifs.lock().unwrap().iter().all(|&i| i == 20));
+
+        // Case 2: everything blocked on ISP -> falls back to if_index = 0.
+        let (idx2, status2, _, used_fb2) = execute_isp_then_system_race(
+            PaidConnectPlan::PinnedThenSystem(20),
+            &hops,
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+            Duration::from_millis(5),
+            Arc::new(|hop: &RouteHop, if_idx, _| {
+                if if_idx == 0 && !hop.via_relay {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "kill-switch"))
+                }
+            }),
+            |_, _, _| Ok(200u16),
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(idx2, 0);
+        assert_eq!(status2, 200);
+        assert!(used_fb2);
     }
 }

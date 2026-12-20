@@ -405,7 +405,174 @@ fn patch_gemini_main_bytes(bytes: &[u8], enable: bool) -> Result<Vec<u8>, String
     Ok(format!("{GEMINI_BOOTSTRAP}{stripped}").into_bytes())
 }
 
+const GEMINI_REG_SUBKEY: &str = r"Software\Google\GeminiApp";
+
+fn read_hkcu_dword(subkey: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_DWORD,
+    };
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = std::ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if rc != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+    let mut kind = 0u32;
+    let mut value = 0u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    let qrc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            (&mut value as *mut u32).cast::<u8>(),
+            &mut len,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    (qrc == ERROR_SUCCESS && kind == REG_DWORD && len == std::mem::size_of::<u32>() as u32)
+        .then_some(value)
+}
+
+fn configure_gemini_native_proxy_pref(enable: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    };
+
+    let subkey_w: Vec<u16> = GEMINI_REG_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let enable_name_w: Vec<u16> = "EnableProxyResolver"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    if enable {
+        let cur_enable = read_hkcu_dword(GEMINI_REG_SUBKEY, "EnableProxyResolver");
+        let cur_direct = read_hkcu_dword(GEMINI_REG_SUBKEY, "DirectConnection");
+        let need_enable = cur_enable != Some(1);
+        let need_clear_direct = cur_direct.is_some_and(|v| v != 0);
+        if !need_enable && !need_clear_direct {
+            return Ok(());
+        }
+        let mut hkey = std::ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS || hkey.is_null() {
+            return Err(format!("RegCreateKeyExW({GEMINI_REG_SUBKEY}): {rc}"));
+        }
+        let set_dword = |name_w: &[u16], val: u32| -> Result<(), String> {
+            let bytes = val.to_le_bytes();
+            let src = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name_w.as_ptr(),
+                    0,
+                    REG_DWORD,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                )
+            };
+            if src == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("RegSetValueExW({GEMINI_REG_SUBKEY}): {src}"))
+            }
+        };
+        let mut result = Ok(());
+        if need_enable {
+            result = set_dword(&enable_name_w, 1);
+        }
+        if result.is_ok() && need_clear_direct {
+            let direct_name_w: Vec<u16> = "DirectConnection"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            result = set_dword(&direct_name_w, 0);
+        }
+        unsafe { RegCloseKey(hkey) };
+        result
+    } else {
+        let mut hkey = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != ERROR_SUCCESS || hkey.is_null() {
+            return Err(format!("RegOpenKeyExW({GEMINI_REG_SUBKEY}): {rc}"));
+        }
+        let drc = unsafe { RegDeleteValueW(hkey, enable_name_w.as_ptr()) };
+        unsafe { RegCloseKey(hkey) };
+        if drc == ERROR_SUCCESS || drc == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteValueW(EnableProxyResolver): {drc}"))
+        }
+    }
+}
+
+fn gemini_asar_main_entry(asar: &Path) -> String {
+    const FALLBACK: &str = "src/main.js";
+    let Some(bytes) = crate::asar::read_asar_entry(asar, "package.json") else {
+        return FALLBACK.to_string();
+    };
+    let Ok(pkg) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return FALLBACK.to_string();
+    };
+    let Some(main) = pkg.get("main").and_then(|v| v.as_str()) else {
+        return FALLBACK.to_string();
+    };
+    let normalized = main.trim().replace('\\', "/");
+    let trimmed = normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.split('/').any(|seg| seg == "..") {
+        return FALLBACK.to_string();
+    }
+    trimmed.to_string()
+}
+
 fn configure_gemini_desktop(enable: bool) -> Result<(), String> {
+    if enable {
+        let _ = configure_gemini_native_proxy_pref(true);
+    } else {
+        let _ = configure_gemini_native_proxy_pref(false);
+    }
     let dirs = gemini_install_dirs();
     if dirs.is_empty() {
         if enable {
@@ -416,13 +583,14 @@ fn configure_gemini_desktop(enable: bool) -> Result<(), String> {
     for dir in dirs {
         let exe = dir.join("Gemini.exe");
         let asar = dir.join(r"resources\app.asar");
+        let entry = gemini_asar_main_entry(&asar);
         if enable {
             set_electron_asar_integrity_fuse(&exe, false)?;
-            crate::asar::rewrite_asar_entry(&asar, "src/main.js", |raw| {
+            crate::asar::rewrite_asar_entry(&asar, &entry, |raw| {
                 patch_gemini_main_bytes(raw, true)
             })?;
         } else {
-            let _ = crate::asar::rewrite_asar_entry(&asar, "src/main.js", |raw| {
+            let _ = crate::asar::rewrite_asar_entry(&asar, &entry, |raw| {
                 patch_gemini_main_bytes(raw, false)
             });
             // Do not re-enable ASAR integrity fuse #4 after `rewrite_asar_entry`:
@@ -434,7 +602,8 @@ fn configure_gemini_desktop(enable: bool) -> Result<(), String> {
 }
 
 fn gemini_asar_has_current_bootstrap(asar: &Path) -> bool {
-    crate::asar::read_asar_entry(asar, "src/main.js")
+    let entry = gemini_asar_main_entry(asar);
+    crate::asar::read_asar_entry(asar, &entry)
         .is_some_and(|raw| raw.starts_with(GEMINI_BOOTSTRAP.as_bytes()))
 }
 
@@ -457,8 +626,9 @@ fn gemini_dir_is_settling(dir: &Path) -> bool {
 fn patch_gemini_dir(dir: &Path) -> Result<(), String> {
     let exe = dir.join("Gemini.exe");
     let asar = dir.join(r"resources\app.asar");
+    let entry = gemini_asar_main_entry(&asar);
     set_electron_asar_integrity_fuse(&exe, false)?;
-    crate::asar::rewrite_asar_entry(&asar, "src/main.js", |raw| {
+    crate::asar::rewrite_asar_entry(&asar, &entry, |raw| {
         patch_gemini_main_bytes(raw, true)
     })?;
     Ok(())
@@ -489,6 +659,10 @@ pub(crate) fn repair_gemini_desktop(
         verified_asars.clear();
         waiting_unlock.clear();
         return;
+    }
+
+    if let Err(err) = configure_gemini_native_proxy_pref(true) {
+        log(&format!("Gemini Desktop: не удалось задать EnableProxyResolver: {err}"));
     }
 
     for dir in gemini_install_dirs() {
@@ -5354,7 +5528,9 @@ public static class Program {{
         assert!(patched_str.contains("process.env.HTTPS_PROXY = proxy;"));
         assert!(patched_str.contains("process.env.NO_PROXY = 'localhost,127.0.0.1,::1';"));
         assert!(patched_str.contains("node:module"));
-        assert!(patched_str.contains("gemini_native.node"));
+        assert!(patched_str.contains(".endsWith('.node')"));
+        assert!(patched_str.contains("process.dlopen"));
+        assert!(patched_str.contains("aiuApp.relaunch"));
         assert!(patched_str.contains("enableProxyResolver: true"));
         assert!(patched_str.contains("isGoogleAuthHost"));
         assert!(patched_str.contains("accounts.google."));
@@ -5412,6 +5588,66 @@ public static class Program {{
         })
         .unwrap();
         assert!(!gemini_asar_has_current_bootstrap(&asar));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemini_asar_main_entry_resolves_custom_fallback_and_rejects_traversal() {
+        fn write_test_asar(path: &Path, pkg: Option<&[u8]>) {
+            let main_js = br#"console.log("ok");"#;
+            let mut payload = Vec::new();
+            let mut files = serde_json::Map::new();
+            if let Some(pkg_bytes) = pkg {
+                files.insert(
+                    "package.json".to_string(),
+                    serde_json::json!({
+                        "size": pkg_bytes.len(),
+                        "offset": payload.len().to_string(),
+                    }),
+                );
+                payload.extend_from_slice(pkg_bytes);
+            }
+            files.insert(
+                "src".to_string(),
+                serde_json::json!({
+                    "files": {
+                        "main.js": {
+                            "size": main_js.len(),
+                            "offset": payload.len().to_string(),
+                        }
+                    }
+                }),
+            );
+            payload.extend_from_slice(main_js);
+            let tree = serde_json::json!({ "files": files });
+            let json_bytes = serde_json::to_vec(&tree).unwrap();
+            let pad = (4 - (json_bytes.len() % 4)) % 4;
+            let padded_len = json_bytes.len() + pad;
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&4u32.to_le_bytes());
+            raw.extend_from_slice(&((8 + padded_len) as u32).to_le_bytes());
+            raw.extend_from_slice(&((padded_len + 4) as u32).to_le_bytes());
+            raw.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&json_bytes);
+            raw.resize(raw.len() + pad, 0);
+            raw.extend_from_slice(&payload);
+            fs::write(path, &raw).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("ag_gemini_entry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asar = dir.join("app.asar");
+
+        write_test_asar(&asar, Some(br#"{"main":"./dist\\index.js"}"#));
+        assert_eq!(gemini_asar_main_entry(&asar), "dist/index.js");
+
+        write_test_asar(&asar, None);
+        assert_eq!(gemini_asar_main_entry(&asar), "src/main.js");
+
+        write_test_asar(&asar, Some(br#"{"main":"../evil.js"}"#));
+        assert_eq!(gemini_asar_main_entry(&asar), "src/main.js");
 
         let _ = fs::remove_dir_all(&dir);
     }
