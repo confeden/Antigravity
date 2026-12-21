@@ -536,9 +536,10 @@ pub fn native_cli(agy: PathBuf) -> PathBuf {
 /// executable all come back as `None` and the caller keeps the path it was
 /// given, so a mis-parse can never aim a patch at a stranger file.
 fn exec_target_of(path: &Path) -> Option<PathBuf> {
-    let bytes = fs::read(path).ok()?;
-    let head = &bytes[..bytes.len().min(4096)];
-    if !head.starts_with(b"#!") {
+    // Читаем только начало файла: обёртка — скрипт, а не огромный Mach-O.
+    let file = fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    if file.take(4096).read_to_end(&mut head).is_err() || !head.starts_with(b"#!") {
         return None;
     }
     for line in head.split(|b| *b == b'\n').skip(1) {
@@ -549,6 +550,14 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
         let Some(pos) = tokens.iter().position(|t| t == "exec") else {
             continue;
         };
+        // exec должен стоять первым токеном либо после присваиваний VAR=value:
+        // иначе «# exec /path» или «grep exec /path» перехватили бы резолвинг.
+        if !tokens[..pos]
+            .iter()
+            .all(|t| t.split_once('=').is_some_and(|(k, _)| is_env_key(k)))
+        {
+            continue;
+        }
         let Some(target) = tokens.get(pos + 1) else {
             continue;
         };
@@ -576,6 +585,16 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
 /// Split one launcher line into words the way a shell would: quotes group,
 /// so an `exec` target stays one word even when the path holds spaces (a
 /// Homebrew Caskroom under a user dir, a CI `Test User` home, ...).
+/// Ключ присваивания VAR=value: буква/подчёркивание, далее буквы/цифры/подчёркивание.
+fn is_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn shell_tokens(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -639,6 +658,42 @@ mod wrapper_tests {
         let w2 = dir.join("w2.sh");
         fs::write(&w2, format!("#!/bin/bash\nexec \"{}\"\n", fake.display())).unwrap();
         assert_eq!(native_cli(w2.clone()), w2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commented_or_arg_exec_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-commented-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+
+        // Закомментированный exec и «exec» как аргумент другой команды — не лаунчер.
+        let wrapper = dir.join("agy");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/bash\n# exec \"{}\"\ngrep exec \"{}\"\n",
+                real.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(wrapper.clone()), wrapper);
+
+        // Форма Homebrew (VAR=value перед exec) резолвится.
+        let w2 = dir.join("w2.sh");
+        fs::write(
+            &w2,
+            format!(
+                "#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE=\"true\" exec \"{}\"  \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w2), real);
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
