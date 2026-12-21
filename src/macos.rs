@@ -18,6 +18,7 @@
 //!   Finder inherits; a RunAtLoad agent sets it again after a reboot.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -517,6 +518,129 @@ pub fn unpersist_env(name: &str) -> bool {
         unsetenv(name);
     }
     had_file || had_live
+}
+
+/// The real binary behind a Homebrew cask command wrapper. Casks symlink
+/// `agy` to `.homebrew-command-wrappers/agy`, a generated script around the
+/// real Mach-O (`ENV="true" exec "/…/antigravity" "$@"`). The field
+/// signatures live in the binary, so patching the script can only end in
+/// «signature gone»; resolve the `exec` target instead. Mirrors the Linux
+/// (`paid_linux_entries::native_cli`) and Windows (`paid_wsl::native_cli`)
+/// resolvers that `binary_targets` already wires in.
+pub fn native_cli(agy: PathBuf) -> PathBuf {
+    exec_target_of(&agy).unwrap_or(agy)
+}
+
+/// The `exec` target of a `#!`-script wrapper, when it exists and is a Mach-O
+/// image. A native binary, a script without `exec`, or a target that is not
+/// executable all come back as `None` and the caller keeps the path it was
+/// given, so a mis-parse can never aim a patch at a stranger file.
+fn exec_target_of(path: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(path).ok()?;
+    let head = &bytes[..bytes.len().min(4096)];
+    if !head.starts_with(b"#!") {
+        return None;
+    }
+    for line in head.split(|b| *b == b'\n').skip(1) {
+        let Ok(line) = String::from_utf8(line.to_vec()) else {
+            continue;
+        };
+        let tokens = shell_tokens(&line);
+        let Some(pos) = tokens.iter().position(|t| t == "exec") else {
+            continue;
+        };
+        let Some(target) = tokens.get(pos + 1) else {
+            continue;
+        };
+        if !target.starts_with('/') {
+            continue;
+        }
+        let candidate = PathBuf::from(target);
+        if !candidate.is_file() {
+            continue;
+        }
+        let mut magic = [0u8; 4];
+        let Ok(mut f) = fs::File::open(&candidate) else {
+            continue;
+        };
+        if f.read_exact(&mut magic).is_err() {
+            continue;
+        }
+        if is_macho(&magic) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Split one launcher line into words the way a shell would: quotes group,
+/// so an `exec` target stays one word even when the path holds spaces (a
+/// Homebrew Caskroom under a user dir, a CI `Test User` home, ...).
+fn shell_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                has = true;
+            }
+            None if c.is_whitespace() => {
+                if has {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+#[cfg(test)]
+mod wrapper_tests {
+    use super::*;
+
+    #[test]
+    fn native_cli_resolves_homebrew_cask_wrappers() {
+        let dir = std::env::temp_dir().join(format!("ag-cask-wrapper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".homebrew-command-wrappers")).unwrap();
+        let real = dir.join("Caskroom-antigravity");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        let wrapper = dir.join(".homebrew-command-wrappers").join("agy");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE=\"true\" exec \"{}\"  \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(wrapper.clone()), real);
+        // A native binary is returned untouched…
+        assert_eq!(native_cli(real.clone()), real);
+        // …as is a script whose `exec` target is missing or not a Mach-O.
+        let plain = dir.join("plain.sh");
+        fs::write(&plain, "#!/bin/bash\necho hi\n").unwrap();
+        assert_eq!(native_cli(plain.clone()), plain);
+        let fake = dir.join("not-macho");
+        fs::write(&fake, b"#!/bin/bash\n").unwrap();
+        let w2 = dir.join("w2.sh");
+        fs::write(&w2, format!("#!/bin/bash\nexec \"{}\"\n", fake.display())).unwrap();
+        assert_eq!(native_cli(w2.clone()), w2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -59,3 +59,18 @@ grep -Fxq 'DONE' "$work/restore.log"
 grep -Eq '^FILES[[:space:]]+[1-9]' "$work/restore.log"
 if grep -q '^BAD' "$work/restore.log"; then exit 1; fi
 check_cli
+
+# Homebrew cask layout: `agy` is a generated wrapper exec'ing the real binary
+# from a Caskroom-style directory. The patch must land on the binary, and the
+# wrapper must exec the patched, re-signed result.
+cask_dir="$HOME/Caskroom/antigravity-cli/1.6.0-test"
+mkdir -p "$cask_dir/.homebrew-command-wrappers"
+tar -xzf "$work/agy.tar.gz" -C "$cask_dir" antigravity
+chmod 755 "$cask_dir/antigravity"
+printf '#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE="true" exec "%s/antigravity"  "$@"\n' "$cask_dir" >"$dir/agy"
+chmod 755 "$dir/agy"
+"$dir/agy" --version | grep -F '1.6.0'
+"$1" --patch-root "$dir" | tee "$work/patch-cask.log"
+grep -Fxq $'PROXYVAR\t1\t0' "$work/patch-cask.log"
+codesign --verify --strict "$cask_dir/antigravity"
+"$dir/agy" --version | grep -F '1.6.0'
