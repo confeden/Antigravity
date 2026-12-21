@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use rustls::{ClientConfig, ClientConnection};
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_NODES: [&str; 11] = [
+const DEFAULT_NODES: [&str; 20] = [
     "eu1-aiu.nova-app.eu",
     "eu2-aiu.nova-app.eu",
     "eu3-aiu.nova-app.eu",
@@ -26,9 +26,18 @@ const DEFAULT_NODES: [&str; 11] = [
     "eu9-aiu.nova-app.eu",
     "eu10-aiu.nova-app.eu",
     "eu12-aiu.nova-app.eu",
+    "eu13-aiu.nova-app.eu",
+    "eu14-aiu.nova-app.eu",
+    "eu15-aiu.nova-app.eu",
+    "eu16-aiu.nova-app.eu",
+    "eu19-aiu.nova-app.eu",
+    "eu20-aiu.nova-app.eu",
+    "eu21-aiu.nova-app.eu",
+    "eu22-aiu.nova-app.eu",
+    "eu23-aiu.nova-app.eu",
 ];
 const RELAY: &str = "ru1.relay-aiu.nova-app.eu";
-const DEFAULT_RELAYS: [&str; 1] = [RELAY];
+const DEFAULT_RELAYS: [&str; 2] = [RELAY, "p-ru1.relay-aiu.nova-app.eu"];
 const ROUTE_DNS_NAME: &str = "_paid-gateways.nova-app.eu";
 const RELAY_DNS_NAME: &str = "_paid-relays.nova-app.eu";
 const ROUTE_RESOLVERS: [crate::doh::Endpoint; 2] = [
@@ -72,7 +81,8 @@ const SYSTEM_FAIL_LIMIT_PER_PATH: usize = 2;
 const PRIMARY_TLS_HEDGE: Duration = Duration::from_millis(600);
 const RACE_BACKUP_STAGGER: Duration = Duration::from_millis(15);
 const MAX_RACE_DIRECT_NODES: usize = 24;
-const MAX_RACE_RELAY_HOPS: usize = 3;
+const MAX_RACE_DIRECT_ALT_PORTS: usize = 6;
+const MAX_RACE_RELAY_HOPS: usize = 8;
 const MAX_RACE_ERROR_DETAILS: usize = 6;
 const SYSTEM_FALLBACK_TTL: Duration = Duration::from_secs(600);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -1908,7 +1918,7 @@ fn fetch_routes_from_router() -> Option<ParsedRoutes> {
         .map(|tok| format!("X-AIU-Route-Token: {tok}\r\n"))
         .unwrap_or_default();
     let try_with_if = |if_index: u32| -> Option<ParsedRoutes> {
-        for relay in &relays {
+        let query_relay = |relay: &str| -> Option<ParsedRoutes> {
             let req = format!(
                 "GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\n{auth_line}Connection: close\r\n\r\n"
             );
@@ -1958,6 +1968,79 @@ fn fetch_routes_from_router() -> Option<ParsedRoutes> {
                         return Some(parsed);
                     }
                 }
+            }
+            None
+        };
+        if relays.len() <= 1 {
+            return relays.first().and_then(|r| query_relay(r));
+        }
+        let (tx, rx) = mpsc::channel();
+        for relay in relays.iter().cloned() {
+            let tx = tx.clone();
+            let auth_line = auth_line.clone();
+            std::thread::spawn(move || {
+                let req = format!(
+                    "GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\n{auth_line}Connection: close\r\n\r\n"
+                );
+                let mut found = None;
+                'outer: for port in PORTS {
+                    let Ok(addrs) = resolve_gateway_host(&relay, port) else {
+                        continue;
+                    };
+                    for ip in addrs {
+                        let Ok(mut reply) = request_at_if(
+                            SocketAddr::new(ip, port),
+                            &format!("{relay}:{port}"),
+                            &relay,
+                            req.as_bytes(),
+                            ROUTE_DIR_READ_TIMEOUT,
+                            if_index,
+                        ) else {
+                            continue;
+                        };
+                        if reply.status != 200 {
+                            continue;
+                        }
+                        let want = reply.length.unwrap_or(16384).min(16384);
+                        if want == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u8; want];
+                        let has_len = reply.length.is_some();
+                        let mut total = 0usize;
+                        {
+                            let mut stream = reply.stream();
+                            if has_len {
+                                if stream.read_exact(&mut buf).is_err() {
+                                    continue;
+                                }
+                                total = want;
+                            } else {
+                                while total < want {
+                                    match stream.read(&mut buf[total..]) {
+                                        Ok(0) => break,
+                                        Ok(n) => total += n,
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(parsed) = parse_routes_json_full(&buf[..total]) {
+                            found = Some(parsed);
+                            break 'outer;
+                        }
+                    }
+                }
+                let _ = tx.send(found);
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + ROUTE_DISCOVERY_TIMEOUT;
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(rem) {
+                Ok(Some(parsed)) => return Some(parsed),
+                Ok(None) => continue,
+                Err(_) => break,
             }
         }
         None
@@ -2522,68 +2605,131 @@ fn select_race_candidates(hops: &[RouteHop]) -> Vec<usize> {
     }
     let mut selected = vec![0];
     let mut seen_direct_hosts: Vec<&str> = Vec::new();
-    let mut first_direct_host: Option<&str> = None;
-    let mut first_direct_port: Option<u16> = None;
-    let mut added_first_direct_alt_port = false;
-    let mut relay_port_keys: Vec<(&str, u16)> = Vec::new();
+    let mut direct_alt_hosts: Vec<&str> = Vec::new();
+    let mut direct_primary_port: HashMap<&str, u16> = HashMap::new();
     let mut relay_sni_seen: Vec<&str> = Vec::new();
+    let mut relay_port_counts: HashMap<(&str, u16), usize> = HashMap::new();
     let mut relay_count = 0usize;
 
     let first = &hops[0];
     if first.via_relay {
-        relay_port_keys.push((first.connect_host.as_str(), first.port));
+        *relay_port_counts
+            .entry((first.connect_host.as_str(), first.port))
+            .or_insert(0) += 1;
         relay_sni_seen.push(first.tls_sni.as_str());
         relay_count = 1;
     } else {
         seen_direct_hosts.push(first.tls_sni.as_str());
-        first_direct_host = Some(first.tls_sni.as_str());
-        first_direct_port = Some(first.port);
+        direct_primary_port.insert(first.tls_sni.as_str(), first.port);
     }
 
-    let mut relay_sni_fallbacks: Vec<usize> = Vec::new();
+    let mut relay_indices: Vec<usize> = Vec::new();
     for (idx, hop) in hops.iter().enumerate().skip(1) {
         if !hop.via_relay {
             if !seen_direct_hosts.contains(&hop.tls_sni.as_str()) {
                 if seen_direct_hosts.len() < MAX_RACE_DIRECT_NODES {
-                    if first_direct_host.is_none() {
-                        first_direct_host = Some(hop.tls_sni.as_str());
-                        first_direct_port = Some(hop.port);
-                    }
                     seen_direct_hosts.push(hop.tls_sni.as_str());
+                    direct_primary_port.insert(hop.tls_sni.as_str(), hop.port);
                     selected.push(idx);
                 }
-            } else if !added_first_direct_alt_port
-                && first_direct_host == Some(hop.tls_sni.as_str())
-                && first_direct_port != Some(hop.port)
+            } else if direct_alt_hosts.len() < MAX_RACE_DIRECT_ALT_PORTS
+                && !direct_alt_hosts.contains(&hop.tls_sni.as_str())
+                && seen_direct_hosts
+                    .iter()
+                    .take(MAX_RACE_DIRECT_ALT_PORTS)
+                    .any(|&h| h == hop.tls_sni.as_str())
+                && direct_primary_port.get(hop.tls_sni.as_str()) != Some(&hop.port)
             {
-                added_first_direct_alt_port = true;
+                direct_alt_hosts.push(hop.tls_sni.as_str());
                 selected.push(idx);
             }
             continue;
         }
-        if relay_count >= MAX_RACE_RELAY_HOPS {
-            continue;
-        }
-        let port_key = (hop.connect_host.as_str(), hop.port);
-        if !relay_port_keys.contains(&port_key) {
-            relay_port_keys.push(port_key);
-            if !relay_sni_seen.contains(&hop.tls_sni.as_str()) {
-                relay_sni_seen.push(hop.tls_sni.as_str());
-            }
-            relay_count += 1;
-            selected.push(idx);
-        } else if !relay_sni_seen.contains(&hop.tls_sni.as_str()) {
-            relay_sni_seen.push(hop.tls_sni.as_str());
-            relay_sni_fallbacks.push(idx);
-        }
+        relay_indices.push(idx);
     }
 
-    for idx in relay_sni_fallbacks {
-        if relay_count >= MAX_RACE_RELAY_HOPS {
-            break;
+    // Prioritize distinct EU tls_sni targets across all (relay_host, port) pairs so a single
+    // shedding/pinned exit (e.g. eu7 returning 429) never consumes multiple relay race slots.
+    if relay_count < MAX_RACE_RELAY_HOPS && !relay_indices.is_empty() {
+        let mut relay_port_keys: Vec<(&str, u16)> = Vec::new();
+        for &idx in &relay_indices {
+            let h = &hops[idx];
+            let k = (h.connect_host.as_str(), h.port);
+            if !relay_port_keys.contains(&k) {
+                relay_port_keys.push(k);
+            }
         }
-        relay_count += 1;
-        selected.push(idx);
+        let mut used_relay_indices: Vec<usize> = Vec::new();
+        // Pass 1: fill one distinct tls_sni per (relay_host, port) pair.
+        for &pk in &relay_port_keys {
+            if relay_count >= MAX_RACE_RELAY_HOPS {
+                break;
+            }
+            if relay_port_counts.get(&pk).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if let Some(&idx) = relay_indices.iter().find(|&&i| {
+                let h = &hops[i];
+                (h.connect_host.as_str(), h.port) == pk
+                    && !relay_sni_seen.contains(&h.tls_sni.as_str())
+            }) {
+                let h = &hops[idx];
+                relay_sni_seen.push(h.tls_sni.as_str());
+                *relay_port_counts.entry(pk).or_insert(0) += 1;
+                used_relay_indices.push(idx);
+                selected.push(idx);
+                relay_count += 1;
+            }
+        }
+        // Pass 2: fill remaining relay budget with distinct tls_sni balanced across relay/port pairs.
+        while relay_count < MAX_RACE_RELAY_HOPS {
+            let mut best: Option<(usize, usize)> = None;
+            for &idx in &relay_indices {
+                if used_relay_indices.contains(&idx) {
+                    continue;
+                }
+                let h = &hops[idx];
+                if relay_sni_seen.contains(&h.tls_sni.as_str()) {
+                    continue;
+                }
+                let cnt = relay_port_counts
+                    .get(&(h.connect_host.as_str(), h.port))
+                    .copied()
+                    .unwrap_or(0);
+                if best.map_or(true, |(_, best_cnt)| cnt < best_cnt) {
+                    best = Some((idx, cnt));
+                }
+            }
+            let Some((idx, _)) = best else {
+                break;
+            };
+            let h = &hops[idx];
+            relay_sni_seen.push(h.tls_sni.as_str());
+            *relay_port_counts
+                .entry((h.connect_host.as_str(), h.port))
+                .or_insert(0) += 1;
+            used_relay_indices.push(idx);
+            selected.push(idx);
+            relay_count += 1;
+        }
+        // Pass 3: if fewer distinct tls_sni existed than relay/port pairs, cover remaining pairs.
+        for &pk in &relay_port_keys {
+            if relay_count >= MAX_RACE_RELAY_HOPS {
+                break;
+            }
+            if relay_port_counts.get(&pk).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if let Some(&idx) = relay_indices.iter().find(|&&i| {
+                let h = &hops[i];
+                (h.connect_host.as_str(), h.port) == pk && !used_relay_indices.contains(&i)
+            }) {
+                *relay_port_counts.entry(pk).or_insert(0) += 1;
+                used_relay_indices.push(idx);
+                selected.push(idx);
+                relay_count += 1;
+            }
+        }
     }
 
     selected
@@ -3180,7 +3326,7 @@ pub(crate) fn classify_gateway_refusal(
         "Лицензия PAID отклонена шлюзом (403)".to_string()
     } else if status == 502 || reason.starts_with("upstream_") {
         "Сервер PAID не смог подключиться к целевому серверу (502)".to_string()
-    } else if status == 429 && matches!(reason.as_str(), "max_handlers" | "max_tunnels") {
+    } else if status == 429 && (matches!(reason.as_str(), "max_handlers" | "max_tunnels") || reason.starts_with("load_shed_")) {
         "Сервер PAID перегружен (429)".to_string()
     } else if status == 429 {
         "Превышен лимит соединений сервера PAID (429)".to_string()
@@ -3804,13 +3950,14 @@ mod tests {
         assert_eq!(plan_direct[6].connect_host, RELAY);
         assert_eq!(plan_direct[6].tls_sni, "eu3-aiu.nova-app.eu");
 
-        // Pinned via relay between direct rechecks: tries RU1->eu3 first, then direct EU, then other RU1.
+        // Pinned via relay between direct rechecks: tries relays->eu3 first, then direct EU, then other relays.
         let plan_relay = build_route_plan(Some("eu3-aiu.nova-app.eu"), true, false, &ordered);
+        let first_relay_hops = DEFAULT_RELAYS.len() * PORTS.len();
         assert!(plan_relay[0].via_relay);
         assert_eq!(plan_relay[0].connect_host, RELAY);
         assert_eq!(plan_relay[0].tls_sni, "eu3-aiu.nova-app.eu");
-        assert!(!plan_relay[2].via_relay);
-        assert_eq!(plan_relay[2].connect_host, "eu3-aiu.nova-app.eu");
+        assert!(!plan_relay[first_relay_hops].via_relay);
+        assert_eq!(plan_relay[first_relay_hops].connect_host, "eu3-aiu.nova-app.eu");
 
         // When recheck_direct is due, direct EU nodes go back to the front.
         let plan_recheck = build_route_plan(Some("eu3-aiu.nova-app.eu"), true, true, &ordered);
@@ -3834,22 +3981,17 @@ mod tests {
         .to_string();
         let (nodes, ttl) = parse_routes_json(raw.as_bytes()).expect("parsed");
         assert_eq!(ttl, Duration::from_secs(45));
-        assert_eq!(
-            nodes,
-            vec![
-                "eu3-aiu.nova-app.eu",
-                "eu2-aiu.nova-app.eu",
-                "eu4-aiu.nova-app.eu",
-                "eu1-aiu.nova-app.eu",
-                "eu5-aiu.nova-app.eu",
-                "eu6-aiu.nova-app.eu",
-                "eu7-aiu.nova-app.eu",
-                "eu8-aiu.nova-app.eu",
-                "eu9-aiu.nova-app.eu",
-                "eu10-aiu.nova-app.eu",
-                "eu12-aiu.nova-app.eu",
-            ]
-        );
+        let mut expected = vec![
+            "eu3-aiu.nova-app.eu".to_string(),
+            "eu2-aiu.nova-app.eu".to_string(),
+            "eu4-aiu.nova-app.eu".to_string(),
+        ];
+        for h in DEFAULT_NODES {
+            if !expected.iter().any(|x| x == h) {
+                expected.push(h.to_string());
+            }
+        }
+        assert_eq!(nodes, expected);
     }
 
     #[test]
@@ -3868,6 +4010,7 @@ mod tests {
             vec![
                 "ru1.relay-aiu.nova-app.eu",
                 "ru2.relay-aiu.nova-app.eu",
+                "p-ru1.relay-aiu.nova-app.eu",
             ]
         );
         let plan = build_route_plan_with_relays(
@@ -3877,9 +4020,10 @@ mod tests {
             &["eu8-aiu.nova-app.eu".into()],
             &relays,
         );
-        assert_eq!(plan.len(), 6);
+        assert_eq!(plan.len(), 8);
         assert_eq!(plan[2].connect_host, "ru1.relay-aiu.nova-app.eu");
         assert_eq!(plan[4].connect_host, "ru2.relay-aiu.nova-app.eu");
+        assert_eq!(plan[6].connect_host, "p-ru1.relay-aiu.nova-app.eu");
     }
 
     #[test]
@@ -4281,6 +4425,7 @@ mod tests {
         for (reason, expected) in [
             ("max_handlers", "Сервер PAID перегружен (429)"),
             ("max_tunnels", "Сервер PAID перегружен (429)"),
+            ("load_shed_tunnels", "Сервер PAID перегружен (429)"),
             ("per_device_limit", "Превышен лимит соединений сервера PAID (429)"),
         ] {
             let body_429 = serde_json::json!({
@@ -5299,7 +5444,7 @@ mod tests {
             .collect();
         assert_eq!(direct_hosts[0], "eu10-aiu.nova-app.eu");
         assert!(direct_hosts.contains(&"eu17-aiu.nova-app.eu"));
-        // 22 distinct direct hosts + 1 alt port for the first direct host.
+        // 22 distinct direct hosts + alt ports for up to MAX_RACE_DIRECT_ALT_PORTS top direct hosts.
         assert_eq!(
             chosen
                 .iter()
@@ -5307,9 +5452,55 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(direct_hosts.len(), 23);
+        assert_eq!(direct_hosts.len(), 22 + MAX_RACE_DIRECT_ALT_PORTS);
         let relay_count = chosen.iter().filter(|h| h.via_relay).count();
         assert!(relay_count <= MAX_RACE_RELAY_HOPS && relay_count >= 2);
+    }
+
+    #[test]
+    fn select_race_candidates_uses_distinct_eu_snis_across_multiple_relays() {
+        let nodes: Vec<String> = DEFAULT_NODES.iter().map(|s| (*s).to_string()).collect();
+        let relays = vec![
+            "ru1.relay-aiu.nova-app.eu".to_string(),
+            "p-ru1.relay-aiu.nova-app.eu".to_string(),
+        ];
+        let hops = build_route_plan_with_ports(
+            Some("eu7-aiu.nova-app.eu"),
+            Some(443),
+            true,
+            false,
+            &nodes,
+            &HashMap::new(),
+            &relays,
+        );
+        let candidates = select_race_candidates(&hops);
+        let relay_hops: Vec<&RouteHop> = candidates
+            .iter()
+            .map(|&i| &hops[i])
+            .filter(|h| h.via_relay)
+            .collect();
+        assert_eq!(relay_hops.len(), MAX_RACE_RELAY_HOPS);
+        let distinct_snis: std::collections::HashSet<&str> =
+            relay_hops.iter().map(|h| h.tls_sni.as_str()).collect();
+        assert_eq!(distinct_snis.len(), MAX_RACE_RELAY_HOPS);
+        let distinct_relays: std::collections::HashSet<&str> =
+            relay_hops.iter().map(|h| h.connect_host.as_str()).collect();
+        assert_eq!(distinct_relays.len(), 2);
+        let distinct_ports: std::collections::HashSet<u16> =
+            relay_hops.iter().map(|h| h.port).collect();
+        assert_eq!(distinct_ports.len(), 2);
+    }
+
+    #[test]
+    fn default_nodes_and_relays_are_valid() {
+        assert_eq!(DEFAULT_NODES.len(), 20);
+        for host in DEFAULT_NODES {
+            assert!(is_valid_gateway_host(host), "invalid default node: {host}");
+        }
+        assert_eq!(DEFAULT_RELAYS.len(), 2);
+        for relay in DEFAULT_RELAYS {
+            assert!(is_valid_relay_host(relay), "invalid default relay: {relay}");
+        }
     }
 
     #[test]
