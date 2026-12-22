@@ -551,6 +551,7 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
     let mut launcher: Option<Vec<String>> = None;
     let mut exec_lines = 0usize;
     let mut heredoc = false;
+    let mut control_flow = false;
     for line in head.split(|b| *b == b'\n').skip(1) {
         let Ok(text) = String::from_utf8(line.to_vec()) else {
             continue;
@@ -565,6 +566,27 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
             heredoc = true;
         }
         let tokens = shell_tokens(&text);
+        // Control-flow guard: if/then/elif/else/fi/while/until/do/done/for/case/esac
+        // in any non-comment line means the script has shell structure beyond the
+        // single top-level launcher — discard rather than guess which `exec` is real.
+        if tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "if" | "then"
+                    | "elif"
+                    | "else"
+                    | "fi"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "for"
+                    | "case"
+                    | "esac"
+            )
+        }) {
+            control_flow = true;
+        }
         if !tokens.iter().any(|t| t == "exec") {
             continue;
         }
@@ -580,6 +602,14 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
         if tokens.get(pos + 1).is_none_or(|t| !t.starts_with('/')) {
             return None;
         }
+        // Expansion guard: target containing $ or backtick means shell will expand
+        // it (variable / command substitution), so the literal path is not what
+        // the shell executes — discard rather than patch the wrong binary.
+        let target = &tokens[pos + 1];
+        if target.contains('$') || target.contains('`') {
+            return None;
+        }
+
         // exec должен стоять первым токеном либо после присваиваний VAR=value:
         // иначе «# exec /path» или «grep exec /path» перехватили бы резолвинг.
         if !tokens[..pos]
@@ -596,7 +626,7 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
         }
         launcher = Some(tokens);
     }
-    if heredoc || exec_lines != 1 {
+    if heredoc || control_flow || exec_lines != 1 {
         return None;
     }
     let tokens = launcher?;
@@ -812,6 +842,50 @@ mod wrapper_tests {
         let w = dir.join("bare.sh");
         fs::write(&w, format!("#!/bin/bash\nexec \"{}\" \"$@\"\n", real.display())).unwrap();
         assert_eq!(native_cli(w.clone()), real);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn column_zero_dead_branch_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-col0-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let macho = || [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat();
+        let other = dir.join("other-macho");
+        fs::write(&other, macho()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // exec at column 0 inside if/then/fi — control-flow guard must catch it.
+        let w = dir.join("col0.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nif false; then\nexec \"{}\" \"$@\"\nfi\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn variable_expansion_target_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-var-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let macho = || [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat();
+        let real = dir.join("real");
+        fs::write(&real, macho()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Target with $VAR — shell will expand it, literal path is not what runs.
+        let w = dir.join("var.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nexec \"/tmp/$TARGET\" \"$@\"\n"),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
