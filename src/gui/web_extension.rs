@@ -16,6 +16,7 @@ pub(super) struct Panel {
     installed: Vec<Browser>,
     last_scan: Option<Instant>,
     setup: Option<(Browser, PathBuf)>,
+    uac_blocked: Option<PathBuf>,
     copied: Option<(CopyTarget, Instant)>,
     pending: Option<Receiver<Result<(), String>>>,
     error: Option<String>,
@@ -80,6 +81,13 @@ impl Panel {
         self.pending.is_some()
     }
 
+    pub(super) fn repair(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.run(ctx, browser_web::repair_native_host);
+    }
+
     pub(super) fn poll(&mut self) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
@@ -101,6 +109,7 @@ impl Panel {
                 .into_iter()
                 .filter(|&app| browser_web::connected(app))
                 .collect();
+            self.uac_blocked = browser_web::uac_blocked_native_host();
             self.checked = Some(Instant::now());
         }
     }
@@ -236,6 +245,25 @@ impl Panel {
                 .unwrap_or_else(|| (self.installed[0], browser_web::root().join("chromium")));
             let masked = crate::utils::mask_path(&folder.to_string_lossy());
             self.instructions(ui, app, &masked);
+        }
+        if let Some(blocked_path) = self.uac_blocked.clone() {
+            let name = blocked_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ag_unlocker.exe");
+            ui.add_space(4.0);
+            ui.colored_label(
+                colors.bad,
+                format!(
+                    "Для {name} включён запуск от имени администратора — Windows UAC блокирует расширение и спамит запросами. Нажмите «Починить связь» или снимите галочку в свойствах файла → «Совместимость»."
+                ),
+            );
+            if ui
+                .add_enabled(idle, egui::Button::new("Починить связь"))
+                .clicked()
+            {
+                self.run(ui.ctx(), browser_web::repair_native_host);
+            }
         }
         if let Some(error) = &self.error {
             ui.colored_label(colors.bad, error);

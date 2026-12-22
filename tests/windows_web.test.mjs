@@ -50,6 +50,7 @@ async function start({ foreign = system() } = {}) {
     if (current() !== old) settings.onChange.fire(current());
   };
   const n = port();
+  const alarmCalls = [];
   const registered = new Map();
   const api = {
     proxy: { settings },
@@ -73,7 +74,7 @@ async function start({ foreign = system() } = {}) {
     webRequest: { onBeforeRequest: event(), onResponseStarted: event(), onErrorOccurred: event() },
     tabs: { onRemoved: event(), onUpdated: event(), query: async () => [{ id: 9 }],
       reload: async (tab, options) => calls.push(["reload", tab, options.bypassCache]) },
-    alarms: { onAlarm: event(), create: () => {} },
+    alarms: { onAlarm: event(), create: (name, options) => { alarmCalls.push([name, options.delayInMinutes]); } },
     action: {
       setBadgeText: () => {}, setBadgeBackgroundColor: () => {},
       setTitle: () => {}, setIcon: () => {}
@@ -125,7 +126,7 @@ async function start({ foreign = system() } = {}) {
     settings.onChange.fire(current());
     await flush();
   }
-  return { api, registered, run, flush, native: n, send, route, page, popup, current, calls, pac, external, layer: () => layer };
+  return { api, registered, run, flush, native: n, send, route, page, popup, current, calls, alarmCalls, pac, external, layer: () => layer };
 }
 
 test("unpacked Chromium public key and native origin have the same stable ID", () => {
@@ -688,4 +689,44 @@ test("only the failed top-level request warns, and retry, tab close and route ch
   fail.fire(error);
   await h.flush();
   assert.equal(popup.sent.at(-1).warning, false);
+});
+
+test("reconnect uses bounded backoff and resets after a handshake or popup retry", async () => {
+  const h = await start();
+  // 4 consecutive disconnects without any valid state handshake:
+  // delays must be 1, 5, 15 minutes and then stop scheduling alarms.
+  for (let i = 0; i < 4; i++) {
+    h.native.disconnect();
+    await h.flush();
+    if (i < 3) {
+      h.api.alarms.onAlarm.fire({ name: "aiu-reconnect" });
+      await h.flush();
+    }
+  }
+  assert.deepEqual(h.alarmCalls, [
+    ["aiu-reconnect", 1],
+    ["aiu-reconnect", 5],
+    ["aiu-reconnect", 15]
+  ]);
+
+  // Popup retry resets backoff and reconnects immediately.
+  const popup = await h.popup();
+  popup.onMessage.fire({ op: "retry" });
+  await h.flush();
+  h.native.disconnect();
+  await h.flush();
+  assert.deepEqual(h.alarmCalls.at(-1), ["aiu-reconnect", 1]);
+
+  // Valid state message also resets backoff.
+  h.api.alarms.onAlarm.fire({ name: "aiu-reconnect" });
+  await h.flush();
+  h.native.disconnect();
+  await h.flush();
+  assert.deepEqual(h.alarmCalls.at(-1), ["aiu-reconnect", 5]);
+
+  h.api.alarms.onAlarm.fire({ name: "aiu-reconnect" });
+  await h.route("FREE");
+  h.native.disconnect();
+  await h.flush();
+  assert.deepEqual(h.alarmCalls.at(-1), ["aiu-reconnect", 1]);
 });

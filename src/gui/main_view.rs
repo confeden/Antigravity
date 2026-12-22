@@ -1459,6 +1459,12 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
         }
         Some(Action::FixPaidRestart) => app.worker.send(Cmd::FixPaidRestart),
         Some(Action::SwitchDesktopFromWsl) => app.worker.send(Cmd::SwitchDesktopFromWsl),
+        Some(Action::FixWebExtension) => {
+            #[cfg(windows)]
+            {
+                app.main_view.web.repair(ui.ctx());
+            }
+        }
         None => {}
     }
     if copy {

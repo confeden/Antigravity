@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ,
 };
+
+const NATIVE_HOST_EXE: &str = "ag_web_host.exe";
+const APP_COMPAT_LAYERS: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
 
 const PUBLIC_KEY: &str = include_str!("../../windows/ai-unlocker/chromium-key.txt");
 const FILES: &[(&str, &[u8])] = &[
@@ -253,6 +256,104 @@ fn install_files(dir: &Path, executable: &Path) -> Result<PathBuf, String> {
     Ok(folder)
 }
 
+pub(super) fn has_runasadmin_flag(value: &str) -> bool {
+    value
+        .split_ascii_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("RUNASADMIN"))
+}
+
+fn normalized_compat_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+}
+
+fn read_layers_value(hive: windows_sys::Win32::System::Registry::HKEY, path: &Path) -> Option<String> {
+    let subkey = wide(APP_COMPAT_LAYERS);
+    let value_name = wide(&normalized_compat_path(path));
+    let mut buf = vec![0u16; 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: subkey and value_name are NUL-terminated; bytes covers writable buf.
+    let rc = unsafe {
+        RegGetValueW(
+            hive,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+pub(crate) fn exe_has_runasadmin(path: &Path) -> bool {
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(|hive| read_layers_value(hive, path))
+        .any(|val| has_runasadmin_flag(&val))
+}
+
+pub(super) fn registered_native_host_path_in(dir: &Path) -> Option<PathBuf> {
+    let bytes = read_optional(&dir.join("native-chromium.json")).ok()??;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let path = value.get("path")?.as_str()?.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn any_browser_registered(native: &Path) -> bool {
+    Browser::ALL.into_iter().any(|app| {
+        registration(&key_for(app))
+            .ok()
+            .flatten()
+            .is_some_and(|p| p == native)
+    })
+}
+
+pub(super) fn sync_native_host_exe(dir: &Path, source: &Path) -> Result<PathBuf, String> {
+    ensure_directory(dir)?;
+    let target = dir.join(NATIVE_HOST_EXE);
+    let old = dir.join(format!("{NATIVE_HOST_EXE}.old"));
+    let _ = fs::remove_file(&old);
+
+    let source_bytes = fs::read(source).map_err(|e| format!("Не удалось прочитать exe: {e}"))?;
+    let source_digest = digest(&source_bytes);
+    if target.exists() {
+        check_kind(&target, false)?;
+        if let Ok(existing_bytes) = fs::read(&target) {
+            if existing_bytes.len() == source_bytes.len() && digest(&existing_bytes) == source_digest {
+                return Ok(target);
+            }
+        }
+    }
+
+    let tmp = dir.join(format!("{NATIVE_HOST_EXE}.new"));
+    if let Err(e) = fs::write(&tmp, &source_bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Не удалось обновить {NATIVE_HOST_EXE}: {e}"));
+    }
+    if let Err(rename_err) = fs::rename(&tmp, &target) {
+        if target.exists() {
+            let _ = fs::remove_file(&old);
+            if fs::rename(&target, &old).is_ok() {
+                if let Err(err2) = fs::rename(&tmp, &target) {
+                    let _ = fs::rename(&old, &target);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("Не удалось заменить {NATIVE_HOST_EXE}: {err2}"));
+                }
+                return Ok(target);
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Не удалось заменить {NATIVE_HOST_EXE}: {rename_err}"));
+    }
+    Ok(target)
+}
+
 pub(crate) fn prepare(app: Browser) -> Result<PathBuf, String> {
     let key = key_for(app);
     let dir = root();
@@ -261,9 +362,66 @@ pub(crate) fn prepare(app: Browser) -> Result<PathBuf, String> {
         return Err("У расширения уже есть другое подключение. Оно сохранено.".into());
     }
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let folder = install_files(&dir, &executable)?;
+    let host_exe = sync_native_host_exe(&dir, &executable)?;
+    let folder = install_files(&dir, &host_exe)?;
     register(&key, &native)?;
     Ok(folder)
+}
+
+pub(crate) fn refresh_registered_host() {
+    let dir = root();
+    let native = dir.join("native-chromium.json");
+    if !native.is_file() || !any_browser_registered(&native) {
+        return;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(host_exe) = sync_native_host_exe(&dir, &executable) else {
+        return;
+    };
+    let _ = install_files(&dir, &host_exe);
+}
+
+fn update_native_manifest_only(dir: &Path, host_exe: &Path) -> Result<(), String> {
+    let native = dir.join("native-chromium.json");
+    let receipt = dir.join("files-chromium.json");
+    let body = native_manifest(host_exe).to_string();
+    crate::patch_binary::write_atomic(&native, body.as_bytes()).map_err(|e| e.to_string())?;
+    let mut map: BTreeMap<String, String> = match read_optional(&receipt)? {
+        Some(text) => serde_json::from_slice(&text).unwrap_or_default(),
+        None => BTreeMap::new(),
+    };
+    map.insert("native-chromium.json".into(), digest(body.as_bytes()));
+    let next = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+    crate::patch_ide::write_atomic(&receipt, &next).map_err(|e| e.to_string())
+}
+
+pub(crate) fn repair_native_host() -> Result<(), String> {
+    let dir = root();
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let host_exe = sync_native_host_exe(&dir, &executable)?;
+    if let Err(_) = install_files(&dir, &host_exe) {
+        update_native_manifest_only(&dir, &host_exe)?;
+    }
+    if exe_has_runasadmin(&host_exe) {
+        return Err(format!(
+            "Для {} включён запуск от имени администратора. Откройте свойства файла → вкладка «Совместимость» и снимите галочку «Запускать эту программу от имени администратора».",
+            host_exe.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn uac_blocked_native_host() -> Option<PathBuf> {
+    let dir = root();
+    let native = dir.join("native-chromium.json");
+    let active = any_browser_registered(&native) || (native.is_file() && super::mode() != super::Mode::Off);
+    if !active {
+        return None;
+    }
+    let host = registered_native_host_path_in(&dir)?;
+    exe_has_runasadmin(&host).then_some(host)
 }
 
 #[cfg(test)]
@@ -271,9 +429,11 @@ mod tests {
     use super::*;
 
     fn test_directory() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "aiu-web-files-{}-{}",
+            "aiu-web-files-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -386,5 +546,41 @@ mod tests {
                 "scripting"
             ])
         );
+    }
+
+    #[test]
+    fn detects_runasadmin_flag_tokens_case_insensitively() {
+        assert!(has_runasadmin_flag("RUNASADMIN"));
+        assert!(has_runasadmin_flag("~ RUNASADMIN HIGHDPIAWARE"));
+        assert!(has_runasadmin_flag("runasadmin"));
+        assert!(!has_runasadmin_flag(""));
+        assert!(!has_runasadmin_flag("~ HIGHDPIAWARE"));
+        assert!(!has_runasadmin_flag("MY_RUNASADMIN"));
+    }
+
+    #[test]
+    fn sync_native_host_exe_copies_and_updates_isolated_host() {
+        let dir = test_directory();
+        let src1 = dir.join("src1.exe");
+        let src2 = dir.join("src2.exe");
+        fs::write(&src1, b"host-v1").unwrap();
+        fs::write(&src2, b"host-v2-longer").unwrap();
+
+        let host = sync_native_host_exe(&dir, &src1).unwrap();
+        assert_eq!(host, dir.join(NATIVE_HOST_EXE));
+        assert_eq!(fs::read(&host).unwrap(), b"host-v1");
+
+        // Re-syncing identical bytes keeps it unchanged.
+        assert_eq!(sync_native_host_exe(&dir, &src1).unwrap(), host);
+
+        // Updating replaces it with the new payload.
+        assert_eq!(sync_native_host_exe(&dir, &src2).unwrap(), host);
+        assert_eq!(fs::read(&host).unwrap(), b"host-v2-longer");
+
+        // Reading back native-chromium.json path matches what was written.
+        install_files(&dir, &host).unwrap();
+        assert_eq!(registered_native_host_path_in(&dir), Some(host));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

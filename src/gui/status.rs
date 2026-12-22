@@ -71,6 +71,8 @@ pub enum Action {
     FixPaidRestart,
     /// Switch Antigravity 2.0 Desktop from WSL backend back to Windows and relaunch it.
     SwitchDesktopFromWsl,
+    /// Repair the Windows browser extension Native Messaging host (e.g. UAC / RUNASADMIN).
+    FixWebExtension,
 }
 
 impl Action {
@@ -83,6 +85,7 @@ impl Action {
             Action::GoogleOne => GOOGLE_ONE_LABEL,
             Action::FixPaidRestart => "Исправить и перезапустить",
             Action::SwitchDesktopFromWsl => "Переключить на Windows",
+            Action::FixWebExtension => "Починить связь",
         }
     }
 }
@@ -187,6 +190,8 @@ pub struct Facts {
     pub third_party_8047: Option<Duration>,
     /// WSL distro name if Antigravity 2.0 Desktop is configured to run its server in WSL.
     pub desktop_wsl_distro: Option<String>,
+    /// Native Messaging host path blocked by Windows RUNASADMIN / UAC.
+    pub web_uac_blocked: Option<String>,
 }
 
 /// One 401 can be a token refreshed a moment late; a credential Google stopped
@@ -321,6 +326,17 @@ impl Facts {
             direct_blocked_10013: gate.direct_blocked_10013.map(|d| aged(d.ago)),
             third_party_8047: gate.third_party_8047.map(|d| aged(d.ago)),
             desktop_wsl_distro: s.desktop_wsl_distro.clone(),
+            web_uac_blocked: {
+                #[cfg(windows)]
+                {
+                    crate::browser_web::uac_blocked_native_host()
+                        .map(|p| p.display().to_string())
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            },
         }
     }
 }
@@ -1038,6 +1054,24 @@ pub fn headline(f: &Facts) -> Headline {
             title: "Чиним".into(),
             detail,
             action: None,
+        };
+    }
+
+    if let Some(path) = &f.web_uac_blocked {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ag_unlocker.exe");
+        return Headline {
+            tone: Tone::Action,
+            title: "UAC блокирует расширение браузера".into(),
+            detail: format!(
+                "Для {name} включён запуск от имени администратора, из-за чего Windows UAC \
+                 блокирует связь расширения браузера с приложением и постоянно показывает запросы. \
+                 Нажмите «Починить связь» или снимите галочку «Запускать эту программу от имени \
+                 администратора» в свойствах файла (вкладка «Совместимость»)."
+            ),
+            action: Some(Action::FixWebExtension),
         };
     }
 
@@ -2224,5 +2258,20 @@ mod tests {
         assert_eq!(h_stale_only.tone, Tone::Action);
         assert_eq!(h_stale_only.title, "Правила PAID устарели после обновления Windows");
         assert_eq!(h_stale_only.action, Some(Action::Repair));
+    }
+
+    #[test]
+    fn web_uac_blocker_shows_actionable_uac_guidance() {
+        let f = Facts {
+            web_uac_blocked: Some(r"C:\Users\Test\AppData\Local\Programs\AI Unlocker\ag_unlocker.exe".into()),
+            ..working()
+        };
+        let h = headline(&f);
+        assert_eq!(h.tone, Tone::Action);
+        assert_eq!(h.title, "UAC блокирует расширение браузера");
+        assert_eq!(h.action, Some(Action::FixWebExtension));
+        assert!(h.detail.contains("ag_unlocker.exe"), "{}", h.detail);
+        assert!(h.detail.contains("Совместимость"), "{}", h.detail);
+        assert!(h.detail.contains("Починить связь"), "{}", h.detail);
     }
 }

@@ -4,6 +4,8 @@ const api = chrome;
 const nativeName = "eu.nova_app.ai_unlocker.web";
 const scope = "regular_only";
 const reconnectAlarm = "aiu-reconnect";
+const reconnectDelays = [1, 5, 15];
+let failedConnects = 0;
 const messages = {
   off: "Расширение выключено. Выберите FREE или PAID в AI Unlocker.",
   pending: "Проверяем настройки подключения…",
@@ -14,7 +16,7 @@ const messages = {
   legacy: "Отключите прежний маршрут всех сайтов в AI Unlocker на вкладке «Интеграция».",
   license: "Проверьте лицензию в AI Unlocker. Маршрут браузера сейчас выключен.",
   listener: "Локальное подключение к AI Unlocker недоступно. Переключите режим в приложении.",
-  unavailable: "Нет связи с приложением. В AI Unlocker откройте «Интеграция» → «Браузеры» и подключите этот браузер ещё раз.",
+  unavailable: "Нет связи с приложением. В AI Unlocker откройте «Обзор» или «Интеграция» → «Браузеры» и нажмите «Починить связь» (если появляется UAC, снимите запуск от имени администратора).",
   failed: "Не удалось открыть страницу через AI Unlocker. Обновите её и проверьте подключение.",
   bypass: "Эта страница открылась без AI Unlocker. Обновите её. Если включён VPN или другой прокси, проверьте его настройки.",
   vpn: "Трафик этой страницы идёт через ваш VPN. AI Unlocker не используется. Добавьте браузер в исключения VPN или отключите VPN и обновите страницу.",
@@ -366,7 +368,10 @@ function onNative(msg) {
     });
     return;
   }
-  if (validState(msg)) return enqueue(() => apply(msg));
+  if (validState(msg)) {
+    failedConnects = 0;
+    return enqueue(() => apply(msg));
+  }
   if (msg.type === "evidence") {
     const pending = waiting.get(msg.id);
     waiting.delete(msg.id);
@@ -387,7 +392,11 @@ function disconnected() {
   // Keep the intended mode only for notifying already affected pages. Drop
   // our proxy immediately. A subsequent native handshake supplies fresh state.
   enqueue(() => apply({ mode: requested.mode, reason: "unavailable", port: 0 }));
-  api.alarms.create(reconnectAlarm, { delayInMinutes: 1 });
+  const delay = reconnectDelays[failedConnects];
+  failedConnects += 1;
+  if (delay !== undefined) {
+    api.alarms.create(reconnectAlarm, { delayInMinutes: delay });
+  }
 }
 
 function connect() {
@@ -441,13 +450,17 @@ api.runtime.onConnect.addListener(port => {
       publish();
     }).catch(() => console.warn("AI Unlocker: active tab unavailable."));
     port.onMessage.addListener(msg => {
-      if (msg.op === "retry") connect();
+      if (msg.op === "retry") {
+        failedConnects = 0;
+        connect();
+      }
       if (msg.op === "googleStart") enqueue(async () => {
         const [active] = await api.tabs.query({ active: true, currentWindow: true });
         if (ports.has(port) && active?.id === entry.activeTab) await startGoogle(entry.activeTab);
       });
       if (msg.op === "googleStop") enqueue(() => stopGoogle());
     });
+    failedConnects = 0;
     connect();
   }
   // The main-frame response can precede the document_start port. Refresh
@@ -530,8 +543,8 @@ api.proxy.settings.onChange.addListener(() => enqueue(async () => {
   if (state.reason === "conflict" && available(current)) await apply(requested);
 }));
 api.alarms.onAlarm.addListener(alarm => { if (alarm.name === reconnectAlarm) connect(); });
-api.runtime.onStartup.addListener(connect);
-api.runtime.onInstalled.addListener(connect);
+api.runtime.onStartup.addListener(() => { failedConnects = 0; connect(); });
+api.runtime.onInstalled.addListener(() => { failedConnects = 0; connect(); });
 
 enqueue(async () => {
   await release();

@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub(crate) use launch::{open_settings, setup_page};
-pub(crate) use setup::prepare;
+pub(crate) use setup::{
+    prepare, refresh_registered_host, repair_native_host, uac_blocked_native_host,
+};
 
 const HOST: &str = "eu.nova_app.ai_unlocker.web";
 const CHROME_ID: &str = "diceibfolnibbacmljalbdofmnagfcoo";

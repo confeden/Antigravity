@@ -146,6 +146,10 @@ impl App {
         // saved last silently reverted the other.
         let settings = Settings::load();
         theme::set_preference(&cc.egui_ctx, settings.theme);
+        #[cfg(windows)]
+        let _ = std::thread::Builder::new()
+            .name("web-host-sync".into())
+            .spawn(crate::browser_web::refresh_registered_host);
         Self {
             screen: Screen::Main,
             #[cfg(debug_assertions)]

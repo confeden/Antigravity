@@ -722,6 +722,12 @@ impl App {
             }
             Action::FixPaidRestart => self.worker.send(Cmd::FixPaidRestart),
             Action::SwitchDesktopFromWsl => self.worker.send(Cmd::SwitchDesktopFromWsl),
+            Action::FixWebExtension => {
+                #[cfg(windows)]
+                if let Err(e) = crate::browser_web::repair_native_host() {
+                    self.toast = Some((e, std::time::Instant::now()));
+                }
+            }
         }
     }
 
