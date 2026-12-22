@@ -78,7 +78,7 @@ struct FileState {
     /// The app this watcher closed to free a locked server; it is started again
     /// once the patch has landed (or has been given up on), so an update never
     /// leaves the user's window closed.
-    reopen: Option<PathBuf>,
+    reopen: Option<(PathBuf, Vec<String>)>,
 }
 
 /// How many times a settled-but-locked target is worth closing the app for.
@@ -149,6 +149,7 @@ fn repair_paid_bootstrap(install: &Path, ide_restarted_at: &mut HashMap<PathBuf,
                     "Antigravity IDE перезапускается после обновления для включения PAID: {}",
                     show(&exe)
                 ));
+                let saved_args = patch_binary::capture_launch_args(&exe);
                 patch_binary::quit_app(&exe);
                 let deadline = Instant::now() + Duration::from_secs(8);
                 while Instant::now() < deadline {
@@ -161,7 +162,7 @@ fn repair_paid_bootstrap(install: &Path, ide_restarted_at: &mut HashMap<PathBuf,
                     thread::sleep(Duration::from_millis(200));
                 }
                 let _ = crate::paid_windows::repair_bootstrap(install);
-                match patch_binary::launch_app(&exe) {
+                match patch_binary::launch_app_with_args(&exe, &saved_args) {
                     Ok(()) => log(&format!("Antigravity IDE запущен снова: {}", show(&exe))),
                     Err(e) => log(&format!("Antigravity IDE не удалось перезапустить: {e}")),
                 }
@@ -447,8 +448,8 @@ impl ListenerGuard {
 
 /// Starts the app this watcher closed, if it closed one.
 fn reopen_app(st: &mut FileState) {
-    if let Some(app) = st.reopen.take() {
-        match patch_binary::launch_app(&app) {
+    if let Some((app, args)) = st.reopen.take() {
+        match patch_binary::launch_app_with_args(&app, &args) {
             Ok(()) => log(&format!("Antigravity запущен снова: {}", show(&app))),
             Err(e) => log(&format!(
                 "Antigravity не удалось запустить: {} - {}",
@@ -612,8 +613,11 @@ fn inspect(target: &Path, st: &mut FileState) {
             // times, after which the app gives up on it and stays open with no
             // server (G92). With the app closed nothing races the next poll.
             if let Some(app) = patch_binary::owner_app(target) {
+                let saved_args = patch_binary::capture_launch_args(&app);
                 patch_binary::quit_app(&app);
-                st.reopen = Some(app);
+                if !saved_args.is_empty() || st.reopen.is_none() {
+                    st.reopen = Some((app, saved_args));
+                }
             }
             patch_binary::kill_holder(target);
         }

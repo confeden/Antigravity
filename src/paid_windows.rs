@@ -3817,6 +3817,7 @@ fn repair_antigravity_paid_state_with(allow_restart: bool) -> Result<Vec<String>
                 crate::dns_forwarder::log_proxy(&format!(
                     "{label}: закрываю после обновления, чтобы применить патч и вернуть PAID"
                 ));
+                let saved_args = crate::patch_binary::capture_launch_args(&exe);
                 crate::patch_binary::quit_app(&exe);
                 let targets = crate::patch_binary::binary_targets(inst);
                 let started = std::time::Instant::now();
@@ -3847,7 +3848,7 @@ fn repair_antigravity_paid_state_with(allow_restart: bool) -> Result<Vec<String>
                 if app == PaidApp::AntigravityIde {
                     let _ = repair_bootstrap(inst);
                 }
-                let launch_res = crate::patch_binary::launch_app(&exe);
+                let launch_res = crate::patch_binary::launch_app_with_args(&exe, &saved_args);
                 match patch_res {
                     Ok(()) => notes.push(format!(
                         "{label}: патч применён после обновления ({})",
@@ -4002,6 +4003,7 @@ pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>),
 
     let mut restarted = Vec::new();
     for (app, exe) in targets_to_relaunch {
+        let saved_args = crate::patch_binary::capture_launch_args(&exe);
         crate::patch_binary::quit_app(&exe);
         let root = exe.parent().unwrap_or(Path::new("."));
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
@@ -4025,7 +4027,8 @@ pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>),
                 let _ = repair_bootstrap(root);
             }
         }
-        crate::patch_binary::launch_app(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        crate::patch_binary::launch_app_with_args(&exe, &saved_args)
+            .map_err(|e| format!("{}: {e}", exe.display()))?;
         let label = app.label().to_string();
         if !restarted.contains(&label) {
             restarted.push(label);
@@ -4115,6 +4118,7 @@ pub fn switch_antigravity_desktop_to_windows() -> Result<Option<String>, String>
     }
 
     if let Some(exe) = find_antigravity_desktop_exe() {
+        let saved_args = crate::patch_binary::capture_launch_args(&exe);
         crate::patch_binary::quit_app(&exe);
         let root = exe.parent().unwrap_or(Path::new("."));
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
@@ -4133,7 +4137,8 @@ pub fn switch_antigravity_desktop_to_windows() -> Result<Option<String>, String>
             let _ = crate::endpoint::ensure_paid_proxy_env(&crate::proxy::url_at(port));
             let _ = ensure_antigravity_patched(&[PaidApp::AntigravityDesktop]);
         }
-        crate::patch_binary::launch_app(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        crate::patch_binary::launch_app_with_args(&exe, &saved_args)
+            .map_err(|e| format!("{}: {e}", exe.display()))?;
     }
 
     Ok(prev)

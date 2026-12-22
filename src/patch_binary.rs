@@ -251,21 +251,418 @@ fn in_service_session() -> bool {
     ok != 0 && sid == 0
 }
 
+/// Splits a Windows command line following `CommandLineToArgvW` quoting rules.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn split_windows_args(cmdline: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut in_arg = false;
+    let mut chars = cmdline.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let mut slashes = 1usize;
+            while chars.peek() == Some(&'\\') {
+                chars.next();
+                slashes += 1;
+            }
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                for _ in 0..(slashes / 2) {
+                    current.push('\\');
+                }
+                if slashes % 2 == 1 {
+                    current.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            } else {
+                for _ in 0..slashes {
+                    current.push('\\');
+                }
+            }
+            in_arg = true;
+            continue;
+        }
+        if c == '"' {
+            in_quotes = !in_quotes;
+            in_arg = true;
+            continue;
+        }
+        if !in_quotes && c.is_whitespace() {
+            if in_arg {
+                args.push(std::mem::take(&mut current));
+                in_arg = false;
+            }
+            continue;
+        }
+        current.push(c);
+        in_arg = true;
+    }
+    if in_arg {
+        args.push(current);
+    }
+    args
+}
+
+/// Returns true when `args` (excluding `argv[0]`) look like a Chromium/Electron
+/// child process or Node worker rather than the main GUI window.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_child_process_args(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower == "--type"
+            || lower.starts_with("--type=")
+            || lower == "--ms-enable-electron-run-as-node"
+            || lower.starts_with("--import=")
+            || lower.starts_with("--inspect-port=")
+            || lower.starts_with("--crashpad-handler")
+            || lower.starts_with("--utility-sub-type=")
+            || lower.starts_with("--service-sandbox-type=")
+            || lower.ends_with("bootstrap-fork.js")
+            || lower.ends_with("main.mjs")
+    })
+}
+
+/// Keeps only safe, persistent user launch flags from `args` (excluding `argv[0]`).
+/// Proxy overrides, deep links, one-shot updater flags, positional paths, and
+/// internal Electron flags are intentionally dropped.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn filter_relaunch_args(args: &[String]) -> Vec<String> {
+    const BOOL_FLAGS: &[&str] = &[
+        "--remote-debugging-pipe",
+        "--disable-gpu",
+        "--disable-gpu-sandbox",
+        "--disable-gpu-compositing",
+        "--disable-software-rasterizer",
+        "--in-process-gpu",
+        "--disable-extensions",
+        "--no-sandbox",
+    ];
+    const VALUE_FLAGS: &[&str] = &[
+        "--remote-debugging-port",
+        "--remote-debugging-address",
+        "--remote-allow-origins",
+        "--user-data-dir",
+        "--extensions-dir",
+        "--profile",
+        "--profile-directory",
+        "--use-gl",
+        "--use-angle",
+        "--force-device-scale-factor",
+        "--high-dpi-support",
+        "--enable-features",
+        "--disable-features",
+        "--locale",
+        "--log",
+    ];
+
+    let has_ctrl = |s: &str| s.chars().any(|c| matches!(c, '\r' | '\n' | '\0'));
+    let valid_value = |flag: &str, val: &str| {
+        if val.is_empty() || has_ctrl(val) {
+            return false;
+        }
+        if flag == "--remote-debugging-port" {
+            return val.parse::<u16>().is_ok_and(|p| p > 0);
+        }
+        true
+    };
+
+    let mut out = Vec::new();
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if has_ctrl(arg) {
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if BOOL_FLAGS.contains(&lower.as_str()) {
+            out.push(arg.clone());
+            continue;
+        }
+        if let Some((flag, val)) = lower.split_once('=') {
+            if VALUE_FLAGS.contains(&flag) && valid_value(flag, val) {
+                out.push(arg.clone());
+            }
+            continue;
+        }
+        if VALUE_FLAGS.contains(&lower.as_str()) {
+            if let Some(next) = iter.peek() {
+                if !next.starts_with('-') && valid_value(&lower, next) {
+                    let val = iter.next().unwrap();
+                    out.push(arg.clone());
+                    out.push(val.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Quotes a single argument using Microsoft C runtime / `CommandLineToArgvW` rules.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_windows_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_win_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = match raw.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.to_ascii_lowercase().starts_with(r"unc\") => rest,
+        _ => raw.as_str(),
+    };
+    stripped.to_ascii_lowercase()
+}
+
+#[cfg(target_os = "windows")]
+fn process_cmdline_query(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: windows_sys::Win32::Foundation::HANDLE,
+            process_information_class: u32,
+            process_information: *mut std::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+    let mut buf = vec![0u8; 4096];
+    let mut ret_len = 0u32;
+    let mut status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            buf.len() as u32,
+            &mut ret_len,
+        )
+    };
+    if (status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL)
+        && (ret_len as usize) > buf.len()
+        && ret_len <= 128 * 1024
+    {
+        buf.resize(ret_len as usize, 0);
+        status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+    }
+    if status != 0 || buf.len() < std::mem::size_of::<UnicodeString>() {
+        return None;
+    }
+    let us = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const UnicodeString) };
+    let base = buf.as_ptr() as usize;
+    let offset = (us.buffer as usize).checked_sub(base)?;
+    let byte_len = us.length as usize;
+    let slice = buf.get(offset..offset.checked_add(byte_len)?)?;
+    let wide: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&wide))
+}
+
+/// Captures safe, persistent launch flags from the oldest running root process
+/// matching `app`. Returns an empty list if none is running or querying fails.
+#[cfg(target_os = "windows")]
+pub fn capture_launch_args(app: &Path) -> Vec<String> {
+    use std::collections::HashSet;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let Some(target_name) = app.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
+    else {
+        return Vec::new();
+    };
+    let target_norm = normalize_win_path(app);
+    let own_pid = std::process::id();
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let snap = OwnedHandle(snap);
+
+    let mut matching = Vec::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snap.0, &mut entry) } != 0 {
+        loop {
+            let pid = entry.th32ProcessID;
+            let parent_pid = entry.th32ParentProcessID;
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+            if pid != 0 && pid != own_pid && name == target_name {
+                let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if !handle.is_null() {
+                    let handle = OwnedHandle(handle);
+                    let mut path_buf = [0u16; 1024];
+                    let mut path_len = path_buf.len() as u32;
+                    let ok = unsafe {
+                        QueryFullProcessImageNameW(
+                            handle.0,
+                            0,
+                            path_buf.as_mut_ptr(),
+                            &mut path_len,
+                        )
+                    } != 0;
+                    if ok {
+                        let image_path = PathBuf::from(std::ffi::OsString::from_wide(
+                            &path_buf[..path_len as usize],
+                        ));
+                        if normalize_win_path(&image_path) == target_norm {
+                            let cmdline = process_cmdline_query(handle.0);
+                            let mut created = FILETIME {
+                                dwLowDateTime: 0,
+                                dwHighDateTime: 0,
+                            };
+                            let mut dummy = created;
+                            let created_ticks = if unsafe {
+                                GetProcessTimes(
+                                    handle.0,
+                                    &mut created,
+                                    &mut dummy,
+                                    &mut dummy,
+                                    &mut dummy,
+                                )
+                            } != 0
+                            {
+                                ((created.dwHighDateTime as u64) << 32)
+                                    | (created.dwLowDateTime as u64)
+                            } else {
+                                u64::MAX
+                            };
+                            matching.push((pid, parent_pid, created_ticks, cmdline));
+                        }
+                    }
+                }
+            }
+            if unsafe { Process32NextW(snap.0, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+
+    let same_exe_pids: HashSet<u32> = matching.iter().map(|(pid, _, _, _)| *pid).collect();
+    matching
+        .into_iter()
+        .filter_map(|(pid, parent_pid, created_ticks, cmdline)| {
+            if same_exe_pids.contains(&parent_pid) {
+                return None;
+            }
+            let raw = cmdline?;
+            let parsed = split_windows_args(&raw);
+            let tail = parsed.get(1..)?;
+            if is_child_process_args(tail) {
+                return None;
+            }
+            Some((created_ticks, pid, filter_relaunch_args(tail)))
+        })
+        .min_by_key(|(created_ticks, pid, _)| (*created_ticks, *pid))
+        .map(|(_, _, args)| args)
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_launch_args(_app: &Path) -> Vec<String> {
+    Vec::new()
+}
+
 /// Starts the app in the user's own session through a one-shot Interactive
 /// scheduled task (no password, no SeTcb privilege needed; the user must be
 /// signed in, which they are when there is something to reopen). Succeeds only
 /// when the app's process is seen in a session other than 0.
 #[cfg(target_os = "windows")]
-fn launch_in_user_session(app: &Path) -> std::io::Result<()> {
+fn launch_in_user_session(app: &Path, args: &[String]) -> std::io::Result<()> {
     let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let stem = app
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
         .replace('\'', "''");
+    let arg_part = if args.is_empty() {
+        String::new()
+    } else {
+        format!(" -Argument '{}'", format_windows_args(args).replace('\'', "''"))
+    };
     let script = format!(
         "$ErrorActionPreference='Stop'; $n='AG Unlocker Reopen'; \
-         $a=New-ScheduledTaskAction -Execute '{exe}' -WorkingDirectory '{dir}'; \
+         $a=New-ScheduledTaskAction -Execute '{exe}'{arg_part} -WorkingDirectory '{dir}'; \
          $p=New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\\$env:USERNAME\" \
               -LogonType Interactive -RunLevel Limited; \
          $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries \
@@ -281,6 +678,7 @@ fn launch_in_user_session(app: &Path) -> std::io::Result<()> {
            Start-Sleep -Milliseconds 500 }}; \
          [Console]::Error.WriteLine('process not seen in a user session'); exit 1",
         exe = q(app),
+        arg_part = arg_part,
         dir = q(app.parent().unwrap_or(Path::new("."))),
         stem = stem,
     );
@@ -295,7 +693,7 @@ fn launch_in_user_session(app: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Starts the app again, detached from whoever asks (the watchdog's task).
+/// Starts the app again with the given safe arguments, detached from whoever asks.
 ///
 /// From session 0 (the watchdog is an S4U task) a plain spawn starts the app on
 /// no desktop: no window, yet it holds Electron's single-instance lock, so every
@@ -303,17 +701,18 @@ fn launch_in_user_session(app: &Path) -> std::io::Result<()> {
 /// (G96, seen after the 2.32.1 update). There the app is started through the
 /// user's own session instead, and never by a plain spawn.
 #[cfg(target_os = "windows")]
-pub fn launch_app(app: &Path) -> std::io::Result<()> {
+pub fn launch_app_with_args(app: &Path, args: &[String]) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     // Keep the client at user integrity even when the patch window is elevated.
     // Otherwise its orphaned sidecars cannot be reaped by the Limited agent.
     if in_service_session() || crate::utils::is_admin() {
-        return launch_in_user_session(app);
+        return launch_in_user_session(app, args);
     }
     let mut cmd = Command::new(app);
-    cmd.current_dir(app.parent().unwrap_or(Path::new(".")))
+    cmd.args(args)
+        .current_dir(app.parent().unwrap_or(Path::new(".")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -323,8 +722,14 @@ pub fn launch_app(app: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn launch_app(_app: &Path) -> std::io::Result<()> {
+pub fn launch_app_with_args(_app: &Path, _args: &[String]) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Starts the app again, detached from whoever asks (the watchdog's task).
+#[allow(dead_code)]
+pub fn launch_app(app: &Path) -> std::io::Result<()> {
+    launch_app_with_args(app, &[])
 }
 
 /// Where a patched copy of `target` is written before it is renamed over it.
@@ -2888,6 +3293,96 @@ mod tests {
         fs::write(&path, b"..inexigible..").unwrap();
         assert_eq!(inspect_proxy_var(&path), FileState::SignatureMissing);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn filter_relaunch_args_keeps_cdp_and_safe_user_flags_and_drops_unsafe() {
+        let input: Vec<String> = [
+            "--remote-debugging-port=9222",
+            "--remote-debugging-port",
+            "9223",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-pipe",
+            r"--user-data-dir=C:\Users\O'Brien\My Data",
+            "--disable-gpu",
+            "--proxy-server=http://evil:1234",
+            "--no-proxy-server",
+            "--host-resolver-rules=bad",
+            "--open-url",
+            "antigravity://oauth?code=123",
+            "--updated",
+            "--squirrel-firstrun",
+            r"D:\proj",
+            "--remote-debugging-port=abc",
+            "--remote-debugging-port=0",
+            "--remote-debugging-port",
+            "0",
+            "--user-data-dir=C:\\bad\npath",
+            "--locale=en\r-US",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let filtered = filter_relaunch_args(&input);
+        assert_eq!(
+            filtered,
+            vec![
+                "--remote-debugging-port=9222",
+                "--remote-debugging-port",
+                "9223",
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-pipe",
+                r"--user-data-dir=C:\Users\O'Brien\My Data",
+                "--disable-gpu",
+            ]
+        );
+    }
+
+    #[test]
+    fn is_child_process_args_detects_chromium_and_node_workers() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_child_process_args(&to_vec(&["--type=renderer"])));
+        assert!(is_child_process_args(&to_vec(&["--type=gpu-process"])));
+        assert!(is_child_process_args(&to_vec(&[
+            "--ms-enable-electron-run-as-node"
+        ])));
+        assert!(is_child_process_args(&to_vec(&[
+            "--import=file:///C:/sdk/sidecar_sdk/register_loader.js"
+        ])));
+        assert!(is_child_process_args(&to_vec(&[
+            r"C:\app\resources\app\out\bootstrap-fork.js"
+        ])));
+        assert!(!is_child_process_args(&to_vec(&[])));
+        assert!(!is_child_process_args(&to_vec(&[
+            "--remote-debugging-port=9222",
+            "--disable-gpu",
+        ])));
+    }
+
+    #[test]
+    fn windows_arg_quoting_round_trips_spaces_quotes_and_backslashes() {
+        let args: Vec<String> = [
+            "--remote-debugging-port=9222",
+            r"--user-data-dir=C:\Users\O'Brien\My Data\",
+            r#"--enable-features=Foo"Bar"#,
+            r"trailing\",
+            "plain",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let formatted = format_windows_args(&args);
+        assert_eq!(split_windows_args(&formatted), args);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn capture_launch_args_reads_live_process_without_crashing() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let cmdline = process_cmdline_query(unsafe { GetCurrentProcess() })
+            .expect("NtQueryInformationProcess should read current process command line");
+        assert!(!cmdline.trim().is_empty());
+        assert!(capture_launch_args(Path::new(r"C:\definitely-missing\Antigravity.exe")).is_empty());
     }
 
     #[cfg(windows)]
