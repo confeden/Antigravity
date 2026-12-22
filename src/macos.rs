@@ -553,8 +553,10 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
     // команд) делает форму неоднозначной — отбрасываем.
     let mut statement: Option<String> = None;
     for line in head.split(|b| *b == b'\n').skip(1) {
+        // Битый UTF-8 не пропускаем, а отклоняем весь скрипт: иначе битая
+        // строка спрятала бы `exec` в мёртвой ветке за невалидным байтом.
         let Ok(text) = String::from_utf8(line.to_vec()) else {
-            continue;
+            return None;
         };
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -621,8 +623,13 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
 /// Shell metacharacters that make a word expand (variable / command
 /// substitution, brace, glob) instead of naming one literal file.
 fn has_shell_metachar(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c, '$' | '`' | '{' | '}' | '*' | '?' | '[' | ']' | '\\'))
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '$' | '`' | '{' | '}' | '*' | '?' | '[' | ']' | '\\' | ';' | '|' | '&' | '>' | '<'
+                | '(' | ')'
+        )
+    })
 }
 
 /// Split one launcher line into words the way a shell would: quotes group,
@@ -918,6 +925,107 @@ mod wrapper_tests {
         let w = dir.join("wrapper.sh");
         fs::write(&w, format!("#!/bin/bash\nexec \"{}\" \"$@\"\n", link.display())).unwrap();
         assert_eq!(native_cli(w.clone()), fs::canonicalize(&real).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn line_continuation_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-cont-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-macho");
+        fs::write(&other, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // \-перенос разбивает лаунчер на две строки-инструкции — не минимальная форма.
+        let w = dir.join("cont.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nexec \\\n\"{}\" \"$@\"\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crlf_wrapper_resolves() {
+        let dir = std::env::temp_dir().join(format!("agy-crlf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // CRLF: trim снимает \r, минимальная форма резолвится.
+        let w = dir.join("crlf.sh");
+        fs::write(&w, format!("#!/bin/bash\r\nexec \"{}\" \"$@\"\r\n", real.display())).unwrap();
+        assert_eq!(native_cli(w.clone()), real);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn truncated_at_4096_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Огромный комментарий выталкивает exec за окно чтения 4096 байт:
+        // лаунчер не попадает в head — скрипт откатывается.
+        let w = dir.join("trunc.sh");
+        let mut content = b"#!/bin/bash\n#".to_vec();
+        content.extend(std::iter::repeat(b'#').take(5000));
+        content.extend_from_slice(format!("\nexec \"{}\" \"$@\"\n", real.display()).as_bytes());
+        fs::write(&w, content).unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-macho");
+        fs::write(&other, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Битый UTF-8 (0xff) в строке — не пропуск, а отказ всего скрипта:
+        // иначе exec прячется в «мёртвой ветке» за невалидным байтом.
+        let mut content = b"#!/bin/bash\nif false; then # \xff\n".to_vec();
+        content.extend_from_slice(format!("exec \"{}\" \"$@\"\nfi\n", other.display()).as_bytes());
+        let w = dir.join("utf8.sh");
+        fs::write(&w, content).unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shell_operator_target_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-op-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Shell-операторы (; | & >) внутри таргета — не часть литерального пути,
+        // shell разбил бы / перенаправил: отбрасываем.
+        for (name, body) in [
+            ("semi", "#!/bin/bash\nexec \"/tmp/a;b\" \"$@\"\n"),
+            ("pipe", "#!/bin/bash\nexec \"/tmp/a|b\" \"$@\"\n"),
+            ("amp", "#!/bin/bash\nexec \"/tmp/a&b\" \"$@\"\n"),
+            ("redir", "#!/bin/bash\nexec \"/tmp/a>b\" \"$@\"\n"),
+        ] {
+            let w = dir.join(format!("op-{name}.sh"));
+            fs::write(&w, body).unwrap();
+            assert_eq!(native_cli(w.clone()), w);
+        }
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
