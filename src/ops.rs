@@ -518,11 +518,7 @@ fn run_worker(
     ctx.busy(None);
 
     let housekeeping_changed = startup_housekeeping(&mut ctx);
-    if auto_patch_found(&mut ctx) {
-        push_status(&mut ctx, Scan::Deep);
-    } else if housekeeping_changed {
-        push_status(&mut ctx, Scan::System);
-    }
+    finish_startup_auto_patch(&mut ctx, housekeeping_changed);
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -749,7 +745,7 @@ fn run_worker(
                     continue;
                 }
                 ctx.busy(Some("Патч"));
-                let wrote = patch_found(&mut ctx, vec![(label, p.clone())]);
+                let wrote = patch_found(&mut ctx, vec![(label, p.clone())], true);
                 if !wrote && has_locked_binary(&p) {
                     let _ = ctx.events.send(Event::PatchLocked {
                         path: p,
@@ -765,7 +761,7 @@ fn run_worker(
                 ctx.busy(Some("Патч"));
                 let label = crate::install_label(&p);
                 force_close_install(&p);
-                if !patch_found(&mut ctx, vec![(label, p)]) {
+                if !patch_found(&mut ctx, vec![(label, p)], true) {
                     ctx.log(Level::Warn, format!("{}: патч не записан, см. выше", label));
                 }
                 push_status(&mut ctx, Scan::Deep);
@@ -2223,6 +2219,15 @@ fn force_close_install(inst: &Path) {
     }
 }
 
+fn finish_startup_auto_patch(ctx: &mut Ctx, housekeeping_changed: bool) {
+    if auto_patch_found(ctx) {
+        push_status(ctx, Scan::Deep);
+    } else if housekeeping_changed {
+        push_status(ctx, Scan::System);
+    }
+    ctx.busy(None);
+}
+
 fn auto_patch_found(ctx: &mut Ctx) -> bool {
     // Only while the switch is drawn on («при включенной опции»). Its state is
     // the standalone task, which a user without admin rights cannot have and
@@ -2244,30 +2249,56 @@ fn auto_patch_found(ctx: &mut Ctx) -> bool {
                 .collect()
         })
         .unwrap_or_default();
-    patch_found(ctx, found)
+    patch_found(ctx, found, false)
 }
 
 /// Patches the given installs without closing anything. The shared body of
 /// auto-patch and of the row's «Пропатчить» button, which is what a user is left
 /// with when the automatic pass could not write.
-fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
+fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>, interactive: bool) -> bool {
     if found.is_empty() {
         return false;
     }
 
-    ctx.busy(Some("Автопатч"));
+    if !interactive {
+        ctx.busy(Some("Автопатч"));
+    }
     let mut wrote = false;
     for (label, inst) in found {
         // Never a password prompt nobody asked for: the automatic pass leaves a
         // root-owned install to the button, which asks.
         if crate::elevate::needs_root(&inst) {
-            ctx.log(
-                Level::Warn,
-                format!(
-                    "Автопатч: {} — установка принадлежит root. Нажмите «Включить всё» и введите пароль.",
-                    label
-                ),
-            );
+            if interactive {
+                let where_ = crate::utils::mask_path(&inst.display().to_string());
+                ctx.log(
+                    Level::Step,
+                    format!("{where_} принадлежит root — запрашиваю пароль для записи патча"),
+                );
+                match crate::elevate::patch_as_root(&inst) {
+                    Ok(done) => {
+                        wrote = true;
+                        if done.proxy_var {
+                            ctx.proxy_var_carried = Some(true);
+                        }
+                        if done.proxy_var_retryable {
+                            ctx.proxy_var_retryable = true;
+                        }
+                        ctx.log(Level::Ok, format!("{} — {}", done.label, where_));
+                        for w in done.warnings {
+                            ctx.log(Level::Warn, w);
+                        }
+                    }
+                    Err(e) => ctx.log(Level::Err, format!("{where_} — {e}")),
+                }
+            } else {
+                ctx.log(
+                    Level::Warn,
+                    format!(
+                        "Автопатч: {} — установка принадлежит root. Нажмите «Пропатчить» в «Интеграции» или «Включить всё» и введите пароль.",
+                        label
+                    ),
+                );
+            }
             continue;
         }
         let mut patched = 0usize;
@@ -3559,5 +3590,64 @@ mod tests {
         drop(guard);
         assert!(!has_locked_binary(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_auto_patch_always_clears_busy_even_when_patch_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "ag-startup-busy-{}-{}",
+            std::process::id(),
+            crate::paid::next_conn_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agy_name = if cfg!(windows) { "agy.exe" } else { "agy" };
+        std::fs::write(dir.join(agy_name), b"unknown binary without signature").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut settings = Settings::default();
+        settings.auto_patch = true;
+        settings.patch_declined = false;
+        let mut status = blank_status();
+        status.watchdog = State::On;
+        status.installs = vec![InstallRow {
+            path: Some(dir.clone()),
+            label: "Antigravity CLI",
+            patched: Some(false),
+            manual: false,
+        }];
+        let mut ctx = Ctx {
+            settings,
+            events: tx,
+            wake: Box::new(|| {}),
+            proxy_var_carried: None,
+            proxy_var_retryable: false,
+            patched_seen: HashMap::new(),
+            vpn: None,
+            relay_egress: None,
+            last: Some(status),
+            dns_probe: (false, false),
+            carrier_set_proxy: false,
+        };
+
+        finish_startup_auto_patch(&mut ctx, false);
+
+        let busy_events: Vec<Option<String>> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Event::Busy(what) => Some(what),
+                _ => None,
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            busy_events.iter().any(|w| w.as_deref() == Some("Автопатч")),
+            "expected startup auto-patch to set Busy(Автопатч), got {busy_events:?}"
+        );
+        assert_eq!(
+            busy_events.last(),
+            Some(&None),
+            "expected startup auto-patch to clear Busy(None), got {busy_events:?}"
+        );
     }
 }

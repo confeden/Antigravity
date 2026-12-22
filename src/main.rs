@@ -333,6 +333,10 @@ fn find_agy_dir() -> Option<PathBuf> {
     dirs.push(PathBuf::from(format!("{}/.local/bin", home)));
     dirs.push(PathBuf::from(format!("{}/.agy/bin", home)));
     dirs.push(PathBuf::from(format!("{}/.gemini/antigravity-cli/bin", home)));
+    #[cfg(target_os = "macos")]
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    #[cfg(target_os = "linux")]
+    dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/usr/bin"));
     // Never a snap dir: `/snap/bin/agy` is a read-only wrapper, not the real

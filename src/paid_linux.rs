@@ -51,7 +51,7 @@ pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
+fn open_lock_file(app: PaidApp) -> Result<fs::File, String> {
     let lock_path = runtime_dir()
         .map_err(|error| error.to_string())?
         .join(format!("agunlocker-{}.lock", app.id()));
@@ -70,6 +70,11 @@ pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
     {
         return Err("Неверный файл блокировки PAID.".into());
     }
+    Ok(file)
+}
+
+pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
+    let file = open_lock_file(app)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) if app == PaidApp::GeminiDesktop => {
@@ -80,6 +85,41 @@ pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Short-lived lock used only while resolving/patching a multi-instance CLI,
+/// waiting briefly if another terminal is preparing or toggling the wrapper.
+pub(crate) fn lock_prepare(app: PaidApp) -> Result<fs::File, String> {
+    let file = open_lock_file(app)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err("Не удалось дождаться завершения подготовки другого запуска через PAID.".into());
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+fn requests_shared_server(args: &[OsString]) -> bool {
+    args.first().is_some_and(|arg| arg == "server")
+        || args.iter().take_while(|arg| *arg != "--").any(|arg| {
+            let flag = arg.as_encoded_bytes();
+            flag == b"--server"
+                || flag.starts_with(b"--server=")
+                || flag.starts_with(b"--no-server=")
+        })
+}
+
+fn has_no_server_flag(args: &[OsString]) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--no-server")
 }
 
 pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf> {
@@ -103,6 +143,7 @@ pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf
     let mut path = install?.join(name);
     if app == PaidApp::AntigravityCli {
         path = crate::paid_linux_entries::native_cli(path);
+        path = crate::patch_binary::resolve_cli_wrapper(&path);
     }
     path.is_file().then_some(path)
 }
@@ -150,13 +191,49 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
         // cannot sit half-applied, then release the lock so multiple terminal
         // sessions of Claude Code or Codex CLI can run simultaneously.
         let executable = {
-            let _resolve_lock = lock_launch(app);
+            let _resolve_lock = lock_prepare(app).ok();
             executable(app, None)
                 .ok_or_else(|| format!("{}: исполняемый файл не найден", app.label()))?
         };
         require_paid()?;
         return if crate::settings::paid_linux_direct_net() {
             launch_direct(app, &executable, &[], args)
+        } else {
+            crate::paid_linux_sandbox::launch(app, &executable, args)
+        };
+    }
+    if app == PaidApp::AntigravityCli {
+        if requests_shared_server(&args) {
+            return Err("PAID запускает отдельный сеанс agy. Общий сервер не поддерживается.".into());
+        }
+        require_paid()?;
+        let (executable, backends) = {
+            let _prepare_lock = lock_prepare(app)?;
+            let rows = crate::ops::collect_install_rows_fast();
+            let install = rows
+                .iter()
+                .find(|row| row.label == app.label())
+                .and_then(|row| row.path.clone())
+                .or_else(|| {
+                    crate::find_all_installs()
+                        .into_iter()
+                        .find(|path| crate::install_label(path) == app.label())
+                })
+                .ok_or_else(|| format!("{}: установка не найдена", app.label()))?;
+            let executable = executable(app, Some(&install))
+                .ok_or_else(|| format!("{}: исполняемый файл не найден", app.label()))?;
+            let backends = patch_binary::binary_targets(&install);
+            if backends.is_empty() {
+                return Err(format!(
+                    "{}: не найден сервер Antigravity. Запустите приложение один раз для установки компонентов.",
+                    app.label()
+                ));
+            }
+            patch_backends(app, &backends)?;
+            (executable, backends)
+        };
+        return if crate::settings::paid_linux_direct_net() {
+            launch_direct(app, &executable, &backends, args)
         } else {
             crate::paid_linux_sandbox::launch(app, &executable, args)
         };
@@ -278,6 +355,9 @@ fn command_direct(app: PaidApp, executable: &Path, proxy: &str, args: Vec<OsStri
         command
             .arg(format!("--proxy-server={proxy}"))
             .arg("--disable-quic");
+    }
+    if app == PaidApp::AntigravityCli && !has_no_server_flag(&args) {
+        command.arg("--no-server");
     }
     command.args(args);
     command
@@ -542,6 +622,10 @@ pub(crate) fn command_in_sandbox(
     if !is_cli(app) {
         command.arg("--ozone-platform=wayland");
     }
+    let args: Vec<OsString> = args.collect();
+    if app == PaidApp::AntigravityCli && !has_no_server_flag(&args) {
+        command.arg("--no-server");
+    }
     command.args(args);
     Ok(command)
 }
@@ -636,7 +720,7 @@ mod tests {
             );
         }
         let cli_args: Vec<String> = cli.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(cli_args, vec!["--help"]);
+        assert_eq!(cli_args, vec!["--no-server", "--help"]);
 
         let desktop = command_direct(
             PaidApp::AntigravityDesktop,
@@ -726,5 +810,72 @@ mod tests {
             Some(std::process::id())
         );
         drop(client);
+    }
+
+    #[test]
+    fn antigravity_cli_rejects_shared_server_and_injects_no_server_once() {
+        for flag in ["server", "--server", "--server=true", "--no-server=false"] {
+            assert!(requests_shared_server(&[flag.into()]), "expected {flag} to be rejected");
+        }
+        assert!(!requests_shared_server(&["-p".into(), "server".into()]));
+        assert!(!requests_shared_server(&["--".into(), "--server".into()]));
+
+        let direct_with_existing = command_direct(
+            PaidApp::AntigravityCli,
+            Path::new("/opt/antigravity/agy"),
+            "http://127.0.0.1:44111",
+            vec!["--no-server".into(), "-p".into(), "hi".into()],
+        );
+        let direct_args: Vec<String> = direct_with_existing
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(direct_args, vec!["--no-server", "-p", "hi"]);
+
+        let sb_default = command_in_sandbox(
+            PaidApp::AntigravityCli,
+            "/opt/antigravity/agy".into(),
+            "http://127.0.0.1:44111",
+            vec![OsString::from("-p"), OsString::from("hi")].into_iter(),
+        )
+        .unwrap();
+        let sb_args: Vec<String> = sb_default
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(sb_args, vec!["--no-server", "-p", "hi"]);
+
+        let sb_with_existing = command_in_sandbox(
+            PaidApp::AntigravityCli,
+            "/opt/antigravity/agy".into(),
+            "http://127.0.0.1:44111",
+            vec![OsString::from("--no-server"), OsString::from("-p"), OsString::from("hi")].into_iter(),
+        )
+        .unwrap();
+        let sb_existing_args: Vec<String> = sb_with_existing
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(sb_existing_args, vec!["--no-server", "-p", "hi"]);
+    }
+
+    #[test]
+    fn lock_prepare_waits_for_release_and_allows_sequential_prepares() {
+        if runtime_dir().is_err() {
+            return;
+        }
+        let guard = lock_launch(PaidApp::AntigravityCli).unwrap();
+        let waiter = thread::spawn(|| {
+            let start = std::time::Instant::now();
+            let _lock = lock_prepare(PaidApp::AntigravityCli).unwrap();
+            start.elapsed()
+        });
+        thread::sleep(Duration::from_millis(80));
+        drop(guard);
+        let waited = waiter.join().unwrap();
+        assert!(
+            waited >= Duration::from_millis(50),
+            "expected lock_prepare to wait for holder release, waited {waited:?}"
+        );
     }
 }

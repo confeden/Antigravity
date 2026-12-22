@@ -55,7 +55,7 @@ fn requests_shared_server(args: &[OsString]) -> bool {
         })
 }
 
-fn agy_path() -> Result<PathBuf, String> {
+fn agy_target() -> Result<(PathBuf, Vec<(String, String)>), String> {
     let install = crate::ops::collect_install_rows_fast()
         .into_iter()
         .find(|row| row.label == PaidApp::AntigravityCli.label())
@@ -63,10 +63,9 @@ fn agy_path() -> Result<PathBuf, String> {
         .or_else(crate::find_agy_dir)
         .filter(|dir| dir.is_absolute())
         .ok_or("Не найден agy. Укажите путь к Antigravity CLI в «Интеграции».")?;
-    let exe = install
-        .join("agy")
-        .canonicalize()
-        .map_err(|e| format!("agy: {e}"))?;
+    let entry = install.join("agy");
+    entry.canonicalize().map_err(|e| format!("agy: {e}"))?;
+    let (exe, wrapper_env) = patch_binary::resolve_cli_wrapper_with_env(&entry);
     let mut magic = [0; 4];
     if !exe.is_file()
         || fs::File::open(&exe)
@@ -85,13 +84,18 @@ fn agy_path() -> Result<PathBuf, String> {
         FileState::SignatureMissing => return Err("Эта версия agy не распознана.".into()),
     }
     match patch_binary::inspect_proxy_var(&exe) {
-        FileState::Patched => Ok(exe),
+        FileState::Patched => Ok((exe, wrapper_env)),
         FileState::Unreadable(error) => Err(error),
         FileState::Unpatched => Err(
             "В «Интеграции» отмените старый патч Antigravity CLI и примените его заново.".into(),
         ),
         FileState::SignatureMissing => Err("Версия agy без поддержки прокси сессии.".into()),
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn agy_path() -> Result<PathBuf, String> {
+    agy_target().map(|(exe, _)| exe)
 }
 
 fn launch(args: Vec<OsString>) -> Result<i32, String> {
@@ -106,7 +110,7 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
             "Обнаружен сторонний HTTPS-прокси. Настройки не изменены, запуск отменён.".into(),
         );
     }
-    let exe = agy_path()?;
+    let (exe, wrapper_env) = agy_target()?;
     // A cached license is for display only. Never start the CLI on a stale grant.
     paid::require_paid()?;
     let session =
@@ -114,6 +118,11 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
     let mut command = session
         .agy_command(&exe, &crate::dns_forwarder::log_dir())
         .map_err(|e| format!("Не удалось подготовить изоляцию: {e}"))?;
+    for (k, v) in wrapper_env {
+        if k.starts_with("AGY_") && k != crate::endpoint::PROXY_ENV_VAR {
+            command.env(k, v);
+        }
+    }
     let mut child = command
         .args(args)
         .spawn()

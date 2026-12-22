@@ -2189,6 +2189,155 @@ fn defer_for_updater(dirs: &[PathBuf]) -> Option<RepatchOutcome> {
     Some(RepatchOutcome::Deferred(reason))
 }
 
+/// Parses a POSIX `#!` exec wrapper (such as Homebrew cask `.homebrew-command-wrappers/agy`)
+/// and returns its absolute executable target plus any leading `KEY=VALUE` assignments.
+/// Leaves our own Linux PAID CLI wrapper untouched so `paid_linux_entries::native_cli` owns it.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn parse_exec_wrapper(script: &str) -> Option<(PathBuf, Vec<(String, String)>)> {
+    if script.contains("# AI Unlocker PAID CLI") {
+        return None;
+    }
+    let mut lines = script.lines();
+    if !lines.next()?.starts_with("#!") {
+        return None;
+    }
+
+    fn take_token(mut rest: &str) -> Option<(String, &str)> {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        let mut quote: Option<char> = None;
+        while let Some((idx, ch)) = chars.next() {
+            match quote {
+                Some('\'') => {
+                    if ch == '\'' {
+                        quote = None;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                Some('"') => {
+                    if ch == '"' {
+                        quote = None;
+                    } else if ch == '\\' {
+                        let (_, escaped) = chars.next()?;
+                        out.push(escaped);
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                None => {
+                    if ch.is_whitespace() {
+                        return Some((out, &rest[idx..]));
+                    } else if ch == '\'' || ch == '"' {
+                        quote = Some(ch);
+                    } else if ch == '\\' {
+                        let (_, escaped) = chars.next()?;
+                        out.push(escaped);
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                Some(_) => unreachable!(),
+            }
+        }
+        if quote.is_some() {
+            return None;
+        }
+        Some((out, ""))
+    }
+
+    fn split_env_assignment(raw: &str) -> Option<(String, String)> {
+        let (key, val) = raw.split_once('=')?;
+        let mut chars = key.chars();
+        let first = chars.next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        Some((key.to_string(), val.to_string()))
+    }
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut rest = trimmed;
+        let mut envs = Vec::new();
+        let mut saw_exec = false;
+        while let Some((tok, next)) = take_token(rest) {
+            if tok == "exec" {
+                saw_exec = true;
+                rest = next;
+                break;
+            }
+            if let Some(pair) = split_env_assignment(&tok) {
+                envs.push(pair);
+                rest = next;
+                continue;
+            }
+            break;
+        }
+        if !saw_exec {
+            continue;
+        }
+        let mut exec_rest = rest;
+        let target = loop {
+            let (tok, next) = take_token(exec_rest)?;
+            if tok == "-a" {
+                let (_, after_arg0) = take_token(next)?;
+                exec_rest = after_arg0;
+                continue;
+            }
+            if tok == "--" {
+                exec_rest = next;
+                break take_token(exec_rest)?.0;
+            }
+            break tok;
+        };
+        if target.starts_with('/') {
+            return Some((PathBuf::from(target), envs));
+        }
+    }
+    None
+}
+
+/// Resolves symlinks and unwraps small POSIX `#!` exec wrapper scripts (e.g. Homebrew cask
+/// `command_wrapper`) to the real underlying binary and its wrapper env assignments.
+#[cfg(unix)]
+pub(crate) fn resolve_cli_wrapper_with_env(path: &Path) -> (PathBuf, Vec<(String, String)>) {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(meta) = fs::metadata(&canon) else {
+        return (canon, Vec::new());
+    };
+    if !meta.is_file() || meta.len() > 8192 {
+        return (canon, Vec::new());
+    }
+    let Ok(text) = fs::read_to_string(&canon) else {
+        return (canon, Vec::new());
+    };
+    if let Some((target, envs)) = parse_exec_wrapper(&text) {
+        if target.is_file() {
+            let target = fs::canonicalize(&target).unwrap_or(target);
+            if target != canon {
+                return (target, envs);
+            }
+        }
+    }
+    (canon, Vec::new())
+}
+
+#[cfg(unix)]
+pub(crate) fn resolve_cli_wrapper(path: &Path) -> PathBuf {
+    resolve_cli_wrapper_with_env(path).0
+}
+
 /// Native binaries that carry the eligibility check, for a given install root.
 ///
 /// The list is cross-platform on purpose: a Windows install never has the Linux
@@ -2269,14 +2418,15 @@ pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
     targets.retain(|p| p.exists());
 
     // On Unix a CLI like `agy` is frequently a symlink in a PATH dir pointing at
-    // the real binary; resolve it so the patch edits the actual file, and dedup by
-    // the resolved path so the same file reached two ways is not patched twice.
+    // the real binary (or a Homebrew cask `.homebrew-command-wrappers/agy` script
+    // that `exec`s it); resolve it so the patch edits the actual file, and dedup
+    // by the resolved path so the same file reached two ways is not patched twice.
     #[cfg(unix)]
     {
         let mut seen = std::collections::HashSet::new();
         targets = targets
             .into_iter()
-            .map(|p| fs::canonicalize(&p).unwrap_or(p))
+            .map(|p| resolve_cli_wrapper(&p))
             .filter(|p| seen.insert(p.clone()))
             .collect();
     }
@@ -3205,6 +3355,75 @@ mod tests {
         };
         assert!(!mixed_unreadable.fully_patched());
         assert!(mixed_unreadable.partially_patched());
+    }
+
+    #[test]
+    fn parse_exec_wrapper_handles_homebrew_cask_command_wrapper() {
+        let brew = "#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE=\"true\" exec \"/opt/homebrew/Caskroom/antigravity-cli/1.6.1,5833254750781440/antigravity\"  \"$@\"\n";
+        assert_eq!(
+            parse_exec_wrapper(brew),
+            Some((
+                PathBuf::from(
+                    "/opt/homebrew/Caskroom/antigravity-cli/1.6.1,5833254750781440/antigravity"
+                ),
+                vec![("AGY_CLI_DISABLE_AUTO_UPDATE".to_string(), "true".to_string())],
+            ))
+        );
+
+        let single_quoted = "#!/bin/sh\n# wrapper comment\nexec '/usr/local/Caskroom/antigravity-cli/1.6.1/antigravity' \"$@\"\n";
+        assert_eq!(
+            parse_exec_wrapper(single_quoted),
+            Some((
+                PathBuf::from("/usr/local/Caskroom/antigravity-cli/1.6.1/antigravity"),
+                Vec::new(),
+            ))
+        );
+
+        let unquoted = "#!/bin/sh\nexec /opt/agy/antigravity \"$@\"\n";
+        assert_eq!(
+            parse_exec_wrapper(unquoted),
+            Some((PathBuf::from("/opt/agy/antigravity"), Vec::new()))
+        );
+
+        let ours = "#!/bin/sh\n# AI Unlocker PAID CLI\nexec '/opt/ag_unlocker' --paid-launch antigravity-cli -- \"$@\"\n";
+        assert_eq!(parse_exec_wrapper(ours), None);
+
+        assert_eq!(parse_exec_wrapper("#!/bin/sh\nexec ./relative \"$@\"\n"), None);
+        assert_eq!(parse_exec_wrapper("\x7fELFnot-a-script"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_targets_unwraps_homebrew_agy_wrapper_and_patches_real_binary() {
+        let root = std::env::temp_dir().join(format!(
+            "ag_brew_wrapper_{}_{}",
+            std::process::id(),
+            crate::paid::next_conn_id()
+        ));
+        let bin_dir = root.join("bin");
+        let cask_ver = root.join("Caskroom/antigravity-cli/1.6.1,123");
+        let wrapper_dir = cask_ver.join(".homebrew-command-wrappers");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&wrapper_dir).unwrap();
+
+        let real_bin = cask_ver.join("antigravity");
+        fs::write(&real_bin, b"header..ineligible..https_proxy..tail").unwrap();
+        let wrapper = wrapper_dir.join("agy");
+        let script = format!(
+            "#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE=\"true\" exec \"{}\"  \"$@\"\n",
+            real_bin.display()
+        );
+        fs::write(&wrapper, &script).unwrap();
+        std::os::unix::fs::symlink(&wrapper, bin_dir.join("agy")).unwrap();
+
+        let real_canon = fs::canonicalize(&real_bin).unwrap();
+        assert_eq!(binary_targets(&bin_dir), vec![real_canon.clone()]);
+        assert!(!inspect_install(&bin_dir).fully_patched());
+        assert_eq!(repatch_if_needed(&real_canon), RepatchOutcome::Repatched(1));
+        assert_eq!(fs::read_to_string(&wrapper).unwrap(), script);
+        assert!(inspect_install(&bin_dir).fully_patched());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
