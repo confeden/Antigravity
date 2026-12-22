@@ -533,13 +533,13 @@ pub fn native_cli(agy: PathBuf) -> PathBuf {
 }
 
 /// The `exec` target of a Homebrew cask command wrapper, recognized only in
-/// the one unambiguous shape Homebrew generates: a `#!` shebang followed by a
-/// single top-level launcher line `(VAR=value)* exec "<absolute target>" "$@"`.
-/// Everything else resolves to `None` (the caller keeps the path it was given):
-/// a native binary, a script without `exec`, an `exec` inside a heredoc / dead
-/// branch / comment, an indented (block-nested) launcher, a second `exec` line,
-/// or a target that is not an executable Mach-O. Ambiguous scripts are
-/// discarded, not guessed, so a mis-parse can never aim a patch at a stranger.
+/// the one unambiguous shape Homebrew generates: a `#!` shebang followed by
+/// exactly one non-comment statement line
+/// `(VAR=value)* exec "<literal absolute target>" "$@"`. Anything else — a
+/// function body, a line continuation, a heredoc, a dead branch, a second
+/// statement, or a target carrying shell metacharacters — resolves to `None`
+/// (the caller keeps the path it was given). Ambiguous scripts are discarded,
+/// not guessed, so a mis-parse can never aim a patch at a stranger.
 fn exec_target_of(path: &Path) -> Option<PathBuf> {
     // Читаем только начало файла: обёртка — скрипт, а не огромный Mach-O.
     let file = fs::File::open(path).ok()?;
@@ -548,10 +548,10 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let mut launcher: Option<Vec<String>> = None;
-    let mut exec_lines = 0usize;
-    let mut heredoc = false;
-    let mut control_flow = false;
+    // Точная минимальная форма: shebang + РОВНО одна не-коммент-строка-инструкция.
+    // Вторая строка (тело функции, \-перенос, here-doc, мёртвая ветка, несколько
+    // команд) делает форму неоднозначной — отбрасываем.
+    let mut statement: Option<String> = None;
     for line in head.split(|b| *b == b'\n').skip(1) {
         let Ok(text) = String::from_utf8(line.to_vec()) else {
             continue;
@@ -560,78 +560,44 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        // Here-doc marker makes the script ambiguous: an `exec` line inside a
-        // heredoc is data, not a command. Discard rather than guess.
-        if trimmed.contains("<<") {
-            heredoc = true;
-        }
-        let tokens = shell_tokens(&text);
-        // Control-flow guard: if/then/elif/else/fi/while/until/do/done/for/case/esac
-        // in any non-comment line means the script has shell structure beyond the
-        // single top-level launcher — discard rather than guess which `exec` is real.
-        if tokens.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "if" | "then"
-                    | "elif"
-                    | "else"
-                    | "fi"
-                    | "while"
-                    | "until"
-                    | "do"
-                    | "done"
-                    | "for"
-                    | "case"
-                    | "esac"
-            )
-        }) {
-            control_flow = true;
-        }
-        if !tokens.iter().any(|t| t == "exec") {
-            continue;
-        }
-        // A second exec line, or an indented (block-nested) one, means the
-        // launcher is not the single top-level Homebrew form — discard.
-        exec_lines += 1;
-        if exec_lines > 1 || text.chars().next().is_some_and(char::is_whitespace) {
+        if statement.is_some() {
             return None;
         }
-        let Some(pos) = tokens.iter().position(|t| t == "exec") else {
-            return None;
-        };
-        if tokens.get(pos + 1).is_none_or(|t| !t.starts_with('/')) {
-            return None;
-        }
-        // Expansion guard: target containing $ or backtick means shell will expand
-        // it (variable / command substitution), so the literal path is not what
-        // the shell executes — discard rather than patch the wrong binary.
-        let target = &tokens[pos + 1];
-        if target.contains('$') || target.contains('`') {
-            return None;
-        }
-
-        // exec должен стоять первым токеном либо после присваиваний VAR=value:
-        // иначе «# exec /path» или «grep exec /path» перехватили бы резолвинг.
-        if !tokens[..pos]
-            .iter()
-            .all(|t| t.split_once('=').is_some_and(|(k, _)| is_env_key(k)))
-        {
-            return None;
-        }
-        // Точная форма Homebrew: exec "<абсолютный таргет>" "$@" — таргет
-        // absolютен и за ним следует ровно passthrough «$@», ничего больше.
-        let after = &tokens[pos + 2..];
-        if after.len() != 1 || after[0] != "$@" {
-            return None;
-        }
-        launcher = Some(tokens);
+        statement = Some(trimmed.to_string());
     }
-    if heredoc || control_flow || exec_lines != 1 {
+    let statement = statement?;
+
+    // Единственная инструкция: (VAR=value)* exec <таргет> "$@" — exec встречается
+    // один раз, перед ним только присваивания, за таргетом лишь passthrough «$@».
+    let tokens = shell_tokens(&statement);
+    let Some(pos) = tokens.iter().position(|t| t == "exec") else {
+        return None;
+    };
+    if !tokens[..pos]
+        .iter()
+        .all(|t| t.split_once('=').is_some_and(|(k, _)| is_env_key(k)))
+    {
         return None;
     }
-    let tokens = launcher?;
-    let pos = tokens.iter().position(|t| t == "exec")?;
-    let candidate = PathBuf::from(&tokens[pos + 1]);
+    let after = &tokens[pos + 1..];
+    if after.len() != 2 || after[1] != "$@" {
+        return None;
+    }
+    let target = &after[0];
+    // Таргет — литеральный абсолютный путь: любой shell-метасимвол ($, backtick,
+    // brace, glob) раскрылся бы в другой путь, а не в этот файл.
+    if !target.starts_with('/') || has_shell_metachar(target) {
+        return None;
+    }
+
+    // Symlink-таргет канонизируем: патчер атомарно переименует поверх пути, так
+    // что без канонализации заменился бы сам симлинк, а не его конечная цель.
+    let raw = PathBuf::from(target);
+    let candidate = if raw.is_symlink() {
+        fs::canonicalize(&raw).ok()?
+    } else {
+        raw
+    };
     if !candidate.is_file() {
         return None;
     }
@@ -650,6 +616,13 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
         return Some(candidate);
     }
     None
+}
+
+/// Shell metacharacters that make a word expand (variable / command
+/// substitution, brace, glob) instead of naming one literal file.
+fn has_shell_metachar(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '$' | '`' | '{' | '}' | '*' | '?' | '[' | ']' | '\\'))
 }
 
 /// Split one launcher line into words the way a shell would: quotes group,
@@ -886,6 +859,65 @@ mod wrapper_tests {
         .unwrap();
         assert_eq!(native_cli(w.clone()), w);
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn function_body_exec_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-fnbody-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-macho");
+        fs::write(&other, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Тело объявленной функции (exec в колонке 0, без control-flow ключевых
+        // слов) — три строки-инструкции, а не одна: отбрасываем. \-перенос разбивает
+        // лаунчер на две строки — тот же механизм « больше одной инструкции».
+        let w = dir.join("fnbody.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nf() {{\nexec \"{}\" \"$@\"\n}}\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn brace_glob_expansion_target_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-brace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Brace/glob-таргет раскрылся бы shell'ом в другие пути — отбрасываем.
+        let w = dir.join("brace.sh");
+        fs::write(&w, "#!/bin/bash\nexec \"/tmp/{a,b}\" \"$@\"\n").unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        let g = dir.join("glob.sh");
+        fs::write(&g, "#!/bin/bash\nexec \"/tmp/agy*\" \"$@\"\n").unwrap();
+        assert_eq!(native_cli(g.clone()), g);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn symlinked_exec_target_resolves_to_real() {
+        let dir = std::env::temp_dir().join(format!("agy-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        // Симлинк к настоящему Mach-O: резолвер отдаёт патчеру настоящий путь,
+        // а не саму ссылку (иначе атомарный rename заменил бы симлинк).
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let w = dir.join("wrapper.sh");
+        fs::write(&w, format!("#!/bin/bash\nexec \"{}\" \"$@\"\n", link.display())).unwrap();
+        assert_eq!(native_cli(w.clone()), fs::canonicalize(&real).unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
