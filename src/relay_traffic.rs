@@ -3,6 +3,7 @@
 //! is published. Source addresses stay in the relay and no destinations are kept.
 use std::collections::BTreeMap;
 use std::net::{IpAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::NetworkManagement::{IpHelper as ip, Ndis::IfOperStatusUp};
@@ -14,8 +15,15 @@ pub(crate) enum Link {
     Vpn(Option<&'static str>),
 }
 
-type Sources = Mutex<BTreeMap<IpAddr, usize>>;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SourceState {
+    count: usize,
+    last_seq: u64,
+}
+
+type Sources = Mutex<BTreeMap<IpAddr, SourceState>>;
 static ACTIVE: Sources = Mutex::new(BTreeMap::new());
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Forwarded<'a> {
     sources: &'a Sources,
@@ -27,7 +35,10 @@ fn register(sources: &Sources, addr: IpAddr) -> Option<Forwarded<'_>> {
     if addr.is_loopback() || addr.is_unspecified() {
         return None;
     }
-    *sources.lock().ok()?.entry(addr).or_default() += 1;
+    let mut map = sources.lock().ok()?;
+    let entry = map.entry(addr).or_default();
+    entry.count += 1;
+    entry.last_seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     Some(Forwarded { sources, addr })
 }
 
@@ -40,9 +51,9 @@ impl Drop for Forwarded<'_> {
         let Ok(mut counts) = self.sources.lock() else {
             return;
         };
-        if let Some(n) = counts.get_mut(&self.addr) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(entry) = counts.get_mut(&self.addr) {
+            entry.count = entry.count.saturating_sub(1);
+            if entry.count == 0 {
                 counts.remove(&self.addr);
             }
         }
@@ -149,40 +160,75 @@ impl Drop for AddressTable {
     }
 }
 
-fn verdict(sources: &[IpAddr], rows: &[(IpAddr, Option<Link>)]) -> Option<Link> {
-    let mut result = None;
+fn verdict_with_recency(sources: &[(IpAddr, u64)], rows: &[(IpAddr, Option<Link>)]) -> Option<Link> {
+    let mut vpn_result = None;
+    let mut latest_vpn_seq = 0u64;
+    let mut latest_physical_seq = 0u64;
+    let mut has_physical = false;
+    let mut has_unknown = false;
     let mut all_physical = !sources.is_empty();
-    for source in sources {
-        let mut matches = rows.iter().filter(|(ip, _)| ip == source);
+    for &(source, seq) in sources {
+        let mut matches = rows.iter().filter(|(ip, _)| *ip == source);
         let first = matches.next().and_then(|(_, kind)| *kind);
         // Reused addresses on different adapters cannot identify a socket's route.
         if matches.next().is_some() {
             all_physical = false;
+            has_unknown = true;
             continue;
         }
         match first {
             Some(Link::Vpn(name)) => {
+                all_physical = false;
+                latest_vpn_seq = latest_vpn_seq.max(seq);
                 // A mix of products or an unidentified tunnel cannot be given
                 // a single product name, even if a later row is recognisable.
-                result = Some(match result {
+                vpn_result = Some(match vpn_result {
                     None => Link::Vpn(name),
                     Some(Link::Vpn(previous)) if name == previous => Link::Vpn(name),
                     _ => Link::Vpn(None),
                 });
             }
-            Some(Link::Physical) => {}
-            None => all_physical = false,
+            Some(Link::Physical) => {
+                has_physical = true;
+                latest_physical_seq = latest_physical_seq.max(seq);
+            }
+            None => {
+                all_physical = false;
+                has_unknown = true;
+            }
         }
     }
-    result.or_else(|| all_physical.then_some(Link::Physical))
+    if let Some(vpn) = vpn_result {
+        if !has_unknown && has_physical && latest_physical_seq > latest_vpn_seq {
+            return Some(Link::Physical);
+        }
+        return Some(vpn);
+    }
+    all_physical.then_some(Link::Physical)
+}
+
+#[cfg(test)]
+fn verdict(sources: &[IpAddr], rows: &[(IpAddr, Option<Link>)]) -> Option<Link> {
+    let with_seq: Vec<_> = sources.iter().map(|&ip| (ip, 0)).collect();
+    verdict_with_recency(&with_seq, rows)
 }
 
 pub(crate) fn sample() -> Option<Link> {
-    let sources: Vec<_> = ACTIVE.lock().ok()?.keys().copied().collect();
-    sources_link(&sources)
+    let sources: Vec<_> = ACTIVE
+        .lock()
+        .ok()?
+        .iter()
+        .map(|(&ip, state)| (ip, state.last_seq))
+        .collect();
+    sources_link_with_recency(&sources)
 }
 
 pub(crate) fn sources_link(sources: &[IpAddr]) -> Option<Link> {
+    let with_seq: Vec<_> = sources.iter().map(|&ip| (ip, 0)).collect();
+    sources_link_with_recency(&with_seq)
+}
+
+pub(crate) fn sources_link_with_recency(sources: &[(IpAddr, u64)]) -> Option<Link> {
     if sources.is_empty() {
         return None;
     }
@@ -205,11 +251,12 @@ pub(crate) fn sources_link(sources: &[IpAddr]) -> Option<Link> {
         .filter_map(|row| {
             let addr = address(&row.Address)?;
             sources
-                .contains(&addr)
+                .iter()
+                .any(|&(s, _)| s == addr)
                 .then(|| (addr, link(row.InterfaceIndex)))
         })
         .collect::<Vec<_>>();
-    verdict(sources, &rows)
+    verdict_with_recency(sources, &rows)
 }
 
 #[cfg(test)]
@@ -226,11 +273,34 @@ mod tests {
         assert!(register(&counts, Ipv4Addr::UNSPECIFIED.into()).is_none());
         let a = register(&counts, source.into()).unwrap();
         let b = register(&counts, source.to_ipv6_mapped().into()).unwrap();
-        assert_eq!(counts.lock().unwrap().get(&source.into()), Some(&2));
+        assert_eq!(counts.lock().unwrap().get(&source.into()).map(|s| s.count), Some(2));
         drop(a);
-        assert_eq!(counts.lock().unwrap().get(&source.into()), Some(&1));
+        assert_eq!(counts.lock().unwrap().get(&source.into()).map(|s| s.count), Some(1));
         drop(b);
         assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn newer_physical_traffic_clears_stale_vpn_warning_unless_unknown_present() {
+        let lan: IpAddr = "192.0.2.1".parse().unwrap();
+        let vpn: IpAddr = "172.19.0.1".parse().unwrap();
+        let unknown: IpAddr = "192.0.2.2".parse().unwrap();
+        let rows = [
+            (vpn, Some(Link::Vpn(Some("HAPP")))),
+            (lan, Some(Link::Physical)),
+        ];
+        assert_eq!(
+            verdict_with_recency(&[(vpn, 1), (lan, 2)], &rows),
+            Some(Link::Physical)
+        );
+        assert_eq!(
+            verdict_with_recency(&[(lan, 1), (vpn, 2)], &rows),
+            Some(Link::Vpn(Some("HAPP")))
+        );
+        assert_eq!(
+            verdict_with_recency(&[(vpn, 1), (lan, 2), (unknown, 3)], &rows),
+            Some(Link::Vpn(Some("HAPP")))
+        );
     }
 
     #[test]

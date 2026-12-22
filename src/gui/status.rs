@@ -23,7 +23,7 @@ use crate::gate::View;
 use crate::ops::{Cap, Status};
 
 pub const VPN_TRAFFIC_NOTICE: &str = "Служба передаёт запросы приложений через интерфейс VPN.\n\
-    Если возникают ошибки, проверьте маршрут службы в настройках VPN.";
+    Если возникают ошибки, проверьте маршрут службы в настройках VPN (в режиме TUN адаптер может отображаться и при исключении службы).";
 /// The relay reports only a known product on the actual forwarding adapter.
 /// Older relay reports and mixed or anonymous tunnels keep the generic text.
 pub fn vpn_traffic_notice(gate: &View) -> std::borrow::Cow<'static, str> {
@@ -31,7 +31,7 @@ pub fn vpn_traffic_notice(gate: &View) -> std::borrow::Cow<'static, str> {
         .and_then(|r| r.vpn_product.as_deref()).filter(|name| !name.is_empty());
     match name {
         Some(name) => format!(
-            "Служба передаёт запросы приложений через {name}.\nЕсли возникают ошибки, проверьте маршрут службы в настройках {name}."
+            "Служба передаёт запросы приложений через {name}.\nЕсли возникают ошибки, проверьте маршрут службы в настройках {name} (в режиме TUN адаптер может отображаться и при исключении службы)."
         ).into(),
         None => VPN_TRAFFIC_NOTICE.into(),
     }
@@ -1836,7 +1836,10 @@ mod tests {
         });
         assert_eq!(vpn_traffic_notice(&view), VPN_TRAFFIC_NOTICE);
         view.relay.as_mut().unwrap().vpn_traffic = true;
-        assert!(vpn_traffic_notice(&view).contains("через HAPP"));
+        let happ_notice = vpn_traffic_notice(&view);
+        assert!(happ_notice.contains("через HAPP"));
+        assert!(happ_notice.contains("TUN"));
+        assert!(VPN_TRAFFIC_NOTICE.contains("TUN"));
         view.relay.as_mut().unwrap().vpn_product = None;
         assert_eq!(vpn_traffic_notice(&view), VPN_TRAFFIC_NOTICE);
     }

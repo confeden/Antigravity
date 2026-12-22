@@ -208,7 +208,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 91 = Pure dynamic PAID discovery and multi-relay race diversity.
 /// 92 = Unwrap Homebrew antigravity-cli exec wrappers, allow concurrent Linux PAID agy, and clear startup autopatch busy state.
 /// 93 = Seamless PAID direct-EU preference (relay fallback grace window + background direct recovery without dropping active tunnels).
-pub const RELAY_VERSION: u32 = 93;
+/// 94 = Shorten PAID system-fallback latch to 90s and clear stale pre-recovery VPN sockets in relay_traffic once physical traffic resumes.
+pub const RELAY_VERSION: u32 = 94;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

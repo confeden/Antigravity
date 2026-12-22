@@ -74,7 +74,7 @@ const MAX_RACE_DIRECT_NODES: usize = 24;
 const MAX_RACE_DIRECT_ALT_PORTS: usize = 6;
 const MAX_RACE_RELAY_HOPS: usize = 9;
 const MAX_RACE_ERROR_DETAILS: usize = 6;
-const SYSTEM_FALLBACK_TTL: Duration = Duration::from_secs(600);
+const SYSTEM_FALLBACK_TTL: Duration = Duration::from_secs(90);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
 
