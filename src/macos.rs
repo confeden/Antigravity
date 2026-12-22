@@ -18,6 +18,8 @@
 //!   Finder inherits; a RunAtLoad agent sets it again after a reboot.
 
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -517,6 +519,608 @@ pub fn unpersist_env(name: &str) -> bool {
         unsetenv(name);
     }
     had_file || had_live
+}
+
+/// The real binary behind a Homebrew cask command wrapper. Casks symlink
+/// `agy` to `.homebrew-command-wrappers/agy`, a generated script around the
+/// real Mach-O (`ENV="true" exec "/…/antigravity" "$@"`). The field
+/// signatures live in the binary, so patching the script can only end in
+/// «signature gone»; resolve the `exec` target instead. Mirrors the Linux
+/// (`paid_linux_entries::native_cli`) and Windows (`paid_wsl::native_cli`)
+/// resolvers that `binary_targets` already wires in.
+pub fn native_cli(agy: PathBuf) -> PathBuf {
+    exec_target_of(&agy).unwrap_or(agy)
+}
+
+/// The `exec` target of a Homebrew cask command wrapper, recognized only in
+/// the one unambiguous shape Homebrew generates: a `#!` shebang followed by
+/// exactly one non-comment statement line
+/// `(VAR=value)* exec "<literal absolute target>" "$@"`. Anything else — a
+/// function body, a line continuation, a heredoc, a dead branch, a second
+/// statement, or a target carrying shell metacharacters — resolves to `None`
+/// (the caller keeps the path it was given). Ambiguous scripts are discarded,
+/// not guessed, so a mis-parse can never aim a patch at a stranger.
+fn exec_target_of(path: &Path) -> Option<PathBuf> {
+    // Читаем только начало файла: обёртка — скрипт, а не огромный Mach-O.
+    let file = fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    if file.take(4096).read_to_end(&mut head).is_err() || !head.starts_with(b"#!") {
+        return None;
+    }
+
+    // Точная минимальная форма: shebang + РОВНО одна не-коммент-строка-инструкция.
+    // Вторая строка (тело функции, \-перенос, here-doc, мёртвая ветка, несколько
+    // команд) делает форму неоднозначной — отбрасываем.
+    let mut statement: Option<String> = None;
+    for line in head.split(|b| *b == b'\n').skip(1) {
+        // Битый UTF-8 не пропускаем, а отклоняем весь скрипт: иначе битая
+        // строка спрятала бы `exec` в мёртвой ветке за невалидным байтом.
+        let Ok(text) = String::from_utf8(line.to_vec()) else {
+            return None;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // Комментарий, заканчивающийся на `\`, в shell продлевается на
+            // следующую строку — последующий `exec` «съедается» комментарием и
+            // не исполняется. Чтобы не угадывать съеденные строки, отклоняем
+            // весь скрипт.
+            if trimmed.ends_with('\\') {
+                return None;
+            }
+            continue;
+        }
+        if statement.is_some() {
+            return None;
+        }
+        statement = Some(trimmed.to_string());
+    }
+    let statement = statement?;
+
+    // Незакрытая кавычка в инструкции — shell посчитал бы строку синтаксически
+    // некорректной (или продолжением), а не чистым лаунчером: отклоняем скрипт.
+    if has_unterminated_quote(&statement) {
+        return None;
+    }
+
+    // Единственная инструкция: (VAR=value)* exec <таргет> "$@" — exec встречается
+    // один раз, перед ним только присваивания, за таргетом лишь passthrough «$@».
+    let tokens = shell_tokens(&statement);
+    let Some(pos) = tokens.iter().position(|t| t == "exec") else {
+        return None;
+    };
+    if !tokens[..pos]
+        .iter()
+        .all(|t| t.split_once('=').is_some_and(|(k, _)| is_env_key(k)))
+    {
+        return None;
+    }
+    let after = &tokens[pos + 1..];
+    if after.len() != 2 || after[1] != "$@" {
+        return None;
+    }
+    let target = &after[0];
+    // Таргет — литеральный абсолютный путь: любой shell-метасимвол ($, backtick,
+    // brace, glob) раскрылся бы в другой путь, а не в этот файл.
+    if !target.starts_with('/') || has_shell_metachar(target) {
+        return None;
+    }
+
+    // Symlink-таргет канонизируем: патчер атомарно переименует поверх пути, так
+    // что без канонализации заменился бы сам симлинк, а не его конечная цель.
+    let raw = PathBuf::from(target);
+    let candidate = if raw.is_symlink() {
+        fs::canonicalize(&raw).ok()?
+    } else {
+        raw
+    };
+    if !candidate.is_file() {
+        return None;
+    }
+    // Таргет должен нести бит исполняемости: неисполняемый Mach-O — не таргет
+    // лаунчера, сохраняем данный путь вместо патча постороннего файла.
+    let md = fs::metadata(&candidate).ok()?;
+    if md.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let mut magic = [0u8; 4];
+    let mut f = fs::File::open(&candidate).ok()?;
+    if f.read_exact(&mut magic).is_err() {
+        return None;
+    }
+    if is_macho(&magic) {
+        return Some(candidate);
+    }
+    None
+}
+
+/// Shell metacharacters that make a word expand (variable / command
+/// substitution, brace, glob) instead of naming one literal file.
+fn has_shell_metachar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '$' | '`' | '{' | '}' | '*' | '?' | '[' | ']' | '\\' | ';' | '|' | '&' | '>' | '<'
+                | '(' | ')'
+        )
+    })
+}
+
+/// True, если в строке осталась незакрытая кавычка (`"` или `'`): shell
+/// посчитал бы такую строку синтаксической ошибкой либо продолжением, а не
+/// чистым лаунчером. Логика кавычек зеркалит shell_tokens.
+fn has_unterminated_quote(s: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
+/// Split one launcher line into words the way a shell would: quotes group,
+/// so an `exec` target stays one word even when the path holds spaces (a
+/// Homebrew Caskroom under a user dir, a CI `Test User` home, ...).
+/// Ключ присваивания VAR=value: буква/подчёркивание, далее буквы/цифры/подчёркивание.
+fn is_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn shell_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                has = true;
+            }
+            None if c.is_whitespace() => {
+                if has {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+#[cfg(test)]
+mod wrapper_tests {
+    use super::*;
+
+    #[test]
+    fn native_cli_resolves_homebrew_cask_wrappers() {
+        let dir = std::env::temp_dir().join(format!("ag-cask-wrapper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".homebrew-command-wrappers")).unwrap();
+        let real = dir.join("Caskroom-antigravity");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = dir.join(".homebrew-command-wrappers").join("agy");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE=\"true\" exec \"{}\"  \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(wrapper.clone()), real);
+        // A native binary is returned untouched…
+        assert_eq!(native_cli(real.clone()), real);
+        // …as is a script whose `exec` target is missing or not a Mach-O.
+        let plain = dir.join("plain.sh");
+        fs::write(&plain, "#!/bin/bash\necho hi\n").unwrap();
+        assert_eq!(native_cli(plain.clone()), plain);
+        let fake = dir.join("not-macho");
+        fs::write(&fake, b"#!/bin/bash\n").unwrap();
+        let w2 = dir.join("w2.sh");
+        fs::write(&w2, format!("#!/bin/bash\nexec \"{}\"\n", fake.display())).unwrap();
+        assert_eq!(native_cli(w2.clone()), w2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commented_or_arg_exec_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-commented-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Закомментированный exec и «exec» как аргумент другой команды — не лаунчер.
+        let wrapper = dir.join("agy");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/bash\n# exec \"{}\"\ngrep exec \"{}\"\n",
+                real.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(wrapper.clone()), wrapper);
+
+        // Форма Homebrew (VAR=value перед exec) резолвится.
+        let w2 = dir.join("w2.sh");
+        fs::write(
+            &w2,
+            format!(
+                "#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE=\"true\" exec \"{}\"  \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w2), real);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_wrappers_fall_back() {
+        let dir = std::env::temp_dir().join(format!("agy-ambiguous-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let macho = || [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat();
+        let other = dir.join("other-macho");
+        fs::write(&other, macho()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        let noexec = dir.join("noexec-macho");
+        fs::write(&noexec, macho()).unwrap();
+        fs::set_permissions(&noexec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Here-doc: «exec» внутри него — данные, а не команда — отбрасываем.
+        let hd = dir.join("heredoc.sh");
+        fs::write(
+            &hd,
+            format!("#!/bin/bash\ncat <<EOF\nexec \"{}\" \"$@\"\nEOF\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(hd.clone()), hd);
+
+        // Мёртвая ветка: exec с отступом (вложен в блок) — не top-level лаунчер,
+        // отбрасываем даже при валидном Mach-O-таргете.
+        let db = dir.join("deadbranch.sh");
+        fs::write(
+            &db,
+            format!(
+                "#!/bin/bash\nif false; then\n  AGY=x exec \"{}\" \"$@\"\nfi\nAGY=y exec \"{}\" \"$@\"\n",
+                other.display(),
+                dir.join("real").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(db.clone()), db);
+
+        // Две top-level exec-строки — неоднозначно — отбрасываем.
+        let two = dir.join("two-exec.sh");
+        fs::write(
+            &two,
+            format!(
+                "#!/bin/bash\nAGY=x exec \"{}\" \"$@\"\nAGY=y exec \"{}\" \"$@\"\n",
+                other.display(),
+                dir.join("real").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(two.clone()), two);
+
+        // Неисполняемый Mach-O-таргет — не таргет лаунчера — сохраняем путь.
+        let w = dir.join("noexec-wrapper.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nAGY=x exec \"{}\" \"$@\"\n", noexec.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bare_exec_with_passthrough_resolves() {
+        let dir = std::env::temp_dir().join(format!("agy-bare-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        // «exec "<abs>" "$@"» без VAR=-префикса — всё ещё чистая форма Homebrew.
+        let w = dir.join("bare.sh");
+        fs::write(&w, format!("#!/bin/bash\nexec \"{}\" \"$@\"\n", real.display())).unwrap();
+        assert_eq!(native_cli(w.clone()), real);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn column_zero_dead_branch_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-col0-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let macho = || [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat();
+        let other = dir.join("other-macho");
+        fs::write(&other, macho()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // exec at column 0 inside if/then/fi — control-flow guard must catch it.
+        let w = dir.join("col0.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nif false; then\nexec \"{}\" \"$@\"\nfi\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn variable_expansion_target_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-var-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let macho = || [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat();
+        let real = dir.join("real");
+        fs::write(&real, macho()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Target with $VAR — shell will expand it, literal path is not what runs.
+        let w = dir.join("var.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nexec \"/tmp/$TARGET\" \"$@\"\n"),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn function_body_exec_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-fnbody-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-macho");
+        fs::write(&other, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Тело объявленной функции (exec в колонке 0, без control-flow ключевых
+        // слов) — три строки-инструкции, а не одна: отбрасываем. \-перенос разбивает
+        // лаунчер на две строки — тот же механизм « больше одной инструкции».
+        let w = dir.join("fnbody.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nf() {{\nexec \"{}\" \"$@\"\n}}\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn brace_glob_expansion_target_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-brace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Brace/glob-таргет раскрылся бы shell'ом в другие пути — отбрасываем.
+        let w = dir.join("brace.sh");
+        fs::write(&w, "#!/bin/bash\nexec \"/tmp/{a,b}\" \"$@\"\n").unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        let g = dir.join("glob.sh");
+        fs::write(&g, "#!/bin/bash\nexec \"/tmp/agy*\" \"$@\"\n").unwrap();
+        assert_eq!(native_cli(g.clone()), g);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn symlinked_exec_target_resolves_to_real() {
+        let dir = std::env::temp_dir().join(format!("agy-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        // Симлинк к настоящему Mach-O: резолвер отдаёт патчеру настоящий путь,
+        // а не саму ссылку (иначе атомарный rename заменил бы симлинк).
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let w = dir.join("wrapper.sh");
+        fs::write(&w, format!("#!/bin/bash\nexec \"{}\" \"$@\"\n", link.display())).unwrap();
+        assert_eq!(native_cli(w.clone()), fs::canonicalize(&real).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn line_continuation_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-cont-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-macho");
+        fs::write(&other, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // \-перенос разбивает лаунчер на две строки-инструкции — не минимальная форма.
+        let w = dir.join("cont.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nexec \\\n\"{}\" \"$@\"\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crlf_wrapper_resolves() {
+        let dir = std::env::temp_dir().join(format!("agy-crlf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // CRLF: trim снимает \r, минимальная форма резолвится.
+        let w = dir.join("crlf.sh");
+        fs::write(&w, format!("#!/bin/bash\r\nexec \"{}\" \"$@\"\r\n", real.display())).unwrap();
+        assert_eq!(native_cli(w.clone()), real);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn truncated_at_4096_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Огромный комментарий выталкивает exec за окно чтения 4096 байт:
+        // лаунчер не попадает в head — скрипт откатывается.
+        let w = dir.join("trunc.sh");
+        let mut content = b"#!/bin/bash\n#".to_vec();
+        content.extend(std::iter::repeat(b'#').take(5000));
+        content.extend_from_slice(format!("\nexec \"{}\" \"$@\"\n", real.display()).as_bytes());
+        fs::write(&w, content).unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-macho");
+        fs::write(&other, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Битый UTF-8 (0xff) в строке — не пропуск, а отказ всего скрипта:
+        // иначе exec прячется в «мёртвой ветке» за невалидным байтом.
+        let mut content = b"#!/bin/bash\nif false; then # \xff\n".to_vec();
+        content.extend_from_slice(format!("exec \"{}\" \"$@\"\nfi\n", other.display()).as_bytes());
+        let w = dir.join("utf8.sh");
+        fs::write(&w, content).unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shell_operator_target_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-op-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Shell-операторы (; | & >) внутри таргета — не часть литерального пути,
+        // shell разбил бы / перенаправил: отбрасываем.
+        for (name, body) in [
+            ("semi", "#!/bin/bash\nexec \"/tmp/a;b\" \"$@\"\n"),
+            ("pipe", "#!/bin/bash\nexec \"/tmp/a|b\" \"$@\"\n"),
+            ("amp", "#!/bin/bash\nexec \"/tmp/a&b\" \"$@\"\n"),
+            ("redir", "#!/bin/bash\nexec \"/tmp/a>b\" \"$@\"\n"),
+        ] {
+            let w = dir.join(format!("op-{name}.sh"));
+            fs::write(&w, body).unwrap();
+            assert_eq!(native_cli(w.clone()), w);
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn comment_continuation_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-cc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-macho");
+        fs::write(&other, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `# harmless \` продлевает комментарий на следующую строку: в bash
+        // exec «съедается» комментарием и не исполняется. Комментарий на `\`
+        // отклоняет весь скрипт.
+        let w = dir.join("cc.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\n# harmless \\\nexec \"{}\" \"$@\"\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unclosed_quote_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-uq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Незакрытая кавычка (`"$@` без закрывающей `"`): строка синтаксически
+        // некорректна для shell — отклоняем скрипт.
+        let w = dir.join("uq.sh");
+        fs::write(&w, format!("#!/bin/bash\nexec \"{}\" \"$@\n", real.display())).unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shell_operator_glued_to_existing_target_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-opglue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Настоящий Mach-O по литеральному пути с `;` в имени + оператор без
+        // кавычек: без фикса парсер взял бы `{dir}/real;` таргетом, а shell
+        // исполнил бы `{dir}/real` (`;` — разделитель команд).
+        let victim = dir.join("real;");
+        fs::write(&victim, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let w = dir.join("op.sh");
+        fs::write(&w, format!("#!/bin/bash\nexec {} \"$@\"\n", victim.display())).unwrap();
+        // `;` теперь метасимвол → таргет отклонён → фолбэк на путь обёртки.
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

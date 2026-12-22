@@ -67,6 +67,9 @@ fn agy_path() -> Result<PathBuf, String> {
         .join("agy")
         .canonicalize()
         .map_err(|e| format!("agy: {e}"))?;
+    // A Homebrew cask points `agy` at a generated wrapper script; the patch
+    // lives in the binary it exec's, so resolve before the Mach-O check.
+    let exe = crate::macos::native_cli(exe);
     let mut magic = [0; 4];
     if !exe.is_file()
         || fs::File::open(&exe)

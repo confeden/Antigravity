@@ -2210,6 +2210,8 @@ pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
     let agy = inst.join("agy");
     #[cfg(target_os = "linux")]
     let agy = crate::paid_linux_entries::native_cli(agy);
+    #[cfg(target_os = "macos")]
+    let agy = crate::macos::native_cli(agy);
     #[cfg(windows)]
     let agy = crate::paid_wsl::native_cli(agy);
     let mut targets: Vec<PathBuf> = vec![

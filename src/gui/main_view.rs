@@ -5148,6 +5148,7 @@ mod panel_tests {
             update_status: crate::update::CheckStatus::UpToDate,
             last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
+            #[cfg(windows)]
             startup: super::super::windows_controls::Startup::default(),
             worker,
             events: std::sync::mpsc::channel().1,
