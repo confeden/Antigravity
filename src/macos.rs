@@ -559,7 +559,17 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
             return None;
         };
         let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // Комментарий, заканчивающийся на `\`, в shell продлевается на
+            // следующую строку — последующий `exec` «съедается» комментарием и
+            // не исполняется. Чтобы не угадывать съеденные строки, отклоняем
+            // весь скрипт.
+            if trimmed.ends_with('\\') {
+                return None;
+            }
             continue;
         }
         if statement.is_some() {
@@ -568,6 +578,12 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
         statement = Some(trimmed.to_string());
     }
     let statement = statement?;
+
+    // Незакрытая кавычка в инструкции — shell посчитал бы строку синтаксически
+    // некорректной (или продолжением), а не чистым лаунчером: отклоняем скрипт.
+    if has_unterminated_quote(&statement) {
+        return None;
+    }
 
     // Единственная инструкция: (VAR=value)* exec <таргет> "$@" — exec встречается
     // один раз, перед ним только присваивания, за таргетом лишь passthrough «$@».
@@ -630,6 +646,21 @@ fn has_shell_metachar(s: &str) -> bool {
                 | '(' | ')'
         )
     })
+}
+
+/// True, если в строке осталась незакрытая кавычка (`"` или `'`): shell
+/// посчитал бы такую строку синтаксической ошибкой либо продолжением, а не
+/// чистым лаунчером. Логика кавычек зеркалит shell_tokens.
+fn has_unterminated_quote(s: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            _ => {}
+        }
+    }
+    quote.is_some()
 }
 
 /// Split one launcher line into words the way a shell would: quotes group,
@@ -1025,6 +1056,68 @@ mod wrapper_tests {
             fs::write(&w, body).unwrap();
             assert_eq!(native_cli(w.clone()), w);
         }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn comment_continuation_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-cc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-macho");
+        fs::write(&other, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `# harmless \` продлевает комментарий на следующую строку: в bash
+        // exec «съедается» комментарием и не исполняется. Комментарий на `\`
+        // отклоняет весь скрипт.
+        let w = dir.join("cc.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\n# harmless \\\nexec \"{}\" \"$@\"\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unclosed_quote_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-uq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Незакрытая кавычка (`"$@` без закрывающей `"`): строка синтаксически
+        // некорректна для shell — отклоняем скрипт.
+        let w = dir.join("uq.sh");
+        fs::write(&w, format!("#!/bin/bash\nexec \"{}\" \"$@\n", real.display())).unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shell_operator_glued_to_existing_target_falls_back() {
+        let dir = std::env::temp_dir().join(format!("agy-opglue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Настоящий Mach-O по литеральному пути с `;` в имени + оператор без
+        // кавычек: без фикса парсер взял бы `{dir}/real;` таргетом, а shell
+        // исполнил бы `{dir}/real` (`;` — разделитель команд).
+        let victim = dir.join("real;");
+        fs::write(&victim, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let w = dir.join("op.sh");
+        fs::write(&w, format!("#!/bin/bash\nexec {} \"$@\"\n", victim.display())).unwrap();
+        // `;` теперь метасимвол → таргет отклонён → фолбэк на путь обёртки.
+        assert_eq!(native_cli(w.clone()), w);
 
         fs::remove_dir_all(&dir).unwrap();
     }
