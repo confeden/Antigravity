@@ -205,7 +205,9 @@ pub const LISTEN_PORT: u16 = 53;
 /// 88 = Support multi-Application ChatGPT MSIX manifests, accept version updates covered by WFP package-family filters, and auto-relaunch non-PAID ChatGPT launches in PAID mode.
 /// 89 = Enable Gemini native proxy resolver pref, dynamic asar main entry lookup, relaunch/dlopen hooks, stale-while-revalidate route discovery, and 3s fast auth tunnel timeout.
 /// 90 = Two-stage parallel TCP+TLS gateway failover and startup PAID route warming.
-pub const RELAY_VERSION: u32 = 91;
+/// 91 = Pure dynamic PAID discovery and multi-relay race diversity.
+/// 92 = Unwrap Homebrew antigravity-cli exec wrappers, allow concurrent Linux PAID agy, and clear startup autopatch busy state.
+pub const RELAY_VERSION: u32 = 92;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
