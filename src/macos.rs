@@ -19,6 +19,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -531,10 +532,14 @@ pub fn native_cli(agy: PathBuf) -> PathBuf {
     exec_target_of(&agy).unwrap_or(agy)
 }
 
-/// The `exec` target of a `#!`-script wrapper, when it exists and is a Mach-O
-/// image. A native binary, a script without `exec`, or a target that is not
-/// executable all come back as `None` and the caller keeps the path it was
-/// given, so a mis-parse can never aim a patch at a stranger file.
+/// The `exec` target of a Homebrew cask command wrapper, recognized only in
+/// the one unambiguous shape Homebrew generates: a `#!` shebang followed by a
+/// single top-level launcher line `(VAR=value)* exec "<absolute target>" "$@"`.
+/// Everything else resolves to `None` (the caller keeps the path it was given):
+/// a native binary, a script without `exec`, an `exec` inside a heredoc / dead
+/// branch / comment, an indented (block-nested) launcher, a second `exec` line,
+/// or a target that is not an executable Mach-O. Ambiguous scripts are
+/// discarded, not guessed, so a mis-parse can never aim a patch at a stranger.
 fn exec_target_of(path: &Path) -> Option<PathBuf> {
     // Читаем только начало файла: обёртка — скрипт, а не огромный Mach-O.
     let file = fs::File::open(path).ok()?;
@@ -542,42 +547,77 @@ fn exec_target_of(path: &Path) -> Option<PathBuf> {
     if file.take(4096).read_to_end(&mut head).is_err() || !head.starts_with(b"#!") {
         return None;
     }
+
+    let mut launcher: Option<Vec<String>> = None;
+    let mut exec_lines = 0usize;
+    let mut heredoc = false;
     for line in head.split(|b| *b == b'\n').skip(1) {
-        let Ok(line) = String::from_utf8(line.to_vec()) else {
+        let Ok(text) = String::from_utf8(line.to_vec()) else {
             continue;
         };
-        let tokens = shell_tokens(&line);
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Here-doc marker makes the script ambiguous: an `exec` line inside a
+        // heredoc is data, not a command. Discard rather than guess.
+        if trimmed.contains("<<") {
+            heredoc = true;
+        }
+        let tokens = shell_tokens(&text);
+        if !tokens.iter().any(|t| t == "exec") {
+            continue;
+        }
+        // A second exec line, or an indented (block-nested) one, means the
+        // launcher is not the single top-level Homebrew form — discard.
+        exec_lines += 1;
+        if exec_lines > 1 || text.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
         let Some(pos) = tokens.iter().position(|t| t == "exec") else {
-            continue;
+            return None;
         };
+        if tokens.get(pos + 1).is_none_or(|t| !t.starts_with('/')) {
+            return None;
+        }
         // exec должен стоять первым токеном либо после присваиваний VAR=value:
         // иначе «# exec /path» или «grep exec /path» перехватили бы резолвинг.
         if !tokens[..pos]
             .iter()
             .all(|t| t.split_once('=').is_some_and(|(k, _)| is_env_key(k)))
         {
-            continue;
+            return None;
         }
-        let Some(target) = tokens.get(pos + 1) else {
-            continue;
-        };
-        if !target.starts_with('/') {
-            continue;
+        // Точная форма Homebrew: exec "<абсолютный таргет>" "$@" — таргет
+        // absolютен и за ним следует ровно passthrough «$@», ничего больше.
+        let after = &tokens[pos + 2..];
+        if after.len() != 1 || after[0] != "$@" {
+            return None;
         }
-        let candidate = PathBuf::from(target);
-        if !candidate.is_file() {
-            continue;
-        }
-        let mut magic = [0u8; 4];
-        let Ok(mut f) = fs::File::open(&candidate) else {
-            continue;
-        };
-        if f.read_exact(&mut magic).is_err() {
-            continue;
-        }
-        if is_macho(&magic) {
-            return Some(candidate);
-        }
+        launcher = Some(tokens);
+    }
+    if heredoc || exec_lines != 1 {
+        return None;
+    }
+    let tokens = launcher?;
+    let pos = tokens.iter().position(|t| t == "exec")?;
+    let candidate = PathBuf::from(&tokens[pos + 1]);
+    if !candidate.is_file() {
+        return None;
+    }
+    // Таргет должен нести бит исполняемости: неисполняемый Mach-O — не таргет
+    // лаунчера, сохраняем данный путь вместо патча постороннего файла.
+    let md = fs::metadata(&candidate).ok()?;
+    if md.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let mut magic = [0u8; 4];
+    let mut f = fs::File::open(&candidate).ok()?;
+    if f.read_exact(&mut magic).is_err() {
+        return None;
+    }
+    if is_macho(&magic) {
+        return Some(candidate);
     }
     None
 }
@@ -637,6 +677,7 @@ mod wrapper_tests {
         fs::create_dir_all(dir.join(".homebrew-command-wrappers")).unwrap();
         let real = dir.join("Caskroom-antigravity");
         fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
         let wrapper = dir.join(".homebrew-command-wrappers").join("agy");
         fs::write(
             &wrapper,
@@ -668,6 +709,7 @@ mod wrapper_tests {
         fs::create_dir_all(&dir).unwrap();
         let real = dir.join("real");
         fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
 
         // Закомментированный exec и «exec» как аргумент другой команды — не лаунчер.
         let wrapper = dir.join("agy");
@@ -694,6 +736,82 @@ mod wrapper_tests {
         .unwrap();
         assert_eq!(native_cli(w2), real);
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_wrappers_fall_back() {
+        let dir = std::env::temp_dir().join(format!("agy-ambiguous-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let macho = || [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat();
+        let other = dir.join("other-macho");
+        fs::write(&other, macho()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        let noexec = dir.join("noexec-macho");
+        fs::write(&noexec, macho()).unwrap();
+        fs::set_permissions(&noexec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Here-doc: «exec» внутри него — данные, а не команда — отбрасываем.
+        let hd = dir.join("heredoc.sh");
+        fs::write(
+            &hd,
+            format!("#!/bin/bash\ncat <<EOF\nexec \"{}\" \"$@\"\nEOF\n", other.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(hd.clone()), hd);
+
+        // Мёртвая ветка: exec с отступом (вложен в блок) — не top-level лаунчер,
+        // отбрасываем даже при валидном Mach-O-таргете.
+        let db = dir.join("deadbranch.sh");
+        fs::write(
+            &db,
+            format!(
+                "#!/bin/bash\nif false; then\n  AGY=x exec \"{}\" \"$@\"\nfi\nAGY=y exec \"{}\" \"$@\"\n",
+                other.display(),
+                dir.join("real").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(db.clone()), db);
+
+        // Две top-level exec-строки — неоднозначно — отбрасываем.
+        let two = dir.join("two-exec.sh");
+        fs::write(
+            &two,
+            format!(
+                "#!/bin/bash\nAGY=x exec \"{}\" \"$@\"\nAGY=y exec \"{}\" \"$@\"\n",
+                other.display(),
+                dir.join("real").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(native_cli(two.clone()), two);
+
+        // Неисполняемый Mach-O-таргет — не таргет лаунчера — сохраняем путь.
+        let w = dir.join("noexec-wrapper.sh");
+        fs::write(
+            &w,
+            format!("#!/bin/bash\nAGY=x exec \"{}\" \"$@\"\n", noexec.display()),
+        )
+        .unwrap();
+        assert_eq!(native_cli(w.clone()), w);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bare_exec_with_passthrough_resolves() {
+        let dir = std::env::temp_dir().join(format!("agy-bare-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::write(&real, [&[0xcfu8, 0xfa, 0xed, 0xfe][..], &[0u8; 32][..]].concat()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        // «exec "<abs>" "$@"» без VAR=-префикса — всё ещё чистая форма Homebrew.
+        let w = dir.join("bare.sh");
+        fs::write(&w, format!("#!/bin/bash\nexec \"{}\" \"$@\"\n", real.display())).unwrap();
+        assert_eq!(native_cli(w.clone()), real);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

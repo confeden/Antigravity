@@ -67,8 +67,10 @@ cask_dir="$HOME/Caskroom/antigravity-cli/1.6.0-test"
 mkdir -p "$cask_dir/.homebrew-command-wrappers"
 tar -xzf "$work/agy.tar.gz" -C "$cask_dir" antigravity
 chmod 755 "$cask_dir/antigravity"
-printf '#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE="true" exec "%s/antigravity"  "$@"\n' "$cask_dir" >"$dir/agy"
-chmod 755 "$dir/agy"
+printf '#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE="true" exec "%s/antigravity"  "$@"\n' "$cask_dir" >"$cask_dir/.homebrew-command-wrappers/agy"
+chmod 755 "$cask_dir/.homebrew-command-wrappers/agy"
+rm -f "$dir/agy"
+ln -s "$cask_dir/.homebrew-command-wrappers/agy" "$dir/agy"
 "$dir/agy" --version | grep -F '1.6.0'
 "$1" --patch-root "$dir" | tee "$work/patch-cask.log"
 grep -Fxq $'PROXYVAR\t1\t0' "$work/patch-cask.log"
