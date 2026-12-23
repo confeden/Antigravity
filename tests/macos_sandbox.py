@@ -45,16 +45,28 @@ if sys.argv[1:] == ["--no-device"]:
     assert status(gate, auth) == b"502"
     sys.exit(23)
 
-v4, v6, udp, udp6, private = sys.argv[1:]
+free_port, udp, udp6, private = sys.argv[1:]
 denied(Path(private).read_bytes)
 denied(lambda: Path(private).write_bytes(b"overwritten"))
 
+# agy binds an embedded local TCP server on 127.0.0.1:0 even with --no-server.
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(3)
+    local_port = srv.getsockname()[1]
+    with socket.create_connection(("127.0.0.1", local_port), timeout=3) as cli:
+        peer, _ = srv.accept()
+        with peer:
+            cli.sendall(b"ping")
+            assert peer.recv(4) == b"ping"
+
 
 def blocked_sockets():
-    # The parent actually owns all four endpoints. A refused connection is
-    # not proof that the sandbox blocked an otherwise reachable destination.
-    for family, address in [(socket.AF_INET, ("127.0.0.1", int(v4))),
-                            (socket.AF_INET6, ("::1", int(v6)))]:
+    # External TCP, the local FREE relay port, and loopback UDP must stay blocked.
+    for family, address in [(socket.AF_INET, ("192.0.2.1", 443)),
+                            (socket.AF_INET6, ("2001:db8::1", 443)),
+                            (socket.AF_INET, ("127.0.0.1", int(free_port)))]:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             sock.settimeout(3)
             denied(lambda: sock.connect(address))
@@ -66,10 +78,11 @@ def blocked_sockets():
 
 blocked_sockets()
 # A child tool inherits the restriction even if it drops the proxy variable.
-assert subprocess.run(
-    ["/usr/bin/nc", "-G", "2", "-z", "127.0.0.1", v4],
-    env={}, timeout=5, capture_output=True, check=False,
-).returncode != 0
+for target in [("192.0.2.1", "443"), ("127.0.0.1", free_port)]:
+    assert subprocess.run(
+        ["/usr/bin/nc", "-G", "2", "-z", target[0], target[1]],
+        env={}, timeout=5, capture_output=True, check=False,
+    ).returncode != 0
 
 with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
     conn.sendall(b"CONNECT cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n"

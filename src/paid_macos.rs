@@ -142,6 +142,35 @@ struct Session {
     authorization: Arc<str>,
 }
 
+fn sandbox_profile(port: u16) -> String {
+    // Allow loopback TCP so agy's embedded local server (and OAuth callbacks)
+    // can bind and connect to 127.0.0.1:0 even with --no-server, while keeping
+    // external TCP, all UDP, and the local FREE relay ports blocked.
+    // Seatbelt evaluates rules last-match-wins, so allow the session port last.
+    let mut profile = String::from(
+        "(version 1)\n\
+         (allow default)\n\
+         (deny network*)\n\
+         (allow network-bind (local tcp \"localhost:*\"))\n\
+         (allow network-inbound (local tcp \"localhost:*\"))\n\
+         (allow network-outbound (remote tcp \"localhost:*\"))\n",
+    );
+    for free_port in std::iter::once(crate::proxy::DEFAULT_PORT)
+        .chain(crate::proxy::FALLBACK_PORTS.iter().copied())
+    {
+        if free_port != port {
+            profile.push_str(&format!(
+                "(deny network-outbound (remote tcp \"localhost:{free_port}\"))\n"
+            ));
+        }
+    }
+    profile.push_str(&format!(
+        "(allow network-outbound (remote tcp \"localhost:{port}\"))\n\
+         (deny file-read* file-write* (subpath (param \"PRIVATE_DIR\")))"
+    ));
+    profile
+}
+
 impl Session {
     fn bind() -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -171,13 +200,7 @@ impl Session {
         let port = self.listener.local_addr()?.port();
         // Only a kernel-assigned port enters the profile. Pass the canonical
         // directory as data so quotes and parentheses in a home path are safe.
-        let profile = format!(
-            r#"(version 1)
-               (allow default)
-               (deny network*)
-               (allow network-outbound (remote tcp "localhost:{port}"))
-               (deny file-read* file-write* (subpath (param "PRIVATE_DIR")))"#
-        );
+        let profile = sandbox_profile(port);
         let mut private = OsString::from("PRIVATE_DIR=");
         private.push(private_dir.canonicalize()?);
         let mut command = Command::new(SANDBOX);
@@ -290,6 +313,39 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_profile_allows_loopback_tcp_and_blocks_free_proxy_and_external() {
+        let profile = sandbox_profile(54321);
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("(allow network-bind (local tcp \"localhost:*\"))"));
+        assert!(profile.contains("(allow network-inbound (local tcp \"localhost:*\"))"));
+        assert!(profile.contains("(allow network-outbound (remote tcp \"localhost:*\"))"));
+        assert!(profile.contains("(deny file-read* file-write* (subpath (param \"PRIVATE_DIR\")))"));
+        let allow_line = "(allow network-outbound (remote tcp \"localhost:54321\"))";
+        let allow_pos = profile.find(allow_line).expect("session port must be allowed");
+        for free_port in std::iter::once(crate::proxy::DEFAULT_PORT)
+            .chain(crate::proxy::FALLBACK_PORTS.iter().copied())
+        {
+            let deny_line = format!("(deny network-outbound (remote tcp \"localhost:{free_port}\"))");
+            let deny_pos = profile
+                .find(&deny_line)
+                .unwrap_or_else(|| panic!("FREE port {free_port} must be denied"));
+            assert!(
+                deny_pos < allow_pos,
+                "FREE port {free_port} deny must precede session port allow"
+            );
+        }
+
+        let default_port = crate::proxy::DEFAULT_PORT;
+        let same_port_profile = sandbox_profile(default_port);
+        assert!(!same_port_profile.contains(&format!(
+            "(deny network-outbound (remote tcp \"localhost:{default_port}\"))"
+        )));
+        assert!(same_port_profile.contains(&format!(
+            "(allow network-outbound (remote tcp \"localhost:{default_port}\"))"
+        )));
+    }
+
+    #[test]
     fn session_authorization_is_unique_and_not_a_command_argument() {
         let a = Session::bind().unwrap();
         let b = Session::bind().unwrap();
@@ -396,17 +452,20 @@ mod tests {
         fs::create_dir(&private).unwrap();
         let identity = private.join("paid-device.json");
         fs::write(&identity, b"fixture").unwrap();
-        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let udp6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let session = Session::bind().unwrap();
+        let session_port = session.listener.local_addr().unwrap().port();
+        let denied_free_port = if session_port == crate::proxy::DEFAULT_PORT {
+            crate::proxy::FALLBACK_PORTS[0]
+        } else {
+            crate::proxy::DEFAULT_PORT
+        };
         let mut cmd = session
             .command(Path::new("/usr/bin/python3"), &private)
             .unwrap();
         cmd.args(["-I", "-c", include_str!("../tests/macos_sandbox.py")])
-            .arg(v4.local_addr().unwrap().port().to_string())
-            .arg(v6.local_addr().unwrap().port().to_string())
+            .arg(denied_free_port.to_string())
             .arg(udp.local_addr().unwrap().port().to_string())
             .arg(udp6.local_addr().unwrap().port().to_string())
             .arg(&identity);

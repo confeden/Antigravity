@@ -49,7 +49,7 @@ pub const DEFAULT_PAID_PORT: u16 = 53130;
 /// (49152-65535), which is where Hyper-V, WSL 2 and Docker reserve ports and
 /// where every outgoing connection borrows one; these sit below it, where
 /// neither happens on a default Windows.
-const FALLBACK_PORTS: [u16; 6] = [43129, 44129, 45129, 46129, 47129, 48129];
+pub(crate) const FALLBACK_PORTS: [u16; 6] = [43129, 44129, 45129, 46129, 47129, 48129];
 const PAID_FALLBACK_PORTS: [u16; 6] = [43130, 44130, 45130, 46130, 47130, 48130];
 
 /// The port this process bound, 0 until it has (the relay's own answer).
