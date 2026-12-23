@@ -25,6 +25,10 @@ use std::time::Instant;
 
 const FILE_NAME: &str = "settings.json";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -171,6 +175,10 @@ pub struct Settings {
     /// and connect directly from the local PAID proxy.
     #[serde(default)]
     pub paid_direct_bypass: String,
+
+    /// Family "Отключить телеметрию": Claude (Claude Code + Claude Desktop).
+    #[serde(default = "default_true")]
+    pub telemetry_disable_claude: bool,
 }
 
 impl Default for Settings {
@@ -202,6 +210,7 @@ impl Default for Settings {
             paid_system_route: false,
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
         }
     }
 }
@@ -543,6 +552,10 @@ pub fn paid_direct_bypass() -> String {
     cached().paid_direct_bypass.clone()
 }
 
+pub fn telemetry_disable_claude() -> bool {
+    cached().telemetry_disable_claude
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -725,5 +738,20 @@ mod tests {
         let parsed = parse(&json).unwrap();
         assert!(parsed.paid_linux_direct_net);
         assert_eq!(parsed.paid_direct_bypass, "203.0.113.10:22 10.20.0.0/16");
+    }
+
+    #[test]
+    fn telemetry_disable_claude_defaults_to_true_and_round_trips() {
+        assert!(Settings::default().telemetry_disable_claude);
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(legacy.telemetry_disable_claude);
+
+        let disabled = Settings {
+            telemetry_disable_claude: false,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&disabled).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(!parsed.telemetry_disable_claude);
     }
 }

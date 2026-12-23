@@ -4038,10 +4038,13 @@ fn serve_with_reply(
 /// is a per-project id, hence the mask. `play.googleapis.com` (Clearcut) is
 /// deliberately not here: other routes treat it as a support host.
 pub(crate) fn is_blocked_telemetry_host(host: &str) -> bool {
+    is_blocked_telemetry_host_with(host, crate::settings::telemetry_disable_claude())
+}
+
+pub(crate) fn is_blocked_telemetry_host_with(host: &str, disable_claude: bool) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    const SUFFIXES: &[&str] = &[
+    const ALWAYS_BLOCKED: &[&str] = &[
         "gitlab-o11y.com",
-        "sentry.io",
         "app-measurement.com",
         "google-analytics.com",
         "firebaselogging-pa.googleapis.com",
@@ -4049,13 +4052,28 @@ pub(crate) fn is_blocked_telemetry_host(host: &str) -> bool {
         "applicationinsights.azure.com",
         "dc.services.visualstudio.com",
         "events.data.microsoft.com",
-        "datadoghq.com",
-        "segment.io",
-        "posthog.com",
     ];
-    SUFFIXES
-        .iter()
-        .any(|s| h == *s || (h.len() > s.len() && h.ends_with(s) && h.as_bytes()[h.len() - s.len() - 1] == b'.'))
+    const CLAUDE_TELEMETRY: &[&str] = &[
+        "sentry.io",
+        "datadoghq.com",
+        "datadoghq.eu",
+        "statsig.com",
+        "statsigapi.net",
+        "segment.io",
+        "segment.com",
+        "posthog.com",
+        "honeycomb.io",
+        "mixpanel.com",
+        "amplitude.com",
+        "intercom.io",
+    ];
+    let suffix_match = |list: &[&str]| {
+        list.iter().any(|s| {
+            h == *s || (h.len() > s.len() && h.ends_with(s) && h.as_bytes()[h.len() - s.len() - 1] == b'.')
+        })
+    };
+    suffix_match(ALWAYS_BLOCKED)
+        || (disable_claude && suffix_match(CLAUDE_TELEMETRY))
         || h.split('.').any(|label| label == "otel" || label == "otlp")
 }
 
@@ -5561,6 +5579,40 @@ mod tests {
             crate::gate::classify_forwarder_line(&line).map(|(l, _)| l),
             Some(crate::ops::Level::Ok)
         );
+    }
+
+    #[test]
+    fn claude_telemetry_hosts_respect_toggle() {
+        for host in [
+            "http-intake.logs.us5.datadoghq.com",
+            "o1158394.ingest.sentry.io",
+            "events.statsigapi.net",
+            "api.segment.io",
+            "us.i.posthog.com",
+            "api.honeycomb.io",
+        ] {
+            assert!(
+                is_blocked_telemetry_host_with(host, true),
+                "expected {host} blocked when enabled"
+            );
+        }
+        for host in [
+            "api.anthropic.com",
+            "claude.ai",
+            "downloads.claude.ai",
+            "bridge.claudeusercontent.com",
+            "platform.claude.com",
+            "mcp-proxy.anthropic.com",
+        ] {
+            assert!(
+                !is_blocked_telemetry_host_with(host, true),
+                "must never block {host}"
+            );
+        }
+        assert!(!is_blocked_telemetry_host_with("http-intake.logs.us5.datadoghq.com", false));
+        assert!(!is_blocked_telemetry_host_with("o1158394.ingest.sentry.io", false));
+        assert!(!is_blocked_telemetry_host_with("events.statsigapi.net", false));
+        assert!(is_blocked_telemetry_host_with("67713089.otel.gitlab-o11y.com", false));
     }
     #[test]
     fn is_logged_paid_ai_host_matches_gemini_claude_openai() {

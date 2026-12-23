@@ -207,6 +207,7 @@ pub struct Status {
     #[allow(dead_code)]
     pub paid_linux_direct_net: bool,
     pub paid_direct_bypass: String,
+    pub telemetry_disable_claude: bool,
     pub relay_outdated: bool,
     /// Whether the relay task is registered *and* running. The raw fact, kept
     /// beside the `dns` row that already folds it into a verdict: the gate strip
@@ -308,6 +309,14 @@ pub enum Cmd {
     SetPaidLinuxDirectNet(bool),
     /// Validate and persist direct-bypass destinations for the PAID proxy.
     SetPaidDirectBypass(String),
+    /// Toggle safe telemetry disabling for Claude (Code and Desktop).
+    SetTelemetryDisableClaude(bool),
+    /// Background completion of `telemetry::sync_claude_async`.
+    TelemetrySynced {
+        enabled: bool,
+        report: crate::telemetry::ClaudeSyncReport,
+        explicit: bool,
+    },
     /// Ask the system again where the client's traffic leaves.
     ///
     /// Its own command because it is the one measurement that goes stale on its
@@ -517,6 +526,20 @@ fn run_worker(
     push_status(&mut ctx, Scan::Deep);
     ctx.busy(None);
 
+    {
+        let back = own.clone();
+        crate::telemetry::sync_claude_async(
+            ctx.settings.telemetry_disable_claude,
+            move |enabled, report| {
+                let _ = back.send(Cmd::TelemetrySynced {
+                    enabled,
+                    report,
+                    explicit: false,
+                });
+            },
+        );
+    }
+
     let housekeeping_changed = startup_housekeeping(&mut ctx);
     finish_startup_auto_patch(&mut ctx, housekeeping_changed);
 
@@ -566,6 +589,42 @@ fn run_worker(
                 };
                 let _ = ctx.events.send(Event::PaidDirectBypassSaved(result));
                 (ctx.wake)();
+            }
+            Cmd::SetTelemetryDisableClaude(on) => {
+                if ctx.settings.telemetry_disable_claude != on {
+                    ctx.settings.telemetry_disable_claude = on;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                    let back = own.clone();
+                    crate::telemetry::sync_claude_async(on, move |enabled, report| {
+                        let _ = back.send(Cmd::TelemetrySynced {
+                            enabled,
+                            report,
+                            explicit: true,
+                        });
+                    });
+                }
+            }
+            Cmd::TelemetrySynced {
+                enabled,
+                report,
+                explicit,
+            } => {
+                if let Some(summary) = report.summary(enabled) {
+                    ctx.log(Level::Ok, summary);
+                } else if explicit {
+                    ctx.log(
+                        Level::Info,
+                        if enabled {
+                            "Отключение телеметрии Claude включено"
+                        } else {
+                            "Отключение телеметрии Claude выключено"
+                        },
+                    );
+                }
+                for warning in report.warnings {
+                    ctx.log(Level::Warn, format!("Телеметрия Claude: {warning}"));
+                }
             }
             // Off the queue, not on it. The measurement drives PowerShell and
             // takes seconds; on the queue, a user flipping a switch in the
@@ -1407,6 +1466,7 @@ impl Status {
         self.custom_dns_text = s.custom_dns.clone();
         self.paid_linux_direct_net = s.paid_linux_direct_net;
         self.paid_direct_bypass.clone_from(&s.paid_direct_bypass);
+        self.telemetry_disable_claude = s.telemetry_disable_claude;
         self.dns_rotation = if s.rotate_providers {
             State::On
         } else {
@@ -1557,6 +1617,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         custom_dns_text: ctx.settings.custom_dns.clone(),
         paid_linux_direct_net: false,
         paid_direct_bypass: String::new(),
+        telemetry_disable_claude: true,
         group_proxy: State::Off,
         own_proxy_configured: false,
         group_proxy_configured: false,
@@ -3498,6 +3559,7 @@ mod tests {
             custom_dns_text: String::new(),
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
             relay_outdated: false,
             relay_running: false,
             rules: false,

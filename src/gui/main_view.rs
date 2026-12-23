@@ -2655,10 +2655,41 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.separator();
     }
+    telemetry_settings_section(app, ui);
+    ui.add_space(4.0);
+    ui.separator();
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Дополнительные параметры сети")
         .default_open(dev_open())
         .show(ui, |ui| advanced_network(app, ui));
+}
+
+fn telemetry_settings_section(app: &mut App, ui: &mut egui::Ui) {
+    section_title(ui, "Отключить телеметрию");
+    let colors = theme::palette(ui);
+    let enabled = !app.is_busy();
+    let hint = "Claude Code и Claude Desktop: отключает отчёты об ошибках и опросы, блокирует сторонние хосты телеметрии в PAID, сбрасывает счётчики и некритичные ID, затирает и блокирует запись в ~/.claude/telemetry. Удалённый доступ и автообновления сохраняются.";
+    if widgets::switch_row(
+        ui,
+        &mut app.telemetry_disable_claude,
+        enabled,
+        "Claude (Code и Desktop)",
+        |ui| {
+            control_label(ui, widgets::SETTINGS, "Claude (Code и Desktop)", hint);
+            ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
+        },
+    ) {
+        app.worker
+            .send(Cmd::SetTelemetryDisableClaude(app.telemetry_disable_claude));
+    }
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Примечание: на полноту и эффективность отключения телеметрии не распространяется никаких гарантий — поведение и адреса сторонних приложений могут меняться с обновлениями.",
+        )
+        .size(11.5)
+        .color(colors.muted),
+    );
 }
 
 fn proxy_configured(app: &App, cap: Cap) -> bool {
@@ -3752,6 +3783,7 @@ mod panel_tests {
             custom_dns_text: String::new(),
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -3806,6 +3838,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -3861,6 +3894,7 @@ mod panel_tests {
             custom_dns_text: String::new(),
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
             relay_outdated: false,
             relay_running: true,
             rules: false,
@@ -3914,6 +3948,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -3980,6 +4015,7 @@ mod panel_tests {
             custom_dns_text: String::new(),
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4039,6 +4075,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -4238,6 +4275,7 @@ mod panel_tests {
             custom_dns_text: String::new(),
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4286,6 +4324,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
         let run_overview = |app: &mut App| {
@@ -4509,6 +4548,7 @@ mod panel_tests {
             custom_dns_text: String::new(),
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4569,6 +4609,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
         let settings_out = ctx.run_ui(
@@ -4672,6 +4713,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
 
@@ -4800,6 +4842,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
         let row = InstallRow {
@@ -5009,6 +5052,7 @@ mod panel_tests {
             custom_dns_text: String::new(),
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -5056,6 +5100,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
 
@@ -5182,6 +5227,7 @@ mod panel_tests {
             theme: crate::settings::ThemeMode::System,
             paid_system_route: false,
             paid_linux_direct_net: false,
+            telemetry_disable_claude: true,
             last_icon_dark: None,
         };
         (app, rx)
@@ -5312,5 +5358,118 @@ mod panel_tests {
 
         assert!(app.main_view.confirm_force_patch.is_none());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn settings_renders_telemetry_section_with_claude_enabled_by_default() {
+        let (mut app, rx) = force_patch_test_app();
+        assert!(app.telemetry_disable_claude);
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let run_settings = |app: &mut App, events: Vec<egui::Event>, time: f64| {
+            let mut texts = Vec::new();
+            let mut rects = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(940.0, 1400.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        settings(app, ui);
+                    });
+                },
+            );
+            for shape in &out.shapes {
+                match &shape.shape {
+                    egui::epaint::Shape::Text(text) => {
+                        texts.push((text.galley.job.text.clone(), text.visual_bounding_rect()));
+                    }
+                    egui::epaint::Shape::Rect(rect) => {
+                        rects.push(rect.rect);
+                    }
+                    _ => {}
+                }
+            }
+            out.textures_delta.clear();
+            (texts, rects)
+        };
+
+        let _ = run_settings(&mut app, Vec::new(), 0.1);
+        let (texts, rects) = run_settings(&mut app, Vec::new(), 0.2);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Отключить телеметрию")),
+            "missing section heading: {texts:?}"
+        );
+        let label_rect = texts
+            .iter()
+            .find(|(t, _)| t.contains("Claude (Code и Desktop)"))
+            .map(|(_, r)| *r)
+            .expect("missing Claude telemetry row");
+        let hint_rect = texts
+            .iter()
+            .find(|(t, _)| t.contains("Удалённый доступ и автообновления сохраняются"))
+            .map(|(_, r)| *r)
+            .expect("missing Claude telemetry hint");
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t.contains("не распространяется никаких гарантий")),
+            "missing no-warranty disclaimer: {texts:?}"
+        );
+        let row_top = label_rect.top() - 4.0;
+        let row_bottom = hint_rect.bottom() + 4.0;
+        let click_pos = rects
+            .iter()
+            .find(|r| {
+                r.width() >= 28.0
+                    && r.width() <= 48.0
+                    && r.height() >= 14.0
+                    && r.height() <= 28.0
+                    && r.center().x > 800.0
+                    && r.center().y >= row_top
+                    && r.center().y <= row_bottom
+            })
+            .map(|r| r.center())
+            .expect("missing Claude telemetry toggle switch");
+
+        let _ = run_settings(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.3,
+        );
+        let _ = run_settings(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.4,
+        );
+
+        assert!(!app.telemetry_disable_claude);
+        match rx.try_recv() {
+            Ok(Cmd::SetTelemetryDisableClaude(false)) => {}
+            other => panic!("expected Cmd::SetTelemetryDisableClaude(false), got {}", other.is_ok()),
+        }
     }
 }

@@ -59,6 +59,11 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
         }
     });
     if errors.is_empty() {
+        if let Err(e) = crate::telemetry::revert_claude() {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
         for dir in [
             crate::background::install_dir(),
             crate::dns_forwarder::log_dir(),

@@ -112,6 +112,7 @@ pub struct App {
     paid_system_route: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     paid_linux_direct_net: bool,
+    telemetry_disable_claude: bool,
     last_icon_dark: Option<bool>,
 }
 
@@ -191,6 +192,7 @@ impl App {
             theme: settings.theme,
             paid_system_route: settings.paid_system_route,
             paid_linux_direct_net: settings.paid_linux_direct_net,
+            telemetry_disable_claude: settings.telemetry_disable_claude,
             last_icon_dark: None,
         }
     }
@@ -286,6 +288,7 @@ impl App {
                         self.custom_dns_input = status.custom_dns_text.clone();
                     }
                     self.paid_linux_direct_net = status.paid_linux_direct_net;
+                    self.telemetry_disable_claude = status.telemetry_disable_claude;
                     if self.paid_direct_bypass_input.is_empty()
                         && !status.paid_direct_bypass.is_empty()
                     {

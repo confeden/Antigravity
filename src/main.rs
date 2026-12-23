@@ -81,6 +81,7 @@ mod resolvers;
 mod routes;
 mod settings;
 mod stale_env;
+mod telemetry;
 mod tui;
 #[cfg(not(windows))]
 mod unix_update;

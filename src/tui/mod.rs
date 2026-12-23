@@ -147,6 +147,7 @@ enum Row {
     #[cfg(target_os = "linux")]
     PaidLinuxDirectNet,
     PaidDirectBypassText,
+    TelemetryDisableClaude,
     GroupProxyText,
     GroupProxyOpenRoom,
     GroupProxyCopy,
@@ -679,6 +680,13 @@ impl App {
                     text: self.paid_direct_bypass_text(),
                 })
             }
+            Row::TelemetryDisableClaude => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = crate::settings::telemetry_disable_claude();
+                self.worker.send(Cmd::SetTelemetryDisableClaude(!on));
+            }
             Row::Report => self.save_report(),
         }
     }
@@ -879,6 +887,7 @@ impl App {
             }
             #[cfg(not(target_os = "macos"))]
             rows.push(Row::PaidDirectBypassText);
+            rows.push(Row::TelemetryDisableClaude);
         }
         if crate::gui::report::ENABLED {
             rows.push(Row::Report);
@@ -941,6 +950,9 @@ impl App {
             }
             Row::PaidDirectBypassText => {
                 "Enter — задать IP, CIDR или домены (можно с :порт), которые прокси PAID пропускает напрямую.".into()
+            }
+            Row::TelemetryDisableClaude => {
+                "Claude Code и Desktop: безопасное отключение отчётов об ошибках/опросов, хостов телеметрии в PAID, сброс счётчиков/некритичных ID, затирание и блокировка ~/.claude/telemetry. Без гарантий полноты и эффективности — поведение сторонних приложений может меняться.".into()
             }
             Row::Report => {
                 "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом для группы.".into()
@@ -1169,6 +1181,20 @@ impl App {
                     Span::raw("      Исключения PAID: "),
                     Span::styled(shown, Style::new().fg(Color::Gray)),
                 ]))
+            }
+            Row::TelemetryDisableClaude => {
+                let state = if crate::settings::telemetry_disable_claude() {
+                    State::On
+                } else {
+                    State::Off
+                };
+                switch_line(
+                    "      ",
+                    "Отключить телеметрию: Claude (Code и Desktop)",
+                    &state,
+                    busy,
+                    width,
+                )
             }
             Row::Report => ListItem::new(Line::from(vec![
                 Span::styled("⎘ ", Style::new().fg(Color::Cyan)),
