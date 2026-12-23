@@ -1275,6 +1275,37 @@ def macho_is_signed(path):
     return all(results)
 
 
+MACOS_ICON_CANVAS = 1024
+# Apple's macOS app-icon grid: the mark sits in an 824 pt rounded square
+# centred on a 1024 pt canvas. Artwork that fills the canvas looks oversized
+# next to system icons in the Dock and Finder.
+MACOS_ICON_BOX = 824
+
+
+def normalize_macos_icon(rgba):
+    """Fit the mark into Apple's 824 pt macOS icon grid, centred on 1024 pt."""
+    from PIL import Image
+    alpha = rgba.getchannel("A").point(lambda a: 255 if a > 8 else 0)
+    bbox = alpha.getbbox()
+    if not bbox:
+        return rgba
+    content = rgba.crop(bbox)
+    scale = MACOS_ICON_BOX / max(content.width, content.height)
+    size = (
+        max(1, round(content.width * scale)),
+        max(1, round(content.height * scale)),
+    )
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    content = content.resize(size, resample)
+    canvas = Image.new("RGBA", (MACOS_ICON_CANVAS, MACOS_ICON_CANVAS), (0, 0, 0, 0))
+    offset = (
+        (MACOS_ICON_CANVAS - size[0]) // 2,
+        (MACOS_ICON_CANVAS - size[1]) // 2,
+    )
+    canvas.alpha_composite(content, offset)
+    return canvas
+
+
 def write_macos_icns(ico_path, icns_path):
     """Best-effort converts `assets/icon_macos.png` (or `ico_path`) to a Retina Apple ICNS."""
     import io
@@ -1297,7 +1328,7 @@ def write_macos_icns(ico_path, icns_path):
                 if area > best_area:
                     best, best_area = i, area
             img.seek(best)
-        rgba = img.convert("RGBA")
+        rgba = normalize_macos_icon(img.convert("RGBA"))
         resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
         chunks = bytearray()
         for tag, size in (
@@ -1307,6 +1338,8 @@ def write_macos_icns(ico_path, icns_path):
             (b"ic07", 128),
             (b"ic12", 64),
             (b"ic11", 32),
+            (b"icp5", 32),
+            (b"icp4", 16),
         ):
             if size > rgba.width:
                 continue
