@@ -60,7 +60,10 @@ const ROUTE_DIR_DEFAULT_TTL: Duration = Duration::from_secs(60);
 const ROUTE_DIR_FAIL_BACKOFF: Duration = Duration::from_secs(30);
 const ROUTE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const ROUTER_GRACE: Duration = Duration::from_millis(400);
-const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(120);
+const DIRECT_RECHECK_STEPS: [u64; 5] = [90, 150, 240, 360, 480];
+const DIRECT_PROBE_BG_STAGGER: Duration = Duration::from_millis(40);
+const ROUTER_TOP_NODES: usize = 8;
+const BG_DIRECT_ALT_PORTS: usize = 8;
 const RELAY_FALLBACK_DELAY: Duration = Duration::from_millis(450);
 #[cfg(test)]
 const ISP_DIRECT_FAIL_LIMIT: usize = 2;
@@ -1280,6 +1283,8 @@ struct RouteState {
     pinned_via_relay: bool,
     pinned_relay: Option<String>,
     direct_recheck_at: Option<Instant>,
+    direct_probe_failures: u32,
+    route_epoch: u64,
     cached_nodes: Vec<String>,
     cached_node_ports: HashMap<String, Vec<u16>>,
     cached_relays: Vec<String>,
@@ -1287,6 +1292,29 @@ struct RouteState {
     cooldowns: HashMap<String, Instant>,
     system_fallback_until: Option<Instant>,
     system_fallback_isp: u32,
+}
+
+fn random_unit_f64() -> f64 {
+    let mut b = [0u8; 8];
+    match rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut b)
+    {
+        Ok(()) => (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64,
+        Err(_) => 0.5,
+    }
+}
+
+fn next_direct_recheck_delay(failures: u32, r: f64) -> Duration {
+    let idx = (failures as usize).min(DIRECT_RECHECK_STEPS.len() - 1);
+    let base = DIRECT_RECHECK_STEPS[idx] as f64;
+    let factor = 0.75 + 0.5 * r.clamp(0.0, 1.0);
+    Duration::from_millis((base * 1000.0 * factor) as u64)
+}
+
+fn jitter_range_secs(min_s: u64, max_s: u64, r: f64) -> Duration {
+    let span = max_s.saturating_sub(min_s) as f64;
+    Duration::from_millis((min_s as f64 * 1000.0 + span * 1000.0 * r.clamp(0.0, 1.0)) as u64)
 }
 
 fn is_valid_relay_host(raw: &str) -> bool {
@@ -1440,6 +1468,8 @@ fn route_state() -> &'static Mutex<RouteState> {
             pinned_via_relay: false,
             pinned_relay: None,
             direct_recheck_at: None,
+            direct_probe_failures: 0,
+            route_epoch: 0,
             cached_nodes: cached_dir.nodes,
             cached_node_ports: cached_dir.node_ports,
             cached_relays: cached_dir.relays,
@@ -1455,6 +1485,11 @@ pub(crate) fn clear_system_fallback_latch() {
     if let Ok(mut state) = route_state().lock() {
         state.system_fallback_until = None;
         state.system_fallback_isp = 0;
+        state.direct_probe_failures = 0;
+        if state.pinned_via_relay {
+            state.direct_recheck_at =
+                Some(Instant::now() + jitter_range_secs(5, 15, random_unit_f64()));
+        }
     }
 }
 
@@ -2276,10 +2311,18 @@ fn apply_discovered_directory(
                 state.pinned_via_relay = false;
                 state.pinned_relay = None;
                 state.direct_recheck_at = None;
+                state.direct_probe_failures = 0;
+                state.route_epoch = state.route_epoch.wrapping_add(1);
             }
         }
     }
     if !merged_nodes.is_empty() {
+        let saw_new_node = merged_nodes.iter().any(|h| !prev_dir.nodes.contains(h));
+        if state.pinned_via_relay && saw_new_node {
+            state.direct_probe_failures = 0;
+            let soon = now + jitter_range_secs(10, 30, random_unit_f64());
+            state.direct_recheck_at = Some(state.direct_recheck_at.map_or(soon, |prev| prev.min(soon)));
+        }
         state.cached_nodes = merged_nodes;
         state.cache_expires_at = Some(now + ttl.unwrap_or(ROUTE_DIR_DEFAULT_TTL));
     }
@@ -2451,7 +2494,58 @@ impl Drop for DirectProbeGuard {
     }
 }
 
-fn apply_direct_recovery_in(state: &mut RouteState, host: &str, port: u16) -> bool {
+fn build_bg_direct_recovery_hops(
+    state: &RouteState,
+    now: Instant,
+    shuffle_r: impl Fn() -> f64,
+) -> Vec<RouteHop> {
+    let mut eligible: Vec<String> = state
+        .cached_nodes
+        .iter()
+        .filter(|host| {
+            is_valid_gateway_host(host)
+                && !state.cooldowns.get(*host).is_some_and(|&until| now < until)
+        })
+        .cloned()
+        .collect();
+    if eligible.len() > ROUTER_TOP_NODES {
+        let tail = &mut eligible[ROUTER_TOP_NODES..];
+        for i in (1..tail.len()).rev() {
+            let j = ((shuffle_r().clamp(0.0, 0.999_999) * (i + 1) as f64) as usize).min(i);
+            tail.swap(i, j);
+        }
+    }
+    let chosen: Vec<String> = eligible.into_iter().take(MAX_RACE_DIRECT_NODES).collect();
+    let ports_for = |host: &str| -> [u16; 2] {
+        let preferred = state
+            .cached_node_ports
+            .get(host)
+            .and_then(|list| list.first().copied())
+            .filter(|p| PORTS.contains(p))
+            .unwrap_or(PORTS[0]);
+        let alternate = if preferred == PORTS[0] {
+            PORTS[1]
+        } else {
+            PORTS[0]
+        };
+        [preferred, alternate]
+    };
+    let mut hops = Vec::with_capacity(chosen.len() + BG_DIRECT_ALT_PORTS);
+    for host in &chosen {
+        hops.push(RouteHop::direct(host, ports_for(host)[0]));
+    }
+    for host in chosen.iter().take(BG_DIRECT_ALT_PORTS) {
+        hops.push(RouteHop::direct(host, ports_for(host)[1]));
+    }
+    hops
+}
+
+fn apply_direct_recovery_in(
+    state: &mut RouteState,
+    host: &str,
+    port: u16,
+    clear_isp_fallback: bool,
+) -> bool {
     if !state.pinned_via_relay || !is_valid_gateway_host(host) || !PORTS.contains(&port) {
         return false;
     }
@@ -2460,15 +2554,21 @@ fn apply_direct_recovery_in(state: &mut RouteState, host: &str, port: u16) -> bo
     state.pinned_via_relay = false;
     state.pinned_relay = None;
     state.direct_recheck_at = None;
+    state.direct_probe_failures = 0;
+    state.route_epoch = state.route_epoch.wrapping_add(1);
     state.cooldowns.remove(host);
+    if clear_isp_fallback {
+        state.system_fallback_until = None;
+        state.system_fallback_isp = 0;
+    }
     true
 }
 
-fn apply_direct_recovery(host: &str, port: u16) {
+fn apply_direct_recovery(host: &str, port: u16, clear_isp_fallback: bool) {
     let promoted = route_state()
         .lock()
         .ok()
-        .is_some_and(|mut state| apply_direct_recovery_in(&mut state, host, port));
+        .is_some_and(|mut state| apply_direct_recovery_in(&mut state, host, port, clear_isp_fallback));
     if promoted {
         if !cfg!(test) {
             let _ = save_pinned_route_to(&pinned_route_path(), host, Some(port));
@@ -2479,12 +2579,63 @@ fn apply_direct_recovery(host: &str, port: u16) {
     }
 }
 
+fn record_direct_probe_failure_in(state: &mut RouteState, now: Instant, jitter: f64) {
+    if !state.pinned_via_relay {
+        return;
+    }
+    state.direct_probe_failures = state.direct_probe_failures.saturating_add(1);
+    state.direct_recheck_at =
+        Some(now + next_direct_recheck_delay(state.direct_probe_failures, jitter));
+}
+
+fn record_direct_probe_failure() {
+    if let Ok(mut state) = route_state().lock() {
+        record_direct_probe_failure_in(&mut state, Instant::now(), random_unit_f64());
+    }
+}
+
+fn take_due_bg_direct_hops(state: &mut RouteState, now: Instant) -> Option<Vec<RouteHop>> {
+    if !state.pinned_via_relay || !state.direct_recheck_at.is_some_and(|at| now >= at) {
+        return None;
+    }
+    // Push deadline forward optimistically while the probe is in flight.
+    state.direct_recheck_at =
+        Some(now + next_direct_recheck_delay(state.direct_probe_failures, random_unit_f64()));
+    let hops = build_bg_direct_recovery_hops(state, now, random_unit_f64);
+    (!hops.is_empty()).then_some(hops)
+}
+
+fn spawn_direct_recovery_probe(hops: Vec<RouteHop>) {
+    if !cfg!(test)
+        && DIRECT_PROBE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        std::thread::spawn(move || probe_direct_recovery_bg(hops));
+    }
+}
+
+pub(crate) fn maybe_probe_direct_recovery() {
+    let hops = route_state()
+        .lock()
+        .ok()
+        .and_then(|mut state| take_due_bg_direct_hops(&mut state, Instant::now()));
+    if let Some(hops) = hops {
+        spawn_direct_recovery_probe(hops);
+    }
+}
+
 fn probe_direct_recovery_bg(direct_hops: Vec<RouteHop>) {
     let _guard = DirectProbeGuard;
     if direct_hops.is_empty() {
         return;
     }
-    let if_index = match active_paid_connect_plan() {
+    // Ignore the 90s system-fallback latch here so recovery also checks whether
+    // the physical ISP link reaches EU directly again.
+    let probe_if = match choose_paid_connect_plan(
+        crate::settings::paid_system_route(),
+        crate::dns_forwarder::cached_egress(),
+    ) {
         PaidConnectPlan::SystemOnly => 0,
         PaidConnectPlan::PinnedThenSystem(isp) => isp,
     };
@@ -2500,14 +2651,14 @@ fn probe_direct_recovery_bg(direct_hops: Vec<RouteHop>) {
             let worker_tx = tx.clone();
             let worker_cancel = Arc::clone(&spawner_cancel);
             std::thread::spawn(move || {
-                let res = connect_tls_hop(&hop, if_index, &worker_cancel).map(|conn| {
+                let res = connect_tls_hop(&hop, probe_if, &worker_cancel).map(|conn| {
                     drop(conn);
                     (hop.tls_sni, hop.port)
                 });
                 let _ = worker_tx.send(res);
             });
             if pos + 1 < total {
-                std::thread::sleep(RACE_BACKUP_STAGGER);
+                std::thread::sleep(DIRECT_PROBE_BG_STAGGER);
             }
         }
         drop(tx);
@@ -2516,14 +2667,15 @@ fn probe_direct_recovery_bg(direct_hops: Vec<RouteHop>) {
         if let Ok((host, port)) = res {
             cancelled.store(true, Ordering::Release);
             while rx.try_recv().is_ok() {}
-            apply_direct_recovery(&host, port);
+            apply_direct_recovery(&host, port, probe_if != 0);
             return;
         }
     }
     cancelled.store(true, Ordering::Release);
+    record_direct_probe_failure();
 }
 
-fn current_route_plan() -> Vec<RouteHop> {
+fn current_route_plan() -> (Vec<RouteHop>, u64) {
     warm_routes();
     let cold = route_state()
         .lock()
@@ -2533,9 +2685,9 @@ fn current_route_plan() -> Vec<RouteHop> {
         // First ever run with no persisted directory or pin: wait briefly for initial discovery.
         wait_for_cold_discovery(ROUTE_DISCOVERY_TIMEOUT);
     }
-    let (plan, bg_direct_hops) = {
+    let (plan, epoch, bg_direct_hops) = {
         let Ok(mut state) = route_state().lock() else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         let now = Instant::now();
         state.cooldowns.retain(|_, until| *until > now);
@@ -2547,27 +2699,7 @@ fn current_route_plan() -> Vec<RouteHop> {
             .map(str::to_owned);
         let pinned_port = pinned_active.as_ref().and(state.pinned_port);
         let pinned_via_relay = pinned_active.is_some() && state.pinned_via_relay;
-        let bg_direct_hops = if pinned_via_relay
-            && state.direct_recheck_at.is_some_and(|at| now >= at)
-        {
-            state.direct_recheck_at = Some(now + DIRECT_RECHECK_INTERVAL);
-            let mut hops = Vec::new();
-            for host in ordered_nodes.iter().take(MAX_RACE_DIRECT_NODES) {
-                if !is_valid_gateway_host(host) {
-                    continue;
-                }
-                let port = state
-                    .cached_node_ports
-                    .get(host)
-                    .and_then(|list| list.first().copied())
-                    .filter(|p| PORTS.contains(p))
-                    .unwrap_or(PORTS[0]);
-                hops.push(RouteHop::direct(host, port));
-            }
-            (!hops.is_empty()).then_some(hops)
-        } else {
-            None
-        };
+        let bg_direct_hops = take_due_bg_direct_hops(&mut state, now);
         let mut relays = state.cached_relays.clone();
         if let Some(ref pref) = state.pinned_relay {
             if let Some(pos) = relays.iter().position(|r| r == pref) {
@@ -2587,18 +2719,12 @@ fn current_route_plan() -> Vec<RouteHop> {
             &state.cached_node_ports,
             &relays,
         );
-        (plan, bg_direct_hops)
+        (plan, state.route_epoch, bg_direct_hops)
     };
     if let Some(hops) = bg_direct_hops {
-        if !cfg!(test)
-            && DIRECT_PROBE_IN_FLIGHT
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            std::thread::spawn(move || probe_direct_recovery_bg(hops));
-        }
+        spawn_direct_recovery_probe(hops);
     }
-    plan
+    (plan, epoch)
 }
 
 const NODE_COOLDOWN: Duration = Duration::from_secs(90);
@@ -2643,7 +2769,8 @@ pub(crate) fn diagnostic_gateway_hosts(dns_only: bool) -> Option<Vec<String>> {
         return fetch_routes_from_dns().map(|(hosts, _)| hosts);
     }
     let mut hosts = Vec::new();
-    for hop in current_route_plan() {
+    let (plan, _) = current_route_plan();
+    for hop in plan {
         if !hop.via_relay && !hosts.contains(&hop.connect_host) {
             hosts.push(hop.connect_host);
         }
@@ -2651,7 +2778,18 @@ pub(crate) fn diagnostic_gateway_hosts(dns_only: bool) -> Option<Vec<String>> {
     Some(hosts)
 }
 
-fn record_route_success_in(state: &mut RouteState, hop: &RouteHop, now: Instant) -> bool {
+fn record_route_success_in_with_epoch(
+    state: &mut RouteState,
+    hop: &RouteHop,
+    now: Instant,
+    plan_epoch: u64,
+    jitter: f64,
+) -> bool {
+    // Do not let an in-flight relay response clobber a newer background direct EU recovery.
+    if hop.via_relay && !state.pinned_via_relay && state.route_epoch != plan_epoch {
+        state.cooldowns.remove(&hop.tls_sni);
+        return false;
+    }
     let next_port = (!hop.via_relay).then_some(hop.port);
     let changed =
         state.pinned.as_deref() != Some(hop.tls_sni.as_str()) || state.pinned_port != next_port;
@@ -2663,21 +2801,34 @@ fn record_route_success_in(state: &mut RouteState, hop: &RouteHop, now: Instant)
         state.pinned_relay = Some(hop.connect_host.clone());
         // Preserve the existing direct-recheck deadline so continuous relay traffic never traps us on a relay.
         if state.direct_recheck_at.is_none() {
-            state.direct_recheck_at = Some(now + DIRECT_RECHECK_INTERVAL);
+            state.direct_recheck_at =
+                Some(now + next_direct_recheck_delay(state.direct_probe_failures, jitter));
         }
     } else {
         state.pinned_relay = None;
         state.direct_recheck_at = None;
+        state.direct_probe_failures = 0;
     }
     changed
 }
 
-fn record_route_success(hop: &RouteHop) {
+#[cfg(test)]
+fn record_route_success_in(state: &mut RouteState, hop: &RouteHop, now: Instant) -> bool {
+    let epoch = state.route_epoch;
+    record_route_success_in_with_epoch(state, hop, now, epoch, 0.5)
+}
+
+fn record_route_success_with_epoch(hop: &RouteHop, plan_epoch: u64) {
     let next_port = (!hop.via_relay).then_some(hop.port);
-    let persist = route_state()
-        .lock()
-        .ok()
-        .is_some_and(|mut state| record_route_success_in(&mut state, hop, Instant::now()));
+    let persist = route_state().lock().ok().is_some_and(|mut state| {
+        record_route_success_in_with_epoch(
+            &mut state,
+            hop,
+            Instant::now(),
+            plan_epoch,
+            random_unit_f64(),
+        )
+    });
     if persist && !cfg!(test) {
         let _ = save_pinned_route_to(&pinned_route_path(), &hop.tls_sni, next_port);
     }
@@ -2817,7 +2968,19 @@ fn apply_gateway_failure(degraded_hosts: &[String]) {
     clear_system_fallback_latch();
 }
 
+#[cfg(test)]
 fn apply_gateway_outcome(plan: &[RouteHop], idx: usize, status: u16, degraded_hosts: &[String]) {
+    let epoch = route_state().lock().map(|s| s.route_epoch).unwrap_or(0);
+    apply_gateway_outcome_with_epoch(plan, idx, status, degraded_hosts, epoch);
+}
+
+fn apply_gateway_outcome_with_epoch(
+    plan: &[RouteHop],
+    idx: usize,
+    status: u16,
+    degraded_hosts: &[String],
+    plan_epoch: u64,
+) {
     let winner = &plan[idx];
     for host in degraded_hosts {
         if host != &winner.tls_sni {
@@ -2825,7 +2988,7 @@ fn apply_gateway_outcome(plan: &[RouteHop], idx: usize, status: u16, degraded_ho
         }
     }
     if status == 200 {
-        record_route_success(winner);
+        record_route_success_with_epoch(winner, plan_epoch);
     } else if matches!(status, 429 | 502) {
         note_route_cooldown(&winner.tls_sni);
     }
@@ -3170,7 +3333,7 @@ where
     let cancelled = Arc::new(AtomicBool::new(false));
     let direct_total = candidates.iter().filter(|&&i| !hops[i].via_relay).count();
     let direct_failed = Arc::new(AtomicUsize::new(0));
-    let delay_relays = !hops[primary_idx].via_relay && !relay_delay.is_zero() && direct_total > 0;
+    let delay_relays = !relay_delay.is_zero() && direct_total > 0;
 
     let primary_hop = hops[primary_idx].clone();
     let primary_connect = Arc::clone(&connect_fn);
@@ -3510,7 +3673,7 @@ fn request_at_if(
 }
 
 fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
-    let plan = current_route_plan();
+    let (plan, plan_epoch) = current_route_plan();
     let connect_fn = Arc::new(
         |hop: &RouteHop, if_index: u32, cancelled: Arc<AtomicBool>| {
             connect_tls_hop(hop, if_index, &cancelled)
@@ -3544,7 +3707,7 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
         }
         (idx, reply, degraded_hosts)
     };
-    apply_gateway_outcome(&plan, idx, reply.status, &degraded_hosts);
+    apply_gateway_outcome_with_epoch(&plan, idx, reply.status, &degraded_hosts, plan_epoch);
     Ok(reply)
 }
 
@@ -5951,6 +6114,8 @@ mod tests {
             pinned_via_relay: false,
             pinned_relay: None,
             direct_recheck_at: None,
+            direct_probe_failures: 0,
+            route_epoch: 0,
             cached_nodes: vec!["eu1-aiu.nova-app.eu".to_string()],
             cached_node_ports: HashMap::new(),
             cached_relays: Vec::new(),
@@ -6159,6 +6324,8 @@ mod tests {
             pinned_via_relay: false,
             pinned_relay: None,
             direct_recheck_at: None,
+            direct_probe_failures: 0,
+            route_epoch: 0,
             cached_nodes: Vec::new(),
             cached_node_ports: HashMap::new(),
             cached_relays: Vec::new(),
@@ -6189,24 +6356,163 @@ mod tests {
     #[test]
     fn direct_recovery_promotes_eu_host_only_when_pinned_via_relay() {
         let mut state = empty_route_state();
-        assert!(!apply_direct_recovery_in(&mut state, "eu6-aiu.nova-app.eu", 443));
+        assert!(!apply_direct_recovery_in(&mut state, "eu6-aiu.nova-app.eu", 443, false));
 
         state.pinned = Some("eu4-aiu.nova-app.eu".into());
         state.pinned_via_relay = true;
         state.pinned_relay = Some("ru1.relay-aiu.nova-app.eu".into());
         state.direct_recheck_at = Some(Instant::now() + Duration::from_secs(10));
+        state.direct_probe_failures = 3;
+        state.system_fallback_isp = 7;
+        state.system_fallback_until = Some(Instant::now() + Duration::from_secs(60));
         state
             .cooldowns
             .insert("eu6-aiu.nova-app.eu".into(), Instant::now() + Duration::from_secs(60));
 
-        assert!(!apply_direct_recovery_in(&mut state, "ru1.relay-aiu.nova-app.eu", 443));
-        assert!(apply_direct_recovery_in(&mut state, "eu6-aiu.nova-app.eu", 8443));
+        assert!(!apply_direct_recovery_in(&mut state, "ru1.relay-aiu.nova-app.eu", 443, true));
+        assert!(apply_direct_recovery_in(&mut state, "eu6-aiu.nova-app.eu", 8443, true));
         assert_eq!(state.pinned.as_deref(), Some("eu6-aiu.nova-app.eu"));
         assert_eq!(state.pinned_port, Some(8443));
         assert!(!state.pinned_via_relay);
         assert!(state.pinned_relay.is_none());
         assert!(state.direct_recheck_at.is_none());
+        assert_eq!(state.direct_probe_failures, 0);
+        assert_eq!(state.route_epoch, 1);
+        assert!(state.system_fallback_until.is_none());
+        assert_eq!(state.system_fallback_isp, 0);
         assert!(!state.cooldowns.contains_key("eu6-aiu.nova-app.eu"));
+    }
+
+    #[test]
+    fn in_flight_relay_success_does_not_overwrite_fresh_direct_recovery() {
+        let mut state = empty_route_state();
+        let t0 = Instant::now();
+        let relay = RouteHop::relay_via("ru2.relay-aiu.nova-app.eu", "eu4-aiu.nova-app.eu", 443);
+        let plan_epoch = state.route_epoch;
+        assert!(record_route_success_in_with_epoch(&mut state, &relay, t0, plan_epoch, 0.5));
+        assert!(state.pinned_via_relay);
+
+        // Background recovery promotes direct EU while the relay request was still in flight.
+        assert!(apply_direct_recovery_in(&mut state, "eu16-aiu.nova-app.eu", 8443, false));
+        assert_eq!(state.route_epoch, plan_epoch + 1);
+
+        // Stale in-flight relay success completes later: must NOT revert pin to relay.
+        assert!(!record_route_success_in_with_epoch(
+            &mut state,
+            &relay,
+            t0 + Duration::from_secs(2),
+            plan_epoch,
+            0.5
+        ));
+        assert_eq!(state.pinned.as_deref(), Some("eu16-aiu.nova-app.eu"));
+        assert_eq!(state.pinned_port, Some(8443));
+        assert!(!state.pinned_via_relay);
+        assert!(state.pinned_relay.is_none());
+    }
+
+    #[test]
+    fn bg_direct_recovery_skips_cooled_down_nodes_and_includes_alt_ports() {
+        let mut state = empty_route_state();
+        let now = Instant::now();
+        state.cached_nodes = vec![
+            "eu1-aiu.nova-app.eu".into(),
+            "eu2-aiu.nova-app.eu".into(),
+            "eu3-aiu.nova-app.eu".into(),
+        ];
+        state
+            .cached_node_ports
+            .insert("eu2-aiu.nova-app.eu".into(), vec![8443, 443]);
+        // eu1 is shedding / cooled down and must never reclaim the pin via a bare TLS check.
+        state
+            .cooldowns
+            .insert("eu1-aiu.nova-app.eu".into(), now + Duration::from_secs(60));
+
+        let hops = build_bg_direct_recovery_hops(&state, now, || 0.5);
+        assert!(hops.iter().all(|h| !h.via_relay));
+        assert!(hops.iter().all(|h| h.tls_sni != "eu1-aiu.nova-app.eu"));
+        assert!(hops.iter().any(|h| h.tls_sni == "eu2-aiu.nova-app.eu" && h.port == 8443));
+        assert!(hops.iter().any(|h| h.tls_sni == "eu2-aiu.nova-app.eu" && h.port == 443));
+        assert!(hops.iter().any(|h| h.tls_sni == "eu3-aiu.nova-app.eu" && h.port == 443));
+        assert!(hops.iter().any(|h| h.tls_sni == "eu3-aiu.nova-app.eu" && h.port == 8443));
+    }
+
+    #[test]
+    fn direct_recheck_backoff_grows_with_jitter_and_resets_on_recovery() {
+        assert_eq!(next_direct_recheck_delay(0, 0.5), Duration::from_secs(90));
+        assert_eq!(next_direct_recheck_delay(0, 0.0), Duration::from_millis(67_500));
+        assert_eq!(next_direct_recheck_delay(0, 1.0), Duration::from_millis(112_500));
+        assert_eq!(next_direct_recheck_delay(1, 0.5), Duration::from_secs(150));
+        assert_eq!(next_direct_recheck_delay(99, 0.5), Duration::from_secs(480));
+
+        let mut state = empty_route_state();
+        state.pinned = Some("eu4-aiu.nova-app.eu".into());
+        state.pinned_via_relay = true;
+        let t0 = Instant::now();
+        record_direct_probe_failure_in(&mut state, t0, 0.5);
+        assert_eq!(state.direct_probe_failures, 1);
+        assert_eq!(state.direct_recheck_at, Some(t0 + Duration::from_secs(150)));
+        assert!(apply_direct_recovery_in(&mut state, "eu6-aiu.nova-app.eu", 443, false));
+        assert_eq!(state.direct_probe_failures, 0);
+        assert!(state.direct_recheck_at.is_none());
+    }
+
+    #[test]
+    fn race_prefers_direct_eu_when_pinned_relay_fails() {
+        let hops = vec![
+            RouteHop::relay_via("ru1.relay-aiu.nova-app.eu", "eu4-aiu.nova-app.eu", 443),
+            RouteHop::direct("eu6-aiu.nova-app.eu", 443),
+            RouteHop::relay_via("ru2.relay-aiu.nova-app.eu", "eu7-aiu.nova-app.eu", 443),
+        ];
+        let (idx, status, _) = race_gateway_pass_with_relay_delay(
+            &hops,
+            0,
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(250),
+            Arc::new(|hop: &RouteHop, _, _| {
+                if hop.via_relay && hop.connect_host == "ru1.relay-aiu.nova-app.eu" {
+                    Err(io::Error::new(io::ErrorKind::ConnectionReset, "primary relay down"))
+                } else if hop.via_relay {
+                    Ok(())
+                } else {
+                    std::thread::sleep(Duration::from_millis(80));
+                    Ok(())
+                }
+            }),
+            |_, _, _| Ok(200u16),
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(idx, 1, "must prefer reachable direct EU over backup relay when pinned relay fails");
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn newly_discovered_eu_node_expedites_direct_recheck_when_pinned_via_relay() {
+        let mut state = empty_route_state();
+        let now = Instant::now();
+        state.pinned = Some("eu4-aiu.nova-app.eu".into());
+        state.pinned_via_relay = true;
+        state.cached_nodes = vec!["eu4-aiu.nova-app.eu".into()];
+        state.direct_probe_failures = 4;
+        state.direct_recheck_at = Some(now + Duration::from_secs(400));
+
+        let parsed = ParsedRoutes {
+            nodes: vec!["eu4-aiu.nova-app.eu".into(), "eu16-aiu.nova-app.eu".into()],
+            node_ports: HashMap::new(),
+            relays: vec!["ru1.relay-aiu.nova-app.eu".into()],
+            ttl: Duration::from_secs(60),
+        };
+        let saved = apply_discovered_directory(&mut state, Some(parsed), None, None, now);
+        assert!(saved.is_some());
+        assert_eq!(state.direct_probe_failures, 0);
+        let recheck = state.direct_recheck_at.expect("must keep recheck scheduled");
+        assert!(
+            recheck <= now + Duration::from_secs(31),
+            "expected expedited recheck within 30s, got {:?}",
+            recheck.duration_since(now)
+        );
     }
 
     #[test]

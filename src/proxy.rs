@@ -2029,16 +2029,22 @@ fn serve_free_connect(mut client: TcpStream, host: &str, port: u16) {
         && free_gemini_active()
         && (is_google_domain(host) || is_gemini_web_host(host))
         && is_gemini_desktop_client(&client)
-        && crate::group::get_active_key().is_some()
     {
-        // Keep the Google page, sign-in and assets on the same egress.
-        if let Err(mut client) = crate::group::tunnel(client, host, true) {
-            crate::dns_forwarder::log_proxy(&format!(
-                "Gemini FREE: маршрут группы недоступен для {host}"
-            ));
-            client.write_all(RESP_BAD_GATEWAY).ok();
+        // Respect D50: Own proxy always outranks Group when configured and usable.
+        client = match try_own_proxy(client, host, port) {
+            Ok(()) => return,
+            Err(returned) => returned,
+        };
+        if crate::group::get_active_key().is_some() && !crate::group::key_rejected() {
+            // Keep the Google page, sign-in and assets on the same egress.
+            if let Err(mut client) = crate::group::tunnel(client, host, true) {
+                crate::dns_forwarder::log_proxy(&format!(
+                    "Gemini FREE: маршрут группы недоступен для {host}"
+                ));
+                client.write_all(RESP_BAD_GATEWAY).ok();
+            }
+            return;
         }
-        return;
     }
 
     if port == 443 && is_antigravity_support_host(host) {

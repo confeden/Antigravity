@@ -209,7 +209,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 92 = Unwrap Homebrew antigravity-cli exec wrappers, allow concurrent Linux PAID agy, and clear startup autopatch busy state.
 /// 93 = Seamless PAID direct-EU preference (relay fallback grace window + background direct recovery without dropping active tunnels).
 /// 94 = Shorten PAID system-fallback latch to 90s and clear stale pre-recovery VPN sockets in relay_traffic once physical traffic resumes.
-pub const RELAY_VERSION: u32 = 94;
+/// 95 = FREE mode fixes (EU Gemini failover, cold-start pool discovery, ISP pinning, PumpEnd::Upstream) and gradual jittered PAID relay-to-EU recovery.
+pub const RELAY_VERSION: u32 = 95;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -639,9 +640,17 @@ fn free_checks_paused_for(
     !free_bypass_wanted
 }
 
+/// How often the group route is re-checked while benched, so a transient
+/// outage lifts inside a minute instead of waiting for the 10-minute clock.
+const GROUP_BENCH_PROBE_EVERY: Duration = Duration::from_secs(60);
+
 pub(crate) fn free_checks_paused() -> bool {
     use crate::paid::PaidApp;
     if log_dir().join("free-gemini-enabled").is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    if crate::browser_web::mode() == crate::browser_web::Mode::Free {
         return false;
     }
     let active_paid = crate::paid::active_apps();
@@ -672,6 +681,7 @@ pub(crate) fn free_checks_paused() -> bool {
 fn warm_forever() {
     let mut since_upstream = PROBE_HEALTHY_EVERY;
     let mut since_exits = PROBE_HEALTHY_EVERY;
+    let mut since_group_recovery = GROUP_BENCH_PROBE_EVERY;
     let mut since_direct = PROBE_HEALTHY_EVERY;
     let mut since_vpn = VPN_CHECK_EVERY;
     let mut since_exit_check = Duration::ZERO;
@@ -810,10 +820,17 @@ fn warm_forever() {
         if free_paused {
             since_upstream = PROBE_HEALTHY_EVERY;
             since_exits = PROBE_HEALTHY_EVERY;
+            since_group_recovery = GROUP_BENCH_PROBE_EVERY;
             since_direct = PROBE_HEALTHY_EVERY;
+            if crate::paid::enabled() {
+                crate::paid::maybe_probe_direct_recovery();
+            }
             thread::sleep(WARM_EVERY);
             since_vpn += WARM_EVERY;
             continue;
+        }
+        if crate::paid::enabled() {
+            crate::paid::maybe_probe_direct_recovery();
         }
         // The client logs are watched on a thread of their own every two
         // seconds (`watch_client_logs`), not here: a refusal costs the user
@@ -859,6 +876,12 @@ fn warm_forever() {
             proxy::probe_exits();
             crate::group::probe_health();
             since_exits = Duration::ZERO;
+            since_group_recovery = Duration::ZERO;
+        } else if crate::group::needs_initial_poll()
+            || (crate::group::is_benched() && since_group_recovery >= GROUP_BENCH_PROBE_EVERY)
+        {
+            crate::group::probe_health();
+            since_group_recovery = Duration::ZERO;
         }
         // The direct route is timed on the same clock as the others, so the
         // route table compares like with like. Not more often while penalised:
@@ -871,6 +894,7 @@ fn warm_forever() {
         thread::sleep(WARM_EVERY);
         since_upstream += WARM_EVERY;
         since_exits += WARM_EVERY;
+        since_group_recovery += WARM_EVERY;
         since_direct += WARM_EVERY;
         since_vpn += WARM_EVERY;
         since_exit_check += WARM_EVERY;

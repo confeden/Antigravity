@@ -703,9 +703,20 @@ fn run_worker(
             }
             Cmd::Set(cap, on) => {
                 ctx.busy(Some(cap.title()));
+                let relay_before = ctx.dns_probe.1;
+                let lp_before = ctx.settings.local_proxy;
                 apply(&mut ctx, cap, on);
                 ctx.settings.save();
-                push_status(&mut ctx, scan_after(cap));
+                let scan = if cap == Cap::GroupProxy
+                    && (ctx.settings.local_proxy != lp_before
+                        || (!relay_before && on)
+                        || (!ctx.settings.dns && !on))
+                {
+                    Scan::System
+                } else {
+                    scan_after(cap)
+                };
+                push_status(&mut ctx, scan);
                 // Turning auto-patch on is asking for Antigravity to be patched;
                 // waiting for the watchdog's next poll would show the switch on
                 // and the install still grey.
@@ -799,9 +810,18 @@ fn run_worker(
             }
             Cmd::SetGroupKey { text, enable } => {
                 ctx.busy(Some("Проверка ключа"));
+                let relay_before = ctx.dns_probe.1;
+                let lp_before = ctx.settings.local_proxy;
                 let result = set_group_key(&mut ctx, &text, enable);
                 if result.is_ok() {
-                    push_status(&mut ctx, scan_after(Cap::GroupProxy));
+                    let scan = if ctx.settings.local_proxy != lp_before
+                        || (!relay_before && ctx.settings.group_proxy_wanted())
+                    {
+                        Scan::System
+                    } else {
+                        scan_after(Cap::GroupProxy)
+                    };
+                    push_status(&mut ctx, scan);
                 }
                 proxy_saved(&ctx, Cap::GroupProxy, result);
                 ctx.busy(None);
