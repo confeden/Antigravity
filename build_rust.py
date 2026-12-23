@@ -1276,14 +1276,14 @@ def macho_is_signed(path):
 
 
 MACOS_ICON_CANVAS = 1024
-# Apple's macOS app-icon grid: the mark sits in an 824 pt rounded square
+# Apple's macOS app-icon grid: the mark sits in an 856 pt rounded square
 # centred on a 1024 pt canvas. Artwork that fills the canvas looks oversized
 # next to system icons in the Dock and Finder.
-MACOS_ICON_BOX = 824
+MACOS_ICON_BOX = 856
 
 
 def normalize_macos_icon(rgba):
-    """Fit the mark into Apple's 824 pt macOS icon grid, centred on 1024 pt."""
+    """Fit the mark into Apple's 856 pt macOS icon grid, centred on 1024 pt."""
     from PIL import Image
     alpha = rgba.getchannel("A").point(lambda a: 255 if a > 8 else 0)
     bbox = alpha.getbbox()

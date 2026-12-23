@@ -18,6 +18,16 @@ const ICON_H: u32 = 64;
 const ICON_RGBA: &[u8] = include_bytes!("../../assets/icon_64.rgba");
 const ICON_DARK_RGBA: &[u8] = include_bytes!("../../assets/icon_64_dark.rgba");
 
+/// macOS Dock icon: eframe replaces `NSApp.applicationIconImage` with whatever
+/// runtime icon it is given, so the bundle's `.icns` alone is not enough. This
+/// layer comes from `assets/icon_macos.png` (856 pt content on 1024 pt) and is
+/// deliberately not the 64 px full-bleed window icon, which the Dock renders
+/// oversized next to system icons.
+#[cfg(target_os = "macos")]
+const MACOS_ICON_SIZE: u32 = 256;
+#[cfg(target_os = "macos")]
+const MACOS_ICON_RGBA: &[u8] = include_bytes!("../../assets/icon_macos_256.rgba");
+
 const PRODUCT_SIZE: usize = 48;
 
 pub(super) fn product_image(group: crate::paid::PaidGroup) -> egui::ColorImage {
@@ -65,10 +75,25 @@ pub fn window_icon_for_theme(dark: bool) -> Option<egui::IconData> {
     })
 }
 
+/// The macOS Dock icon, or `None` if the baked asset is the size it claims not
+/// to be.
+#[cfg(target_os = "macos")]
+pub fn macos_icon() -> Option<egui::IconData> {
+    if MACOS_ICON_RGBA.len() != (MACOS_ICON_SIZE * MACOS_ICON_SIZE * 4) as usize {
+        return None;
+    }
+    Some(egui::IconData {
+        rgba: MACOS_ICON_RGBA.to_vec(),
+        width: MACOS_ICON_SIZE,
+        height: MACOS_ICON_SIZE,
+    })
+}
+
 /// The window icon, or `None` if the baked asset is not the size it claims.
 ///
 /// Checked rather than trusted: a mismatched blob would have egui read past the
 /// end of it, and `panic = "abort"` turns that into a window that never opens.
+#[cfg(not(target_os = "macos"))]
 pub fn window_icon() -> Option<egui::IconData> {
     window_icon_for_theme(false)
 }
@@ -93,6 +118,16 @@ mod tests {
                 "the icon is entirely transparent (dark={dark})"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_icon_is_the_size_it_claims() {
+        let icon = macos_icon().expect("icon_macos_256.rgba must be 256x256 RGBA");
+        assert_eq!(icon.width, MACOS_ICON_SIZE);
+        assert_eq!(icon.height, MACOS_ICON_SIZE);
+        assert_eq!(icon.rgba.len(), (MACOS_ICON_SIZE * MACOS_ICON_SIZE * 4) as usize);
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] != 0));
     }
 
     #[test]
