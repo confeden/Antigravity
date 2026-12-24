@@ -210,7 +210,7 @@ pub const LISTEN_PORT: u16 = 53;
 /// 93 = Seamless PAID direct-EU preference (relay fallback grace window + background direct recovery without dropping active tunnels).
 /// 94 = Shorten PAID system-fallback latch to 90s and clear stale pre-recovery VPN sockets in relay_traffic once physical traffic resumes.
 /// 95 = FREE mode fixes (EU Gemini failover, cold-start pool discovery, ISP pinning, PumpEnd::Upstream) and gradual jittered PAID relay-to-EU recovery.
-/// 96 = Gate Claude & third-party telemetry hosts in paid::is_blocked_telemetry_host on settings::telemetry_disable_claude.
+/// 96 = Gate Claude & third-party telemetry hosts in paid::is_blocked_telemetry_host on settings::telemetry_disable_claude; hedge PAID DoH behind system DNS, throttle host-cache invalidation, and reap idle DoH/DoT pools.
 pub const RELAY_VERSION: u32 = 96;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
@@ -818,6 +818,8 @@ fn warm_forever() {
             since_direct = PROBE_HEALTHY_EVERY;
             log_proxy("сеть изменилась — что работает, выясняется заново");
         }
+        crate::doh::reap_idle();
+        crate::dot::reap_idle();
         if free_paused {
             since_upstream = PROBE_HEALTHY_EVERY;
             since_exits = PROBE_HEALTHY_EVERY;

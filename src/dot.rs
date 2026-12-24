@@ -76,6 +76,33 @@ fn dot_pool() -> &'static Mutex<HashMap<(String, IpAddr, u16), KeptDot>> {
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Closes idle DoT connections that have aged past `IDLE_LIMIT` or `MAX_REQUESTS`.
+pub fn reap_idle() {
+    let now = Instant::now();
+    let stale = {
+        let Ok(mut guard) = dot_pool().lock() else {
+            return;
+        };
+        let mut stale = Vec::new();
+        let expired_keys: Vec<(String, IpAddr, u16)> = guard
+            .iter()
+            .filter(|(_, k)| {
+                k.served >= MAX_REQUESTS || now.saturating_duration_since(k.last_used) >= IDLE_LIMIT
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired_keys {
+            if let Some(entry) = guard.remove(&k) {
+                stale.push(entry);
+            }
+        }
+        stale
+    };
+    for entry in stale {
+        entry.close();
+    }
+}
+
 fn take_dot(key: &(String, IpAddr, u16)) -> Option<KeptDot> {
     let now = Instant::now();
     let (found, stale) = {

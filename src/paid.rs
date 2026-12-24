@@ -1779,6 +1779,7 @@ enum HostCacheEntry {
     InFlight,
     Ready {
         ips: Vec<IpAddr>,
+        resolved_at: Instant,
         expires_at: Instant,
     },
 }
@@ -1804,6 +1805,8 @@ fn gateway_host_cache() -> &'static GatewayHostCache {
 
 const HOST_RESOLVE_WAIT: Duration = Duration::from_secs(12);
 const SYSTEM_HOST_CACHE_TTL: Duration = Duration::from_secs(120);
+const HOST_DOH_HEDGE: Duration = Duration::from_millis(200);
+const HOST_INVALIDATE_MIN_AGE: Duration = Duration::from_secs(30);
 
 fn race_host_lookup<F1, F2>(system_fn: F1, doh_fn: Option<F2>) -> io::Result<(Vec<IpAddr>, Duration)>
 where
@@ -1811,23 +1814,37 @@ where
     F2: FnOnce() -> Option<(Vec<IpAddr>, Duration)> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
-    let expected = if doh_fn.is_some() { 2 } else { 1 };
     let tx_sys = tx.clone();
     std::thread::spawn(move || {
         let _ = tx_sys.send(system_fn());
     });
-    if let Some(doh_fn) = doh_fn {
-        std::thread::spawn(move || {
-            let res = doh_fn().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "DoH host lookup failed")
-            });
-            let _ = tx.send(res);
-        });
-    } else {
+    let Some(doh_fn) = doh_fn else {
         drop(tx);
-    }
+        return rx
+            .recv()
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS")));
+    };
     let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
-    for _ in 0..expected {
+    let mut remaining = 2usize;
+    match rx.recv_timeout(HOST_DOH_HEDGE) {
+        Ok(Ok((ips, ttl))) if !ips.is_empty() => return Ok((ips, ttl)),
+        Ok(Ok(_)) => {
+            remaining = 1;
+        }
+        Ok(Err(err)) => {
+            last_err = err;
+            remaining = 1;
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Err(mpsc::RecvTimeoutError::Disconnected) => return Err(last_err),
+    }
+    std::thread::spawn(move || {
+        let res = doh_fn().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "DoH host lookup failed")
+        });
+        let _ = tx.send(res);
+    });
+    for _ in 0..remaining {
         match rx.recv() {
             Ok(Ok((ips, ttl))) if !ips.is_empty() => return Ok((ips, ttl)),
             Ok(Ok(_)) => {}
@@ -1857,7 +1874,7 @@ where
     loop {
         let now = Instant::now();
         match guard.get(host) {
-            Some(HostCacheEntry::Ready { ips, expires_at }) if now < *expires_at => {
+            Some(HostCacheEntry::Ready { ips, expires_at, .. }) if now < *expires_at => {
                 return Ok(ips.clone());
             }
             Some(HostCacheEntry::InFlight) => {
@@ -1908,11 +1925,13 @@ where
     if let Ok(mut guard) = cache.map.lock() {
         match &result {
             Ok((ips, ttl)) if !ips.is_empty() => {
+                let now = Instant::now();
                 guard.insert(
                     host.to_string(),
                     HostCacheEntry::Ready {
                         ips: ips.clone(),
-                        expires_at: Instant::now() + *ttl,
+                        resolved_at: now,
+                        expires_at: now + *ttl,
                     },
                 );
             }
@@ -1947,6 +1966,7 @@ fn resolve_gateway_host(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
     })
 }
 
+#[cfg(test)]
 fn invalidate_gateway_host_in(cache: &GatewayHostCache, host: &str) {
     if let Ok(mut guard) = cache.map.lock() {
         if matches!(guard.get(host), Some(HostCacheEntry::Ready { .. })) {
@@ -1955,8 +1975,33 @@ fn invalidate_gateway_host_in(cache: &GatewayHostCache, host: &str) {
     }
 }
 
+fn invalidate_gateway_host_if_stale_in(
+    cache: &GatewayHostCache,
+    host: &str,
+    now: Instant,
+    min_age: Duration,
+) -> bool {
+    let Ok(mut guard) = cache.map.lock() else {
+        return false;
+    };
+    let stale = matches!(
+        guard.get(host),
+        Some(HostCacheEntry::Ready { resolved_at, .. })
+            if now.saturating_duration_since(*resolved_at) >= min_age
+    );
+    if stale {
+        guard.remove(host);
+    }
+    stale
+}
+
 fn invalidate_gateway_host(host: &str) {
-    invalidate_gateway_host_in(gateway_host_cache(), host);
+    invalidate_gateway_host_if_stale_in(
+        gateway_host_cache(),
+        host,
+        Instant::now(),
+        HOST_INVALIDATE_MIN_AGE,
+    );
 }
 
 fn fetch_routes_from_dns() -> Option<RouteDirectory> {
@@ -5788,6 +5833,47 @@ mod tests {
         );
         assert_eq!(ips, vec![expected]);
         assert_eq!(ttl, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn race_host_lookup_skips_doh_when_system_dns_answers_fast() {
+        let sys_ip: IpAddr = "48.103.187.60".parse().unwrap();
+        let doh_called = Arc::new(AtomicBool::new(false));
+        let doh_flag = Arc::clone(&doh_called);
+        let (ips, ttl) = race_host_lookup(
+            move || Ok((vec![sys_ip], Duration::from_secs(120))),
+            Some(move || {
+                doh_flag.store(true, Ordering::SeqCst);
+                None
+            }),
+        )
+        .unwrap();
+        assert_eq!(ips, vec![sys_ip]);
+        assert_eq!(ttl, Duration::from_secs(120));
+        assert!(!doh_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn invalidate_gateway_host_if_stale_respects_min_age() {
+        let cache = GatewayHostCache::new();
+        let ip: IpAddr = "48.103.187.70".parse().unwrap();
+        let _ = resolve_host_cached_with(&cache, "eu1-aiu.nova-app.eu", || {
+            Ok((vec![ip], Duration::from_secs(120)))
+        })
+        .unwrap();
+        let now = Instant::now();
+        assert!(!invalidate_gateway_host_if_stale_in(
+            &cache,
+            "eu1-aiu.nova-app.eu",
+            now,
+            HOST_INVALIDATE_MIN_AGE,
+        ));
+        assert!(invalidate_gateway_host_if_stale_in(
+            &cache,
+            "eu1-aiu.nova-app.eu",
+            now + HOST_INVALIDATE_MIN_AGE,
+            HOST_INVALIDATE_MIN_AGE,
+        ));
     }
 
     #[test]

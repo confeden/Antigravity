@@ -520,6 +520,11 @@ fn takeable(last_used: Instant, served: u32, now: Instant) -> bool {
     served < MAX_REQUESTS && now.saturating_duration_since(last_used) < IDLE_LIMIT
 }
 
+/// Closes idle DoH connections that have aged past `IDLE_LIMIT` or `MAX_REQUESTS`.
+pub fn reap_idle() {
+    POOL.reap();
+}
+
 /// The process's kept connections.
 static POOL: Pool = Pool::new();
 
@@ -607,6 +612,23 @@ impl Pool {
             self.resumed.fetch_add(1, Ordering::Relaxed);
         }
         Ok(conn)
+    }
+
+    fn reap(&self) {
+        let now = Instant::now();
+        let stale = {
+            let Ok(mut idle) = self.idle.lock() else {
+                return;
+            };
+            let (fresh, stale): (Vec<Conn>, Vec<Conn>) = std::mem::take(&mut *idle)
+                .into_iter()
+                .partition(|c| takeable(c.last_used, c.served, now));
+            *idle = fresh;
+            stale
+        };
+        for conn in stale {
+            conn.close();
+        }
     }
 
     /// Closes every idle connection. For the live tests only: the next query
