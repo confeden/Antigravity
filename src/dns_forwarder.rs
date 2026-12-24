@@ -211,7 +211,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 94 = Shorten PAID system-fallback latch to 90s and clear stale pre-recovery VPN sockets in relay_traffic once physical traffic resumes.
 /// 95 = FREE mode fixes (EU Gemini failover, cold-start pool discovery, ISP pinning, PumpEnd::Upstream) and gradual jittered PAID relay-to-EU recovery.
 /// 96 = Gate Claude & third-party telemetry hosts in paid::is_blocked_telemetry_host on settings::telemetry_disable_claude; hedge PAID DoH behind system DNS, throttle host-cache invalidation, and reap idle DoH/DoT pools.
-pub const RELAY_VERSION: u32 = 96;
+/// 97 = Block hyphenated Datadog intake hosts (exempting MCP connectors), add native Desktop disableEssentialTelemetry policy, and periodic relay telemetry hygiene.
+pub const RELAY_VERSION: u32 = 97;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -1473,6 +1474,7 @@ pub fn run() -> Result<(), String> {
         }
     });
     thread::spawn(watch_client_logs);
+    crate::telemetry::spawn_relay_maintainer();
 
     serve_dns_forever()
 }
@@ -1490,6 +1492,7 @@ pub fn run_proxy_service() -> Result<(), String> {
     crate::dns_route::start();
     thread::spawn(watch_client_logs);
     spawn_proxy_env_maintainer();
+    crate::telemetry::spawn_relay_maintainer();
     // macOS agy owns a separate authenticated listener for each launch.
     #[cfg(not(target_os = "macos"))]
     thread::spawn(|| {

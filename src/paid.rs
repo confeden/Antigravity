@@ -4102,6 +4102,7 @@ pub(crate) fn is_blocked_telemetry_host_with(host: &str, disable_claude: bool) -
         "sentry.io",
         "datadoghq.com",
         "datadoghq.eu",
+        "ddog-gov.com",
         "statsig.com",
         "statsigapi.net",
         "segment.io",
@@ -4111,14 +4112,23 @@ pub(crate) fn is_blocked_telemetry_host_with(host: &str, disable_claude: bool) -
         "mixpanel.com",
         "amplitude.com",
         "intercom.io",
+        "bugsnag.com",
+        "rollbar.com",
+        "nr-data.net",
     ];
     let suffix_match = |list: &[&str]| {
         list.iter().any(|s| {
             h == *s || (h.len() > s.len() && h.ends_with(s) && h.as_bytes()[h.len() - s.len() - 1] == b'.')
         })
     };
+    let is_datadog_hyphen = h.ends_with("-datadoghq.com")
+        || h.ends_with("-datadoghq.eu")
+        || h.ends_with("-ddog-gov.com");
+    let is_mcp_connector = h.starts_with("mcp.") || h == "api.datadoghq.com";
     suffix_match(ALWAYS_BLOCKED)
-        || (disable_claude && suffix_match(CLAUDE_TELEMETRY))
+        || (disable_claude
+            && !is_mcp_connector
+            && (suffix_match(CLAUDE_TELEMETRY) || is_datadog_hyphen))
         || h.split('.').any(|label| label == "otel" || label == "otlp")
 }
 
@@ -5629,12 +5639,16 @@ mod tests {
     #[test]
     fn claude_telemetry_hosts_respect_toggle() {
         for host in [
+            "browser-intake-us5-datadoghq.com",
+            "browser-intake-datadoghq.com",
+            "browser-intake-eu1-datadoghq.com",
             "http-intake.logs.us5.datadoghq.com",
-            "o1158394.ingest.sentry.io",
+            "o33249.ingest.us.sentry.io",
             "events.statsigapi.net",
             "api.segment.io",
             "us.i.posthog.com",
             "api.honeycomb.io",
+            "sessions.bugsnag.com",
         ] {
             assert!(
                 is_blocked_telemetry_host_with(host, true),
@@ -5648,15 +5662,19 @@ mod tests {
             "bridge.claudeusercontent.com",
             "platform.claude.com",
             "mcp-proxy.anthropic.com",
+            "api.datadoghq.com",
+            "mcp.amplitude.com",
+            "mcp.intercom.com",
+            "mcp.sentry.dev",
         ] {
             assert!(
                 !is_blocked_telemetry_host_with(host, true),
                 "must never block {host}"
             );
         }
+        assert!(!is_blocked_telemetry_host_with("browser-intake-us5-datadoghq.com", false));
         assert!(!is_blocked_telemetry_host_with("http-intake.logs.us5.datadoghq.com", false));
-        assert!(!is_blocked_telemetry_host_with("o1158394.ingest.sentry.io", false));
-        assert!(!is_blocked_telemetry_host_with("events.statsigapi.net", false));
+        assert!(!is_blocked_telemetry_host_with("o33249.ingest.us.sentry.io", false));
         assert!(is_blocked_telemetry_host_with("67713089.otel.gitlab-o11y.com", false));
     }
     #[test]

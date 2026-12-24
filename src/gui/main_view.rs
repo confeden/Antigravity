@@ -2668,7 +2668,7 @@ fn telemetry_settings_section(app: &mut App, ui: &mut egui::Ui) {
     section_title(ui, "Отключить телеметрию");
     let colors = theme::palette(ui);
     let enabled = !app.is_busy();
-    let hint = "Claude Code и Claude Desktop: отключает отчёты об ошибках и опросы, блокирует сторонние хосты телеметрии в PAID, сбрасывает счётчики и некритичные ID, затирает и блокирует запись в ~/.claude/telemetry. Удалённый доступ и автообновления сохраняются.";
+    let hint = "Claude Code и Claude Desktop: отключает отчёты об ошибках и опросы, включает политику disableEssentialTelemetry в Desktop, блокирует сторонние хосты телеметрии в PAID, сбрасывает счётчики и некритичные ID, затирает sentry/Crashpad и блокирует запись в ~/.claude/telemetry. Удалённый доступ и автообновления сохраняются.";
     if widgets::switch_row(
         ui,
         &mut app.telemetry_disable_claude,

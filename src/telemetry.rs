@@ -24,6 +24,12 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BACKUP_FILE: &str = "claude-telemetry-backup.json";
+#[cfg(windows)]
+const DESKTOP_POLICY_SUBKEY: &str = r"SOFTWARE\Policies\Claude";
+#[cfg(windows)]
+const DESKTOP_POLICY_VALUE: &str = "disableEssentialTelemetry";
+#[cfg(windows)]
+const DESKTOP_POLICY_BACKUP_FILE: &str = "claude-desktop-policy-backup.json";
 const WIPE_CHUNK_LEN: usize = 65_536;
 
 /// Safe Claude Code environment variables that reduce telemetry/error/survey leaks
@@ -53,6 +59,8 @@ const DESKTOP_SENTRY_FILES: &[&str] = &[
     "scope_v3.json",
     "queue-v2.json",
     "dump-organizations.json",
+    "session.json",
+    "queue-purge-owed",
 ];
 
 const DESKTOP_CRASHPAD_SUBDIRS: &[&str] = &["reports", "pending", "completed"];
@@ -61,6 +69,7 @@ const DESKTOP_CRASHPAD_SUBDIRS: &[&str] = &["reports", "pending", "completed"];
 pub struct ClaudeSyncReport {
     pub present: bool,
     pub env_changed: bool,
+    pub desktop_policy_changed: bool,
     pub wiped_files: usize,
     pub telemetry_dir_locked: bool,
     pub telemetry_dir_unlocked: bool,
@@ -71,6 +80,7 @@ pub struct ClaudeSyncReport {
 impl ClaudeSyncReport {
     pub fn has_changes(&self) -> bool {
         self.env_changed
+            || self.desktop_policy_changed
             || self.wiped_files > 0
             || self.telemetry_dir_locked
             || self.telemetry_dir_unlocked
@@ -87,6 +97,13 @@ impl ClaudeSyncReport {
                 "обновлён settings.json".to_string()
             } else {
                 "восстановлен settings.json".to_string()
+            });
+        }
+        if self.desktop_policy_changed {
+            parts.push(if enabled {
+                "обновлена политика Claude Desktop".to_string()
+            } else {
+                "восстановлена политика Claude Desktop".to_string()
             });
         }
         if self.wiped_files > 0 {
@@ -116,6 +133,10 @@ struct ClaudePaths {
     state_json: PathBuf,
     desktop_dirs: Vec<PathBuf>,
     backup_path: PathBuf,
+    #[cfg(windows)]
+    policy_subkey: Option<String>,
+    #[cfg(windows)]
+    policy_backup_path: Option<PathBuf>,
 }
 
 static CLAUDE_TARGET: AtomicBool = AtomicBool::new(true);
@@ -181,12 +202,18 @@ fn real_claude_paths() -> Option<ClaudePaths> {
         return None;
     }
     let backup_path = backup_dir.join(BACKUP_FILE);
+    #[cfg(windows)]
+    let policy_backup_path = Some(backup_dir.join(DESKTOP_POLICY_BACKUP_FILE));
 
     Some(ClaudePaths {
         config_dir,
         state_json,
         desktop_dirs,
         backup_path,
+        #[cfg(windows)]
+        policy_subkey: Some(DESKTOP_POLICY_SUBKEY.to_string()),
+        #[cfg(windows)]
+        policy_backup_path,
     })
 }
 
@@ -236,17 +263,63 @@ fn apply_claude_real(enabled: bool) -> ClaudeSyncReport {
     apply_claude_at(&paths, enabled)
 }
 
+/// Starts a lightweight periodic relay maintenance thread (60s initial delay,
+/// then every 30 minutes). Only maintains `~/.claude/telemetry/`, Desktop
+/// `sentry/` + `Crashpad/` queues, and `stats-cache.json` — never rewrites
+/// `.claude.json`, `settings.json`, or Windows Registry in the background loop.
+pub fn spawn_relay_maintainer() {
+    let _ = std::thread::Builder::new()
+        .name("claude-telemetry-relay".to_string())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            loop {
+                if crate::settings::telemetry_disable_claude() {
+                    if let Ok(_guard) = CLAUDE_LOCK.lock() {
+                        if let Some(paths) = real_claude_paths() {
+                            let _ = maintain_claude_periodic_at(&paths);
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30 * 60));
+            }
+        });
+}
+
+fn maintain_claude_periodic_at(paths: &ClaudePaths) -> ClaudeSyncReport {
+    let mut report = ClaudeSyncReport::default();
+    let present = is_claude_present(paths);
+    report.present = present;
+    if !present {
+        return report;
+    }
+    sync_deferred_telemetry_dir(paths, true, &mut report);
+    wipe_desktop_telemetry(paths, &mut report);
+    let stats_cache = paths.config_dir.join("stats-cache.json");
+    wipe_if_exists_quiet_busy(&stats_cache, &mut report);
+    report
+}
+
 fn apply_claude_at(paths: &ClaudePaths, enabled: bool) -> ClaudeSyncReport {
     let mut report = ClaudeSyncReport::default();
     let present = is_claude_present(paths);
     report.present = present;
 
     if !enabled {
-        if !present && !paths.backup_path.exists() {
+        #[cfg(windows)]
+        let has_policy_backup = paths
+            .policy_backup_path
+            .as_ref()
+            .is_some_and(|p| p.exists());
+        #[cfg(not(windows))]
+        let has_policy_backup = false;
+
+        if !present && !paths.backup_path.exists() && !has_policy_backup {
             return report;
         }
         sync_deferred_telemetry_dir(paths, false, &mut report);
         restore_claude_settings_env(paths, &mut report);
+        #[cfg(windows)]
+        sync_desktop_policy(paths, false, &mut report);
         return report;
     }
 
@@ -255,10 +328,28 @@ fn apply_claude_at(paths: &ClaudePaths, enabled: bool) -> ClaudeSyncReport {
     }
 
     apply_claude_settings_env(paths, &mut report);
+    #[cfg(windows)]
+    sync_desktop_policy(paths, true, &mut report);
     sync_deferred_telemetry_dir(paths, true, &mut report);
     wipe_desktop_telemetry(paths, &mut report);
     sanitize_claude_local_state(paths, &mut report);
     report
+}
+
+#[cfg(windows)]
+fn sync_desktop_policy(paths: &ClaudePaths, enabled: bool, report: &mut ClaudeSyncReport) {
+    let (Some(subkey), Some(backup_path)) = (&paths.policy_subkey, &paths.policy_backup_path)
+    else {
+        return;
+    };
+    match desktop_policy::apply_desktop_policy_at(subkey, backup_path, enabled) {
+        Ok(changed) => {
+            if changed {
+                report.desktop_policy_changed = true;
+            }
+        }
+        Err(err) => report.warnings.push(err),
+    }
 }
 
 fn strip_bom(text: &str) -> &str {
@@ -1043,6 +1134,360 @@ fn is_dir_write_locked(dir: &Path) -> bool {
     perms::is_dir_write_locked(dir)
 }
 
+#[cfg(windows)]
+mod desktop_policy {
+    use super::{strip_bom, DESKTOP_POLICY_VALUE};
+    use serde::{Deserialize, Serialize};
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+        RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    };
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    struct PolicyBackup {
+        hive: String,
+        had_value: bool,
+        previous_dword: Option<u32>,
+    }
+
+    struct RegKey(HKEY);
+
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { RegCloseKey(self.0) };
+            }
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    fn hkey_for(hive: &str) -> Option<HKEY> {
+        match hive {
+            "HKLM" => Some(HKEY_LOCAL_MACHINE),
+            "HKCU" => Some(HKEY_CURRENT_USER),
+            _ => None,
+        }
+    }
+
+    fn subkey_value_count(root: HKEY, subkey: &str) -> u32 {
+        let wk = wide(subkey);
+        let mut hkey = null_mut();
+        let status = unsafe { RegOpenKeyExW(root, wk.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if status != 0 || hkey.is_null() {
+            return 0;
+        }
+        let key = RegKey(hkey);
+        let mut values_count = 0u32;
+        let q = unsafe {
+            RegQueryInfoKeyW(
+                key.0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut values_count,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if q == 0 {
+            values_count
+        } else {
+            0
+        }
+    }
+
+    fn read_dword(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
+        let wk = wide(subkey);
+        let wn = wide(name);
+        let mut hkey = null_mut();
+        let status = unsafe { RegOpenKeyExW(root, wk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
+        if status != 0 || hkey.is_null() {
+            return None;
+        }
+        let key = RegKey(hkey);
+        let mut val_type = 0u32;
+        let mut data = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let q = unsafe {
+            RegQueryValueExW(
+                key.0,
+                wn.as_ptr(),
+                null(),
+                &mut val_type,
+                (&mut data as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        if q == 0 && val_type == REG_DWORD && size == std::mem::size_of::<u32>() as u32 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    fn write_dword(root: HKEY, subkey: &str, name: &str, value: u32) -> Result<(), u32> {
+        let wk = wide(subkey);
+        let wn = wide(name);
+        let mut hkey = null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                root,
+                wk.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                null(),
+                &mut hkey,
+                null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(status);
+        }
+        let key = RegKey(hkey);
+        let set_status = unsafe {
+            RegSetValueExW(
+                key.0,
+                wn.as_ptr(),
+                0,
+                REG_DWORD,
+                (&value as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if set_status != 0 {
+            Err(set_status)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn delete_value(root: HKEY, subkey: &str, name: &str) -> Result<(), u32> {
+        let wk = wide(subkey);
+        let wn = wide(name);
+        let mut hkey = null_mut();
+        let status = unsafe { RegOpenKeyExW(root, wk.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if status != 0 {
+            return Err(status);
+        }
+        let key = RegKey(hkey);
+        let del = unsafe { RegDeleteValueW(key.0, wn.as_ptr()) };
+        if del == 0 || del == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(del)
+        }
+    }
+
+    fn load_policy_backup(path: &Path) -> Result<Option<PolicyBackup>, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let parsed: PolicyBackup = serde_json::from_str(strip_bom(&text))
+                    .map_err(|e| format!("{}: ошибка чтения бэкапа политики ({e})", path.display()))?;
+                Ok(Some(parsed))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn save_policy_backup(path: &Path, backup: &PolicyBackup) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let encoded = serde_json::to_string_pretty(backup).map_err(|e| e.to_string())?;
+        crate::patch_ide::write_atomic(path, &encoded)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn apply_desktop_policy_at(
+        subkey: &str,
+        backup_path: &Path,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        if !enabled {
+            let Some(backup) = load_policy_backup(backup_path)? else {
+                return Ok(false);
+            };
+            let Some(root) = hkey_for(&backup.hive) else {
+                return Err(format!("Неизвестный раздел реестра: {}", backup.hive));
+            };
+            let res = if backup.had_value {
+                match backup.previous_dword {
+                    Some(prev) => write_dword(root, subkey, DESKTOP_POLICY_VALUE, prev),
+                    None => delete_value(root, subkey, DESKTOP_POLICY_VALUE),
+                }
+            } else {
+                delete_value(root, subkey, DESKTOP_POLICY_VALUE)
+            };
+            if let Err(code) = res {
+                if code == ERROR_ACCESS_DENIED && backup.hive == "HKLM" {
+                    return Err(
+                        "Для снятия политики disableEssentialTelemetry из HKLM требуются права администратора"
+                            .to_string(),
+                    );
+                }
+                return Err(format!(
+                    "Не удалось восстановить политику {} ({}): {}",
+                    DESKTOP_POLICY_VALUE,
+                    backup.hive,
+                    io::Error::from_raw_os_error(code as i32)
+                ));
+            }
+            if let Err(e) = fs::remove_file(backup_path) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(format!("{}: {e}", backup_path.display()));
+                }
+            }
+            return Ok(true);
+        }
+
+        // Any value in HKLM stops Claude Desktop from reading HKCU.
+        let (hive_name, root) = if subkey_value_count(HKEY_LOCAL_MACHINE, subkey) > 0 {
+            ("HKLM", HKEY_LOCAL_MACHINE)
+        } else {
+            ("HKCU", HKEY_CURRENT_USER)
+        };
+
+        let existing = read_dword(root, subkey, DESKTOP_POLICY_VALUE);
+        if !backup_path.exists() {
+            let backup = PolicyBackup {
+                hive: hive_name.to_string(),
+                had_value: existing.is_some(),
+                previous_dword: existing,
+            };
+            if existing == Some(1) {
+                // Save backup even if already 1? No — leave user's existing policy alone.
+                return Ok(false);
+            }
+            match write_dword(root, subkey, DESKTOP_POLICY_VALUE, 1) {
+                Ok(()) => {
+                    if let Err(err) = save_policy_backup(backup_path, &backup) {
+                        // Best-effort rollback so we don't leave untracked policy state.
+                        if !backup.had_value {
+                            let _ = delete_value(root, subkey, DESKTOP_POLICY_VALUE);
+                        }
+                        return Err(err);
+                    }
+                    return Ok(true);
+                }
+                Err(code) if code == ERROR_ACCESS_DENIED && hive_name == "HKLM" => {
+                    return Ok(false);
+                }
+                Err(code) => {
+                    return Err(format!(
+                        "Не удалось записать политику {} ({}): {}",
+                        DESKTOP_POLICY_VALUE,
+                        hive_name,
+                        io::Error::from_raw_os_error(code as i32)
+                    ));
+                }
+            }
+        }
+
+        if existing == Some(1) {
+            return Ok(false);
+        }
+        match write_dword(root, subkey, DESKTOP_POLICY_VALUE, 1) {
+            Ok(()) => Ok(true),
+            Err(code) if code == ERROR_ACCESS_DENIED && hive_name == "HKLM" => Ok(false),
+            Err(code) => Err(format!(
+                "Не удалось обновить политику {} ({}): {}",
+                DESKTOP_POLICY_VALUE,
+                hive_name,
+                io::Error::from_raw_os_error(code as i32)
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_dword_hkcu(subkey: &str, name: &str) -> Option<u32> {
+        read_dword(HKEY_CURRENT_USER, subkey, name)
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_string_hkcu(subkey: &str, name: &str, value: &str) -> Result<(), u32> {
+        use windows_sys::Win32::System::Registry::REG_SZ;
+        let wk = wide(subkey);
+        let wn = wide(name);
+        let wv = wide(value);
+        let mut hkey = null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wk.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                null(),
+                &mut hkey,
+                null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(status);
+        }
+        let key = RegKey(hkey);
+        let bytes = wv.len() * std::mem::size_of::<u16>();
+        let set_status = unsafe {
+            RegSetValueExW(key.0, wn.as_ptr(), 0, REG_SZ, wv.as_ptr().cast(), bytes as u32)
+        };
+        if set_status != 0 {
+            Err(set_status)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_value_hkcu(subkey: &str, name: &str) -> bool {
+        let wk = wide(subkey);
+        let wn = wide(name);
+        let mut hkey = null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) }
+            != 0
+            || hkey.is_null()
+        {
+            return false;
+        }
+        let key = RegKey(hkey);
+        let mut val_type = 0u32;
+        let mut size = 0u32;
+        let res = unsafe {
+            RegQueryValueExW(key.0, wn.as_ptr(), null(), &mut val_type, null_mut(), &mut size)
+        };
+        res == 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn delete_key_hkcu(subkey: &str) {
+        use windows_sys::Win32::System::Registry::RegDeleteTreeW;
+        let wk = wide(subkey);
+        unsafe {
+            RegDeleteTreeW(HKEY_CURRENT_USER, wk.as_ptr());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1536,10 @@ mod tests {
             state_json,
             desktop_dirs: vec![desktop_dir],
             backup_path,
+            #[cfg(windows)]
+            policy_subkey: None,
+            #[cfg(windows)]
+            policy_backup_path: None,
         }
     }
 
@@ -1102,6 +1551,10 @@ mod tests {
             state_json: tmp.path().join(".claude.json"),
             desktop_dirs: Vec::new(),
             backup_path: tmp.path().join("unlocker/claude-telemetry-backup.json"),
+            #[cfg(windows)]
+            policy_subkey: None,
+            #[cfg(windows)]
+            policy_backup_path: None,
         };
         let report = apply_claude_at(&paths, true);
         assert!(!report.present);
@@ -1207,6 +1660,8 @@ mod tests {
         let paths = make_fixture(tmp.path());
         let desktop = &paths.desktop_dirs[0];
         let scope = desktop.join("sentry/scope_v3.json");
+        let session = desktop.join("sentry/session.json");
+        let purge = desktop.join("sentry/queue-purge-owed");
         let qfile = desktop.join("sentry/queue/event.bin");
         let report_file = desktop.join("Crashpad/reports/crash.dmp");
         let settings_dat = desktop.join("Crashpad/settings.dat");
@@ -1215,6 +1670,8 @@ mod tests {
         let dev_reg = desktop.join("ant-device-registry.json");
 
         fs::write(&scope, b"{}").unwrap();
+        fs::write(&session, b"{\"did\":\"id\"}").unwrap();
+        fs::write(&purge, b"").unwrap();
         fs::write(&qfile, b"queue").unwrap();
         fs::write(&report_file, b"dump").unwrap();
         fs::write(&settings_dat, b"keep-settings").unwrap();
@@ -1225,6 +1682,8 @@ mod tests {
         let report = apply_claude_at(&paths, true);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert!(!scope.exists());
+        assert!(!session.exists());
+        assert!(!purge.exists());
         assert!(!qfile.exists());
         assert!(!report_file.exists());
         assert!(settings_dat.exists());
@@ -1327,5 +1786,76 @@ mod tests {
         {
             assert!(!is_file_in_use_error(&io::Error::from(io::ErrorKind::PermissionDenied)));
         }
+    }
+
+    #[test]
+    fn periodic_maintenance_cleans_telemetry_and_sentry_without_touching_state_json() {
+        let tmp = TempDir::new("periodic");
+        let paths = make_fixture(tmp.path());
+        let tel_file = paths.config_dir.join("telemetry/1p_failed_events.x.json");
+        let session = paths.desktop_dirs[0].join("sentry/session.json");
+        let stats = paths.config_dir.join("stats-cache.json");
+        let settings_path = paths.config_dir.join("settings.json");
+        fs::write(&tel_file, b"data").unwrap();
+        fs::write(&session, b"{\"sid\":\"1\"}").unwrap();
+        fs::write(&stats, b"{}").unwrap();
+        fs::write(&paths.state_json, b"{\"numStartups\":7}").unwrap();
+        fs::write(&settings_path, b"{\"env\":{}}").unwrap();
+
+        let report = maintain_claude_periodic_at(&paths);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(!tel_file.exists());
+        assert!(!session.exists());
+        assert!(!stats.exists());
+        assert!(is_dir_write_locked(&paths.config_dir.join("telemetry")));
+        assert_eq!(fs::read_to_string(&paths.state_json).unwrap(), "{\"numStartups\":7}");
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), "{\"env\":{}}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_policy_sets_and_restores_cleanly_in_isolated_hkcu_key() {
+        struct RegCleanup(String);
+        impl Drop for RegCleanup {
+            fn drop(&mut self) {
+                desktop_policy::delete_key_hkcu(&self.0);
+            }
+        }
+
+        let tmp = TempDir::new("reg_policy");
+        let subkey = format!(
+            r"SOFTWARE\AI Unlocker\TestTelemetryPolicy_{}_{}",
+            std::process::id(),
+            fresh_hex_id().get(..8).unwrap_or("0")
+        );
+        let _cleanup = RegCleanup(subkey.clone());
+        let backup = tmp.path().join("claude-desktop-policy-backup.json");
+
+        // Pre-populate a sibling egressProxyUrl that must never be touched.
+        desktop_policy::write_string_hkcu(&subkey, "egressProxyUrl", "http://127.0.0.1:53130")
+            .unwrap();
+
+        // Applying sets disableEssentialTelemetry=1 and creates backup.
+        let changed = desktop_policy::apply_desktop_policy_at(&subkey, &backup, true).unwrap();
+        assert!(changed);
+        assert_eq!(
+            desktop_policy::read_dword_hkcu(&subkey, DESKTOP_POLICY_VALUE),
+            Some(1)
+        );
+        assert!(desktop_policy::has_value_hkcu(&subkey, "egressProxyUrl"));
+        assert!(backup.exists());
+
+        // Re-applying is idempotent.
+        assert!(!desktop_policy::apply_desktop_policy_at(&subkey, &backup, true).unwrap());
+
+        // Reverting deletes disableEssentialTelemetry while keeping egressProxyUrl.
+        let reverted = desktop_policy::apply_desktop_policy_at(&subkey, &backup, false).unwrap();
+        assert!(reverted);
+        assert_eq!(
+            desktop_policy::read_dword_hkcu(&subkey, DESKTOP_POLICY_VALUE),
+            None
+        );
+        assert!(desktop_policy::has_value_hkcu(&subkey, "egressProxyUrl"));
+        assert!(!backup.exists());
     }
 }
