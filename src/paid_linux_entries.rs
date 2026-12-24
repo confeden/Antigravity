@@ -123,6 +123,63 @@ fn restore_desktop_entry(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+#[cfg(not(test))]
+fn refresh_desktop_cache(apps_dir: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("desktop-db-refresh".into())
+        .spawn(move || {
+            let timeout = std::time::Duration::from_secs(3);
+            let mut db = std::process::Command::new("update-desktop-database");
+            db.arg(&apps_dir);
+            let _ = crate::utils::bounded_output(&mut db, timeout);
+
+            let mut kde6 = std::process::Command::new("kbuildsycoca6");
+            kde6.arg("--noincremental");
+            if crate::utils::bounded_output(&mut kde6, timeout).is_none() {
+                let mut kde5 = std::process::Command::new("kbuildsycoca5");
+                kde5.arg("--noincremental");
+                let _ = crate::utils::bounded_output(&mut kde5, timeout);
+            }
+        });
+}
+
+#[cfg(test)]
+fn refresh_desktop_cache(_apps_dir: PathBuf) {}
+
+fn system_desktop_source(name: &str, xdg_data_dirs: Option<&std::ffi::OsStr>) -> Option<String> {
+    let dirs = xdg_data_dirs
+        .filter(|value| !value.is_empty())
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::env::split_paths(&dirs)
+        .filter(|path| path.is_absolute())
+        .find_map(|path| fs::read_to_string(path.join("applications").join(name)).ok())
+}
+
+fn rerender_managed_desktop(
+    app: PaidApp,
+    name: &str,
+    current_text: &str,
+    launcher: &Path,
+    target: &Path,
+    xdg_data_dirs: Option<&std::ffi::OsStr>,
+) -> io::Result<Option<String>> {
+    let Some(saved_raw) = current_text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(DESKTOP_MARK))
+    else {
+        return Ok(None);
+    };
+    let saved: Option<(String, u32)> = serde_json::from_str(saved_raw)?;
+    let source = saved
+        .as_ref()
+        .map(|(text, _)| text.clone())
+        .or_else(|| system_desktop_source(name, xdg_data_dirs));
+    let rendered = render_desktop(app, launcher, target, source.as_deref(), &saved)?;
+    Ok((rendered != current_text).then_some(rendered))
+}
+
 pub(super) fn desktop_path(name: &str) -> io::Result<PathBuf> {
     // Use the same XDG data root as the application installer and the relay.
     let data = crate::dns_forwarder::log_dir();
@@ -334,9 +391,21 @@ pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Resul
     let desktop = desktop_names(app);
     if !desktop.is_empty() {
         if !paid {
+            let mut changed = false;
+            let mut apps_dir = None;
             for name in desktop {
                 let path = desktop_path(name)?;
-                restore_desktop_entry(&path)?;
+                if apps_dir.is_none() {
+                    apps_dir = path.parent().map(Path::to_path_buf);
+                }
+                if restore_desktop_entry(&path)? {
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Some(dir) = apps_dir {
+                    refresh_desktop_cache(dir);
+                }
             }
             return Ok(());
         }
@@ -351,35 +420,56 @@ pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Resul
             .ok_or_else(|| io::Error::other("Приложение недоступно для PAID на Linux."))?;
         let path = desktop_path(name)?;
         let original = read_user_entry(&path)?;
-        let already_managed = original
-            .as_ref()
-            .and_then(|(text, _)| text.lines().next())
-            .is_some_and(|line| line.starts_with(DESKTOP_MARK));
-        if already_managed {
-            for other in desktop.iter().copied().filter(|other| *other != name) {
-                if let Ok(other_path) = desktop_path(other) {
-                    let _ = restore_desktop_entry(&other_path);
+        let mut changed = false;
+        if let Some((current_text, mode)) = original.as_ref() {
+            if current_text
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with(DESKTOP_MARK))
+            {
+                if let Some(updated) = rerender_managed_desktop(
+                    app,
+                    name,
+                    current_text,
+                    &launcher,
+                    &target,
+                    xdg_dirs.as_deref(),
+                )? {
+                    atomic_entry(&path, &updated, *mode)?;
+                    changed = true;
                 }
+                for other in desktop.iter().copied().filter(|other| *other != name) {
+                    if let Ok(other_path) = desktop_path(other) {
+                        if restore_desktop_entry(&other_path).unwrap_or(false) {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    refresh_desktop_cache(user_apps_dir.to_path_buf());
+                }
+                return Ok(());
             }
-            return Ok(());
         }
-        let source = original.as_ref().map(|(text, _)| text.clone()).or_else(|| {
-            let dirs = xdg_dirs
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-            std::env::split_paths(&dirs)
-                .filter(|path| path.is_absolute())
-                .find_map(|path| fs::read_to_string(path.join("applications").join(name)).ok())
-        });
+        let source = original
+            .as_ref()
+            .map(|(text, _)| text.clone())
+            .or_else(|| system_desktop_source(name, xdg_dirs.as_deref()));
         let entry = render_desktop(app, &launcher, &target, source.as_deref(), &original)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         atomic_entry(&path, &entry, original.map_or(0o644, |(_, mode)| mode))?;
+        changed = true;
         for other in desktop.iter().copied().filter(|other| *other != name) {
             if let Ok(other_path) = desktop_path(other) {
-                let _ = restore_desktop_entry(&other_path);
+                if restore_desktop_entry(&other_path).unwrap_or(false) {
+                    changed = true;
+                }
             }
+        }
+        if changed {
+            refresh_desktop_cache(user_apps_dir.to_path_buf());
         }
         return Ok(());
     }
@@ -976,6 +1066,59 @@ mod tests {
         assert!(entry.contains("Icon=antigravity-app\n"));
         assert!(entry.contains("StartupWMClass=antigravity-app\n"));
         assert!(entry.contains("MimeType=x-scheme-handler/antigravity;\n"));
+    }
+
+    #[test]
+    fn rerender_managed_desktop_updates_moved_launcher_and_preserves_metadata() {
+        let base = std::env::temp_dir().join(format!(
+            "ag_rerender_desktop_{}",
+            crate::paid::next_conn_id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let sys_apps = base.join("applications");
+        fs::create_dir_all(&sys_apps).unwrap();
+        let original = "[Desktop Entry]\nName=Antigravity App\nExec=/opt/Antigravity/antigravity-app %U\nType=Application\n";
+        fs::write(sys_apps.join("antigravity-app.desktop"), original).unwrap();
+
+        let wrapped_old = render_desktop(
+            PaidApp::AntigravityDesktop,
+            Path::new("/opt/antigravity/ag_unlocker"),
+            Path::new("/opt/Antigravity/antigravity-app"),
+            Some(original),
+            &None,
+        )
+        .unwrap();
+
+        let updated = rerender_managed_desktop(
+            PaidApp::AntigravityDesktop,
+            "antigravity-app.desktop",
+            &wrapped_old,
+            Path::new("/home/user/.local/share/ag-unlocker/ag_unlocker"),
+            Path::new("/opt/Antigravity/antigravity-app"),
+            Some(base.as_os_str()),
+        )
+        .unwrap()
+        .expect("expected launcher path update");
+        assert_eq!(updated.lines().next().unwrap(), format!("{DESKTOP_MARK}null"));
+        assert!(updated.contains(
+            "Exec=\"/home/user/.local/share/ag-unlocker/ag_unlocker\" --paid-launch --gui antigravity-desktop -- %U\n"
+        ));
+
+        // Same launcher yields no rewrite.
+        assert_eq!(
+            rerender_managed_desktop(
+                PaidApp::AntigravityDesktop,
+                "antigravity-app.desktop",
+                &updated,
+                Path::new("/home/user/.local/share/ag-unlocker/ag_unlocker"),
+                Path::new("/opt/Antigravity/antigravity-app"),
+                Some(base.as_os_str()),
+            )
+            .unwrap(),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

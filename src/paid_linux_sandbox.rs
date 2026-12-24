@@ -224,7 +224,7 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
         let display = std::env::var_os("WAYLAND_DISPLAY")
             .filter(|display| !display.is_empty())
             .ok_or_else(|| {
-                io::Error::other("Для запуска через PAID нужна сессия Wayland.")
+                io::Error::other("Для изолированного запуска через PAID нужна сессия Wayland (на X11 включите «Прямая сеть для инструментов PAID» в Настройках).")
             })?;
         let source = runtime.join(display);
         if !is_socket(&source) {

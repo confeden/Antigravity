@@ -1041,12 +1041,7 @@ impl App {
                 } else {
                     State::Off
                 };
-                let tag = matches!(
-                    app,
-                    crate::paid::PaidApp::ClaudeCode | crate::paid::PaidApp::CodexCli
-                )
-                .then_some("BETA");
-                switch_line_tagged("    ", &format!("PAID: {name}"), tag, &state, busy, width)
+                switch_line_tagged("    ", &format!("PAID: {name}"), None, &state, busy, width)
             }
             Row::Advanced => ListItem::new(Line::styled(
                 format!(
@@ -1125,7 +1120,7 @@ impl App {
                 switch_line_tagged(
                     "      ",
                     "Системная маршрутизация для PAID",
-                    cfg!(unix).then_some("BETA"),
+                    cfg!(target_os = "macos").then_some("BETA"),
                     &state,
                     busy,
                     width,
@@ -1134,21 +1129,25 @@ impl App {
             #[cfg(unix)]
             Row::PaidLicenseStatus => {
                 let summary = crate::paid::cached_license_summary();
-                ListItem::new(Line::from(vec![
-                    Span::raw("      Лицензия PAID"),
-                    Span::styled(" [BETA]", Style::new().fg(Color::Yellow)),
-                    Span::raw(": "),
-                    Span::styled(summary, Style::new().fg(Color::Gray)),
-                ]))
+                let mut spans = vec![Span::raw("      Лицензия PAID")];
+                if cfg!(target_os = "macos") {
+                    spans.push(Span::styled(" [BETA]", Style::new().fg(Color::Yellow)));
+                }
+                spans.push(Span::raw(": "));
+                spans.push(Span::styled(summary, Style::new().fg(Color::Gray)));
+                ListItem::new(Line::from(spans))
             }
             #[cfg(unix)]
-            Row::PaidConnectPin => ListItem::new(Line::from(vec![
-                Span::styled(
+            Row::PaidConnectPin => {
+                let mut spans = vec![Span::styled(
                     "      > Подключить устройство по коду (8 цифр)",
                     Style::new().fg(Color::Cyan),
-                ),
-                Span::styled(" [BETA]", Style::new().fg(Color::Yellow)),
-            ])),
+                )];
+                if cfg!(target_os = "macos") {
+                    spans.push(Span::styled(" [BETA]", Style::new().fg(Color::Yellow)));
+                }
+                ListItem::new(Line::from(spans))
+            }
             #[cfg(unix)]
             Row::PaidOpenStorefront => ListItem::new(Line::from(vec![Span::styled(
                 "      > Открыть Витрину PAID",
@@ -1164,7 +1163,7 @@ impl App {
                 switch_line_tagged(
                     "      ",
                     "Прямая сеть для инструментов PAID (без bwrap)",
-                    Some("BETA"),
+                    None,
                     &state,
                     busy,
                     width,

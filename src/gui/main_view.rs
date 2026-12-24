@@ -80,6 +80,10 @@ pub(super) struct ViewState {
     free_clipboard_checked_at: Option<Instant>,
     #[cfg(target_os = "linux")]
     gemini_tab_message: Option<String>,
+    #[cfg(target_os = "linux")]
+    linux_paid_waiting: Option<(bool, Option<(Level, String)>)>,
+    #[cfg(target_os = "linux")]
+    linux_paid_notice: Option<(Level, String)>,
     #[cfg(windows)]
     pub(super) web: super::web_extension::Panel,
     relay_path_copied: Option<Instant>,
@@ -122,6 +126,26 @@ impl ViewState {
 
     pub(super) fn prompt_force_patch(&mut self, path: PathBuf, label: String) {
         self.confirm_force_patch = Some((path, label));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn begin_linux_paid_action(&mut self, last_log: Option<(Level, String)>) {
+        self.linux_paid_notice = None;
+        self.linux_paid_waiting = Some((false, last_log));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_linux_paid_notice(&mut self, busy: bool, last_log: Option<&(Level, String)>) {
+        if let Some((saw_busy, prev)) = &mut self.linux_paid_waiting {
+            if busy {
+                *saw_busy = true;
+            } else if last_log != prev.as_ref() {
+                self.linux_paid_notice = last_log.cloned();
+                self.linux_paid_waiting = None;
+            } else if *saw_busy {
+                self.linux_paid_waiting = None;
+            }
+        }
     }
 
     pub(super) fn proxy_saved(&mut self, cap: Cap, result: Result<(), String>) {
@@ -1089,14 +1113,17 @@ fn paid_license_block(
     }
     #[cfg(target_os = "linux")]
     {
+        app.main_view
+            .poll_linux_paid_notice(app.is_busy(), app.log.last());
         let idle = !app.is_busy() && !app.paid_activation.busy();
         ui.horizontal_wrapped(|ui| {
-            let show_beta = paid || app.paid_activation.eligible();
             if paid {
                 if ui
                     .add_enabled(idle, egui::Button::new("Отключить PAID"))
                     .clicked()
                 {
+                    app.main_view
+                        .begin_linux_paid_action(app.log.last().cloned());
                     app.worker.send(Cmd::SetAllLinuxPaidRoutes(false));
                 }
             } else if app.paid_activation.eligible()
@@ -1111,10 +1138,9 @@ fn paid_license_block(
                     .clicked()
             {
                 let _ = found_paid;
+                app.main_view
+                    .begin_linux_paid_action(app.log.last().cloned());
                 app.worker.send(Cmd::SetAllLinuxPaidRoutes(true));
-            }
-            if show_beta {
-                widgets::beta_badge(ui);
             }
             app.paid_activation.view_storefront(ui);
         });
@@ -1126,6 +1152,16 @@ fn paid_license_block(
     }
     if let Some(msg) = app.paid_activation.status_message() {
         ui.add(egui::Label::new(egui::RichText::new(msg).size(14.0).color(colors.muted)).wrap());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((level, msg)) = &app.main_view.linux_paid_notice {
+        let color = match level {
+            Level::Err => colors.bad,
+            Level::Warn => colors.warn,
+            Level::Ok => colors.ok,
+            _ => colors.muted,
+        };
+        ui.add(egui::Label::new(egui::RichText::new(msg).size(12.5).color(color)).wrap());
     }
 }
 
@@ -1705,9 +1741,38 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
                     },
                 );
             }
-            #[cfg(windows)]
             if let Some(msg) = app.paid_activation.status_message() {
                 ui.label(egui::RichText::new(msg).size(12.5).color(colors.muted));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                app.main_view
+                    .poll_linux_paid_notice(app.is_busy(), app.log.last());
+                if let Some(busy) = app.busy.as_deref().filter(|b| {
+                    matches!(
+                        *b,
+                        "Меняю маршрут приложения" | "Включаю PAID" | "Отключаю PAID"
+                    )
+                }) {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(13.0));
+                        ui.label(
+                            egui::RichText::new(format!("{busy}…"))
+                                .size(12.5)
+                                .color(colors.muted),
+                        );
+                    });
+                } else if let Some((level, msg)) = &app.main_view.linux_paid_notice {
+                    let color = match level {
+                        Level::Err => colors.bad,
+                        Level::Warn => colors.warn,
+                        Level::Ok => colors.ok,
+                        _ => colors.muted,
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(msg).size(12.5).color(color)).wrap(),
+                    );
+                }
             }
         });
     ui.add_space(10.0);
@@ -1786,6 +1851,8 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             .iter()
             .find(|row| row.label == kind.label())
             .and_then(|row| row.path.clone());
+        app.main_view
+            .begin_linux_paid_action(app.log.last().cloned());
         app.worker.send(Cmd::SetLinuxPaidRoute(kind, paid, install));
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -2120,14 +2187,6 @@ fn paid_group_section(
         } else {
             widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
         }
-        if cfg!(target_os = "linux")
-            && matches!(
-                group,
-                crate::paid::PaidGroup::Claude | crate::paid::PaidGroup::Codex
-            )
-        {
-            widgets::beta_badge(ui);
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("Найдено {found} из {}", items.len()))
@@ -2147,14 +2206,6 @@ fn paid_group_section(
                 let label = ui.label(if web { "Gemini Web" } else { item.app.label() });
                 if let Some(hint) = &item.path_hint {
                     label.on_hover_text(hint);
-                }
-                if cfg!(target_os = "linux")
-                    && matches!(
-                        item.app,
-                        crate::paid::PaidApp::ClaudeCode | crate::paid::PaidApp::CodexCli
-                    )
-                {
-                    widgets::beta_badge(ui);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut on = item.active;
@@ -2287,7 +2338,7 @@ fn advanced_network(app: &mut App, ui: &mut egui::Ui) {
                         "Системная маршрутизация для PAID",
                         hint,
                     );
-                    #[cfg(unix)]
+                    #[cfg(target_os = "macos")]
                     widgets::beta_badge(ui);
                 });
                 ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
@@ -2942,7 +2993,6 @@ fn paid_network_settings(app: &mut App, ui: &mut egui::Ui) {
                         "Прямая сеть для инструментов PAID",
                         hint,
                     );
-                    widgets::beta_badge(ui);
                 });
                 ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
             },
@@ -3582,9 +3632,7 @@ mod panel_tests {
             texts.iter().any(|t| t.contains("ChatGPT (PAID)")),
             "{texts:?}"
         );
-        #[cfg(target_os = "linux")]
-        assert!(texts.iter().any(|t| t == "BETA"), "{texts:?}");
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         assert!(!texts.iter().any(|t| t == "BETA"), "{texts:?}");
     }
 

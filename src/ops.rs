@@ -922,7 +922,6 @@ fn run_worker(
                     if let Err(error) = crate::paid::require_paid() {
                         let message = format!("{}: {error}", app.label());
                         ctx.log(Level::Err, &message);
-                        linux_error_popup(&message);
                         push_status(&mut ctx, Scan::System);
                         ctx.busy(None);
                         continue;
@@ -945,7 +944,6 @@ fn run_worker(
                     Err(error) => {
                         let message = format!("{}: {error}", app.label());
                         ctx.log(Level::Err, &message);
-                        linux_error_popup(&message);
                     }
                 }
                 push_status(&mut ctx, Scan::System);
@@ -957,7 +955,6 @@ fn run_worker(
                 if paid {
                     if let Err(error) = crate::paid::require_paid() {
                         ctx.log(Level::Err, format!("PAID: {error}"));
-                        linux_error_popup(&error);
                         push_status(&mut ctx, Scan::System);
                         ctx.busy(None);
                         continue;
@@ -1204,13 +1201,6 @@ fn run_worker(
                 }
             }
         }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_error_popup(message: &str) {
-    if !crate::tui::requested() && !crate::tui::only_terminal() {
-        crate::utils::message_box(crate::APP_NAME, message);
     }
 }
 
