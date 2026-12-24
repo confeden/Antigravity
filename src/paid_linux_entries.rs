@@ -57,12 +57,70 @@ pub(crate) fn is_agent_cli(app: PaidApp) -> bool {
     AGENT_CLIS.iter().any(|spec| spec.app == app)
 }
 
-fn desktop_name(app: PaidApp) -> Option<&'static str> {
+pub(crate) fn desktop_names(app: PaidApp) -> &'static [&'static str] {
     match app {
-        PaidApp::AntigravityDesktop => Some("antigravity.desktop"),
-        PaidApp::AntigravityIde => Some("antigravity-ide.desktop"),
-        _ => None,
+        PaidApp::AntigravityDesktop => &["antigravity-app.desktop", "antigravity.desktop"],
+        PaidApp::AntigravityIde => &["antigravity-ide.desktop"],
+        _ => &[],
     }
+}
+
+fn preferred_desktop_names(app: PaidApp, target: &Path) -> &'static [&'static str] {
+    if app == PaidApp::AntigravityDesktop {
+        if target.file_name().and_then(|n| n.to_str()) == Some("antigravity-app") {
+            &["antigravity-app.desktop", "antigravity.desktop"]
+        } else {
+            &["antigravity.desktop", "antigravity-app.desktop"]
+        }
+    } else {
+        desktop_names(app)
+    }
+}
+
+fn pick_desktop_name(
+    app: PaidApp,
+    target: &Path,
+    user_apps_dir: &Path,
+    xdg_data_dirs: Option<&std::ffi::OsStr>,
+) -> Option<&'static str> {
+    let candidates = preferred_desktop_names(app, target);
+    if candidates.is_empty() {
+        return None;
+    }
+    let dirs = xdg_data_dirs
+        .filter(|value| !value.is_empty())
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let system_dirs: Vec<PathBuf> = std::env::split_paths(&dirs)
+        .filter(|path| path.is_absolute())
+        .collect();
+    candidates
+        .iter()
+        .copied()
+        .find(|name| {
+            fs::symlink_metadata(user_apps_dir.join(name)).is_ok()
+                || system_dirs
+                    .iter()
+                    .any(|dir| dir.join("applications").join(name).is_file())
+        })
+        .or(Some(candidates[0]))
+}
+
+fn restore_desktop_entry(path: &Path) -> io::Result<bool> {
+    let original = read_user_entry(path)?;
+    let Some(saved) = original
+        .as_ref()
+        .and_then(|(text, _)| text.lines().next()?.strip_prefix(DESKTOP_MARK))
+    else {
+        return Ok(false);
+    };
+    let saved: Option<(String, u32)> = serde_json::from_str(saved)?;
+    if let Some((text, mode)) = saved {
+        atomic_entry(path, &text, mode)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(true)
 }
 
 pub(super) fn desktop_path(name: &str) -> io::Result<PathBuf> {
@@ -241,12 +299,15 @@ pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
                     .and_then(|row| row.path.as_deref())
             };
             let found = crate::paid_linux::executable(app, install).is_some();
-            let active = if let Some(name) = desktop_name(app) {
-                desktop_path(name)
-                    .and_then(|path| read_user_entry(&path))
-                    .is_ok_and(|entry| {
-                        entry.is_some_and(|(text, _)| text.starts_with(DESKTOP_MARK))
-                    })
+            let desktop = desktop_names(app);
+            let active = if !desktop.is_empty() {
+                desktop.iter().any(|name| {
+                    desktop_path(name)
+                        .and_then(|path| read_user_entry(&path))
+                        .is_ok_and(|entry| {
+                            entry.is_some_and(|(text, _)| text.starts_with(DESKTOP_MARK))
+                        })
+                })
             } else if let Some(spec) = cli_spec(app) {
                 install.is_some_and(|dir| cli_wrapper(&dir.join(spec.name)))
                     || shadow_cli_path(spec.name)
@@ -270,30 +331,40 @@ pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Resul
         return crate::gemini_linux::set(paid);
     }
     let launcher = fs::canonicalize(std::env::current_exe()?)?;
-    if let Some(name) = desktop_name(app) {
-        let path = desktop_path(name)?;
-        let original = read_user_entry(&path)?;
-        let saved = original
-            .as_ref()
-            .and_then(|(text, _)| text.lines().next()?.strip_prefix(DESKTOP_MARK));
-        if let Some(saved) = saved {
-            if !paid {
-                let saved: Option<(String, u32)> = serde_json::from_str(saved)?;
-                if let Some((text, mode)) = saved {
-                    atomic_entry(&path, &text, mode)?;
-                } else {
-                    fs::remove_file(&path)?;
-                }
-            }
-            return Ok(());
-        }
+    let desktop = desktop_names(app);
+    if !desktop.is_empty() {
         if !paid {
+            for name in desktop {
+                let path = desktop_path(name)?;
+                restore_desktop_entry(&path)?;
+            }
             return Ok(());
         }
         let target = crate::paid_linux::executable(app, install)
             .ok_or_else(|| io::Error::other("Исполняемый файл Antigravity не найден."))?;
+        let first_path = desktop_path(desktop[0])?;
+        let user_apps_dir = first_path
+            .parent()
+            .ok_or_else(|| io::Error::other("Каталог данных пользователя недоступен."))?;
+        let xdg_dirs = std::env::var_os("XDG_DATA_DIRS");
+        let name = pick_desktop_name(app, &target, user_apps_dir, xdg_dirs.as_deref())
+            .ok_or_else(|| io::Error::other("Приложение недоступно для PAID на Linux."))?;
+        let path = desktop_path(name)?;
+        let original = read_user_entry(&path)?;
+        let already_managed = original
+            .as_ref()
+            .and_then(|(text, _)| text.lines().next())
+            .is_some_and(|line| line.starts_with(DESKTOP_MARK));
+        if already_managed {
+            for other in desktop.iter().copied().filter(|other| *other != name) {
+                if let Ok(other_path) = desktop_path(other) {
+                    let _ = restore_desktop_entry(&other_path);
+                }
+            }
+            return Ok(());
+        }
         let source = original.as_ref().map(|(text, _)| text.clone()).or_else(|| {
-            let dirs = std::env::var_os("XDG_DATA_DIRS")
+            let dirs = xdg_dirs
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
             std::env::split_paths(&dirs)
@@ -305,6 +376,11 @@ pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Resul
             fs::create_dir_all(parent)?;
         }
         atomic_entry(&path, &entry, original.map_or(0o644, |(_, mode)| mode))?;
+        for other in desktop.iter().copied().filter(|other| *other != name) {
+            if let Ok(other_path) = desktop_path(other) {
+                let _ = restore_desktop_entry(&other_path);
+            }
+        }
         return Ok(());
     }
     let Some(spec) = cli_spec(app) else {
@@ -336,10 +412,12 @@ pub(crate) fn restore(installs: &[PathBuf]) -> Vec<String> {
         errors.push(format!("Gemini: {error}"));
     }
     for app in [PaidApp::AntigravityDesktop, PaidApp::AntigravityIde] {
-        let managed = desktop_name(app)
-            .and_then(|name| desktop_path(name).ok())
-            .and_then(|path| read_user_entry(&path).ok().flatten())
-            .is_some_and(|(text, _)| text.starts_with(DESKTOP_MARK));
+        let managed = desktop_names(app).iter().any(|name| {
+            desktop_path(name)
+                .ok()
+                .and_then(|path| read_user_entry(&path).ok().flatten())
+                .is_some_and(|(text, _)| text.starts_with(DESKTOP_MARK))
+        });
         if managed {
             if let Err(error) = set(app, None, false) {
                 errors.push(format!("{}: {error}", app.label()));
@@ -863,6 +941,114 @@ mod tests {
 
         set_cli_in(CODEX, &local_bin, &launcher, false, &home, Some(path_env.as_os_str())).unwrap();
         assert!(!shadow.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desktop_entry_renders_antigravity_app_from_system_entry() {
+        let original = "[Desktop Entry]\n\
+            Name=Antigravity App\n\
+            Exec=/opt/Antigravity/antigravity-app %U\n\
+            Terminal=false\n\
+            Type=Application\n\
+            Icon=antigravity-app\n\
+            StartupWMClass=antigravity-app\n\
+            GenericName=Agentic Desktop Application\n\
+            Comment=Antigravity - Agentic Desktop Application\n\
+            MimeType=x-scheme-handler/antigravity;\n\
+            Categories=Development;\n";
+        let entry = render_desktop(
+            PaidApp::AntigravityDesktop,
+            Path::new("/opt/antigravity/ag_unlocker"),
+            Path::new("/opt/Antigravity/antigravity-app"),
+            Some(original),
+            &None,
+        )
+        .unwrap();
+        assert_eq!(
+            entry.lines().next().unwrap(),
+            format!("{DESKTOP_MARK}null")
+        );
+        assert!(entry.contains(
+            "Exec=\"/opt/antigravity/ag_unlocker\" --paid-launch --gui antigravity-desktop -- %U\n"
+        ));
+        assert!(entry.contains("Icon=antigravity-app\n"));
+        assert!(entry.contains("StartupWMClass=antigravity-app\n"));
+        assert!(entry.contains("MimeType=x-scheme-handler/antigravity;\n"));
+    }
+
+    #[test]
+    fn pick_desktop_name_matches_antigravity_app_and_legacy_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "ag_pick_desktop_{}",
+            crate::paid::next_conn_id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let user_apps = base.join("user_apps");
+        let sys_root = base.join("sys");
+        let sys_apps = sys_root.join("applications");
+        fs::create_dir_all(&user_apps).unwrap();
+        fs::create_dir_all(&sys_apps).unwrap();
+        let xdg = sys_root.as_os_str();
+
+        // 2. antigravity-app binary + no system .desktop -> antigravity-app.desktop
+        assert_eq!(
+            pick_desktop_name(
+                PaidApp::AntigravityDesktop,
+                Path::new("/opt/Antigravity/antigravity-app"),
+                &user_apps,
+                Some(xdg),
+            ),
+            Some("antigravity-app.desktop")
+        );
+
+        // 4. legacy antigravity binary + no system .desktop -> antigravity.desktop
+        assert_eq!(
+            pick_desktop_name(
+                PaidApp::AntigravityDesktop,
+                Path::new("/opt/Antigravity/antigravity"),
+                &user_apps,
+                Some(xdg),
+            ),
+            Some("antigravity.desktop")
+        );
+
+        // 3. legacy antigravity binary + system antigravity.desktop -> antigravity.desktop
+        fs::write(sys_apps.join("antigravity.desktop"), b"[Desktop Entry]\n").unwrap();
+        assert_eq!(
+            pick_desktop_name(
+                PaidApp::AntigravityDesktop,
+                Path::new("/opt/Antigravity/antigravity"),
+                &user_apps,
+                Some(xdg),
+            ),
+            Some("antigravity.desktop")
+        );
+
+        // 1. antigravity-app binary + system antigravity-app.desktop -> antigravity-app.desktop
+        fs::write(sys_apps.join("antigravity-app.desktop"), b"[Desktop Entry]\n").unwrap();
+        assert_eq!(
+            pick_desktop_name(
+                PaidApp::AntigravityDesktop,
+                Path::new("/opt/Antigravity/antigravity-app"),
+                &user_apps,
+                Some(xdg),
+            ),
+            Some("antigravity-app.desktop")
+        );
+
+        // 5. antigravity-app binary + both system antigravity-app.desktop and legacy user antigravity.desktop -> prefers antigravity-app.desktop
+        fs::write(user_apps.join("antigravity.desktop"), b"[Desktop Entry]\n").unwrap();
+        assert_eq!(
+            pick_desktop_name(
+                PaidApp::AntigravityDesktop,
+                Path::new("/opt/Antigravity/antigravity-app"),
+                &user_apps,
+                Some(xdg),
+            ),
+            Some("antigravity-app.desktop")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1906,7 +1906,11 @@ fn integration_row(
                     && (paid_eligible || paid_on);
                 let tip = if !status.found && !status.active {
                     if row.path.is_some() {
-                        "Сетевые компоненты для PAID не найдены"
+                        if cfg!(target_os = "linux") {
+                            "Исполняемый файл для PAID не найден"
+                        } else {
+                            "Сетевые компоненты для PAID не найдены"
+                        }
                     } else {
                         "Приложение не найдено"
                     }

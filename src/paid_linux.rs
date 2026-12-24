@@ -134,18 +134,24 @@ pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf
         };
         return crate::paid_linux_entries::agent_native(spec, entry);
     }
-    let name = match app {
-        PaidApp::AntigravityDesktop => "antigravity",
-        PaidApp::AntigravityIde => "antigravity-ide",
-        PaidApp::AntigravityCli => "agy",
-        _ => return None,
-    };
-    let mut path = install?.join(name);
-    if app == PaidApp::AntigravityCli {
-        path = crate::paid_linux_entries::native_cli(path);
-        path = crate::patch_binary::resolve_cli_wrapper(&path);
+    let dir = install?;
+    match app {
+        PaidApp::AntigravityDesktop => ["antigravity-app", "antigravity", "Antigravity"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file()),
+        PaidApp::AntigravityIde => {
+            let path = dir.join("antigravity-ide");
+            path.is_file().then_some(path)
+        }
+        PaidApp::AntigravityCli => {
+            let mut path = dir.join("agy");
+            path = crate::paid_linux_entries::native_cli(path);
+            path = crate::patch_binary::resolve_cli_wrapper(&path);
+            path.is_file().then_some(path)
+        }
+        _ => None,
     }
-    path.is_file().then_some(path)
 }
 
 fn already_running(executable: &Path, backends: &[PathBuf]) -> io::Result<bool> {
@@ -638,17 +644,17 @@ fn existing_shortcut_no_sandbox(app: PaidApp) -> bool {
     else {
         return false;
     };
-    let name = if app == PaidApp::AntigravityIde {
-        "antigravity-ide.desktop"
-    } else {
-        "antigravity.desktop"
-    };
-    fs::read_to_string(data.join("applications").join(name)).is_ok_and(|source| {
-        source
-            .lines()
-            .filter_map(|line| line.strip_prefix("Exec="))
-            .any(|line| line.split_whitespace().any(|arg| arg == "--no-sandbox"))
-    })
+    let apps_dir = data.join("applications");
+    crate::paid_linux_entries::desktop_names(app)
+        .iter()
+        .any(|name| {
+            fs::read_to_string(apps_dir.join(name)).is_ok_and(|source| {
+                source
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("Exec="))
+                    .any(|line| line.split_whitespace().any(|arg| arg == "--no-sandbox"))
+            })
+        })
 }
 
 pub(crate) fn run() -> i32 {
@@ -877,5 +883,45 @@ mod tests {
             waited >= Duration::from_millis(50),
             "expected lock_prepare to wait for holder release, waited {waited:?}"
         );
+    }
+
+    #[test]
+    fn executable_finds_antigravity_app_and_legacy_names() {
+        let base = std::env::temp_dir().join(format!(
+            "ag_paid_linux_exec_{}",
+            crate::paid::next_conn_id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_new = base.join("new");
+        let dir_legacy = base.join("legacy");
+        let dir_cap = base.join("cap");
+        let dir_both = base.join("both");
+        for dir in [&dir_new, &dir_legacy, &dir_cap, &dir_both] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(dir_new.join("antigravity-app"), b"bin").unwrap();
+        fs::write(dir_legacy.join("antigravity"), b"bin").unwrap();
+        fs::write(dir_cap.join("Antigravity"), b"bin").unwrap();
+        fs::write(dir_both.join("antigravity-app"), b"bin").unwrap();
+        fs::write(dir_both.join("antigravity"), b"bin").unwrap();
+
+        assert_eq!(
+            executable(PaidApp::AntigravityDesktop, Some(&dir_new)),
+            Some(dir_new.join("antigravity-app"))
+        );
+        assert_eq!(
+            executable(PaidApp::AntigravityDesktop, Some(&dir_legacy)),
+            Some(dir_legacy.join("antigravity"))
+        );
+        assert_eq!(
+            executable(PaidApp::AntigravityDesktop, Some(&dir_cap)),
+            Some(dir_cap.join("Antigravity"))
+        );
+        assert_eq!(
+            executable(PaidApp::AntigravityDesktop, Some(&dir_both)),
+            Some(dir_both.join("antigravity-app"))
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

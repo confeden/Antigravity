@@ -171,7 +171,8 @@ fn is_install_root(path: &Path) -> bool {
     }
     // Linux/macOS launcher names (no extension).
     #[cfg(not(target_os = "windows"))]
-    if path.join("antigravity").is_file()
+    if path.join("antigravity-app").is_file()
+        || path.join("antigravity").is_file()
         || path.join("Antigravity").is_file()
         || path.join("antigravity-ide").is_file()
     {
@@ -281,6 +282,7 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         for name in [
             "Antigravity",
             "Antigravity IDE",
+            "antigravity-app",
             "antigravity",
             "antigravity-ide",
         ] {
@@ -292,6 +294,7 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         let h = PathBuf::from(&home);
         v.push(h.join(".local/share/Antigravity"));
         v.push(h.join(".local/share/Antigravity IDE"));
+        v.push(h.join(".local/share/antigravity-app"));
         v.push(h.join(".local/share/antigravity"));
         v.push(h.join(".local/share/antigravity-ide"));
         v.push(h.join("Antigravity"));
