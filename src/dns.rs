@@ -562,13 +562,18 @@ const PROBE_BUDGET: Duration = Duration::from_secs(25);
 /// milliseconds when they answer at all.
 const HELPER_LIMIT: Duration = Duration::from_secs(15);
 
-/// The DNS/NRPT layer is the last part of the Linux port (kb/patch.md). Until it
-/// lands, the binary/JS patch is what lifts the gate on a permitted exit, and
-/// this reports "not done" so the caller can say so rather than half-running the
-/// Windows path.
+/// System NRPT rules are Windows-only; on macOS and Linux the local proxy
+/// service (`ag_proxy`) resolves gate hosts directly via its DoH/DoT pool.
 #[cfg(not(target_os = "windows"))]
 pub fn setup_dns_nrpt() -> Result<DnsOutcome, String> {
-    Err("DNS-слой на Linux пока не портирован".to_string())
+    #[cfg(target_os = "macos")]
+    {
+        Err("Системные правила DNS (NRPT) на macOS не используются".to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Системные правила DNS (NRPT) на Linux не используются".to_string())
+    }
 }
 
 #[cfg(target_os = "windows")]

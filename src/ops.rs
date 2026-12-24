@@ -1818,7 +1818,13 @@ fn dns_state(
                 State::Off
             }
         }
-        (false, true) => State::Partial("служба работает, правил нет".into()),
+        (false, true) => {
+            if cfg!(target_os = "windows") {
+                State::Partial("служба работает, правил нет".into())
+            } else {
+                State::On
+            }
+        }
         (false, false) => {
             if !admin && cfg!(target_os = "windows") {
                 State::Blocked("нужны права администратора".into())
@@ -2172,8 +2178,11 @@ fn enable_all(ctx: &mut Ctx) {
         );
         return;
     }
-    let dns_on =
-        dns::is_nrpt_applied() && background::is_running() && !background::relay_is_outdated();
+    let dns_on = if cfg!(target_os = "windows") {
+        dns::is_nrpt_applied() && background::is_running() && !background::relay_is_outdated()
+    } else {
+        ctx.settings.dns && background::is_running() && !background::relay_is_outdated()
+    };
     if !dns_on {
         if !admin {
             // Said only when it is actually missing: the card offers this button
@@ -2786,30 +2795,34 @@ fn enable_dns(ctx: &mut Ctx) {
         }
     }
 
-    match dns::setup_dns_nrpt() {
-        Ok(outcome) => {
-            dns::invalidate_cache();
-            // The rules are in; what the client cached before them is not ours
-            // to keep (G75). The relay does the same at its own start.
-            dns::flush_client_cache();
-            if outcome.stood_down_for_vpn {
-                // Not a failure, and not "on" either: with the client measured
-                // inside a tunnel the rules would override the resolver the user
-                // turned on, and the substituted address is reached through the
-                // tunnel anyway (D13, G26, G29).
-                ctx.log(
-                    Level::Warn,
-                    "Обнаружен активный VPN, через который идёт Antigravity — \
-                     правила DNS не создавались. Выключите VPN и включите переключатель заново.",
-                );
-            } else {
-                ctx.log(Level::Ok, "Правила DNS установлены.");
+    // System NRPT rules exist on Windows only; on macOS/Linux `ag_proxy`
+    // resolves gate hosts through its DoH/DoT pool without port-53 rules.
+    if cfg!(target_os = "windows") {
+        match dns::setup_dns_nrpt() {
+            Ok(outcome) => {
+                dns::invalidate_cache();
+                // The rules are in; what the client cached before them is not ours
+                // to keep (G75). The relay does the same at its own start.
+                dns::flush_client_cache();
+                if outcome.stood_down_for_vpn {
+                    // Not a failure, and not "on" either: with the client measured
+                    // inside a tunnel the rules would override the resolver the user
+                    // turned on, and the substituted address is reached through the
+                    // tunnel anyway (D13, G26, G29).
+                    ctx.log(
+                        Level::Warn,
+                        "Обнаружен активный VPN, через который идёт Antigravity — \
+                         правила DNS не создавались. Выключите VPN и включите переключатель заново.",
+                    );
+                } else {
+                    ctx.log(Level::Ok, "Правила DNS установлены.");
+                }
+                if let Some(note) = dns::outcome_note(&outcome) {
+                    ctx.log(Level::Info, strip_ansi(&note));
+                }
             }
-            if let Some(note) = dns::outcome_note(&outcome) {
-                ctx.log(Level::Info, strip_ansi(&note));
-            }
+            Err(e) => ctx.log(Level::Err, format!("Правила DNS не установлены: {}", e)),
         }
-        Err(e) => ctx.log(Level::Err, format!("Правила DNS не установлены: {}", e)),
     }
 
     // Local proxy is always kept active alongside bypass methods, and auto-patch
@@ -2841,9 +2854,11 @@ fn disable_dns(ctx: &mut Ctx) {
     }
 
     // I45: both steps run regardless of what the first one did.
-    dns::remove_dns_nrpt();
-    dns::invalidate_cache();
-    ctx.log(Level::Ok, "Правила DNS сняты.");
+    if cfg!(target_os = "windows") {
+        dns::remove_dns_nrpt();
+        dns::invalidate_cache();
+        ctx.log(Level::Ok, "Правила DNS сняты.");
+    }
     if keep_relay {
         ctx.log(
             Level::Info,
@@ -3494,8 +3509,13 @@ mod tests {
     fn a_service_running_for_a_route_does_not_pin_the_dns_switch_on() {
         let off = dns_state(true, false, true, None, true, false);
         assert!(!off.is_on());
-        let broken = dns_state(true, false, true, None, true, true);
-        assert!(broken.is_on());
+        let wanted = dns_state(true, false, true, None, true, true);
+        assert!(wanted.is_on());
+        if cfg!(target_os = "windows") {
+            assert_eq!(wanted, State::Partial("служба работает, правил нет".into()));
+        } else {
+            assert_eq!(wanted, State::On);
+        }
     }
 
     #[cfg(target_os = "windows")]
