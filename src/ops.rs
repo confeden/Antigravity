@@ -208,6 +208,7 @@ pub struct Status {
     pub paid_linux_direct_net: bool,
     pub paid_direct_bypass: String,
     pub telemetry_disable_claude: bool,
+    pub claude_telemetry_offer: bool,
     pub relay_outdated: bool,
     /// Whether the relay task is registered *and* running. The raw fact, kept
     /// beside the `dns` row that already folds it into a verdict: the gate strip
@@ -311,6 +312,8 @@ pub enum Cmd {
     SetPaidDirectBypass(String),
     /// Toggle safe telemetry disabling for Claude (Code and Desktop).
     SetTelemetryDisableClaude(bool),
+    /// Dismiss the one-time Overview offer to disable telemetry for a newly installed Claude.
+    DismissTelemetryOfferClaude,
     /// Background completion of `telemetry::sync_claude_async`.
     TelemetrySynced {
         enabled: bool,
@@ -526,18 +529,23 @@ fn run_worker(
     push_status(&mut ctx, Scan::Deep);
     ctx.busy(None);
 
-    {
+    let claude_installed = ctx
+        .last
+        .as_ref()
+        .is_some_and(|s| claude_is_installed(&s.paid_apps));
+    if settle_telemetry_defaults_for(&mut ctx.settings, claude_installed) {
+        ctx.settings.save();
+        push_status(&mut ctx, Scan::Settings);
+    }
+    if ctx.settings.telemetry_disable_claude {
         let back = own.clone();
-        crate::telemetry::sync_claude_async(
-            ctx.settings.telemetry_disable_claude,
-            move |enabled, report| {
-                let _ = back.send(Cmd::TelemetrySynced {
-                    enabled,
-                    report,
-                    explicit: false,
-                });
-            },
-        );
+        crate::telemetry::sync_claude_async(true, move |enabled, report| {
+            let _ = back.send(Cmd::TelemetrySynced {
+                enabled,
+                report,
+                explicit: false,
+            });
+        });
     }
 
     let housekeeping_changed = startup_housekeeping(&mut ctx);
@@ -591,8 +599,13 @@ fn run_worker(
                 (ctx.wake)();
             }
             Cmd::SetTelemetryDisableClaude(on) => {
-                if ctx.settings.telemetry_disable_claude != on {
+                let changed = ctx.settings.telemetry_disable_claude != on
+                    || ctx.settings.telemetry_claude_init
+                        != crate::settings::TelemetryInit::Settled;
+                if changed {
                     ctx.settings.telemetry_disable_claude = on;
+                    ctx.settings.telemetry_claude_init =
+                        crate::settings::TelemetryInit::Settled;
                     ctx.settings.save();
                     push_status(&mut ctx, Scan::Settings);
                     let back = own.clone();
@@ -603,6 +616,16 @@ fn run_worker(
                             explicit: true,
                         });
                     });
+                }
+            }
+            Cmd::DismissTelemetryOfferClaude => {
+                if ctx.settings.telemetry_claude_init
+                    != crate::settings::TelemetryInit::Settled
+                {
+                    ctx.settings.telemetry_claude_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
                 }
             }
             Cmd::TelemetrySynced {
@@ -1467,6 +1490,8 @@ impl Status {
         self.paid_linux_direct_net = s.paid_linux_direct_net;
         self.paid_direct_bypass.clone_from(&s.paid_direct_bypass);
         self.telemetry_disable_claude = s.telemetry_disable_claude;
+        self.claude_telemetry_offer =
+            s.should_offer_claude_telemetry(claude_is_installed(&self.paid_apps));
         self.dns_rotation = if s.rotate_providers {
             State::On
         } else {
@@ -1488,6 +1513,30 @@ impl Status {
             .collect();
         self
     }
+}
+
+fn claude_is_installed(paid_apps: &[crate::paid::PaidAppStatus]) -> bool {
+    crate::telemetry::is_claude_present_real()
+        || paid_apps.iter().any(|r| {
+            matches!(
+                r.app,
+                crate::paid::PaidApp::ClaudeCode | crate::paid::PaidApp::ClaudeDesktop
+            ) && r.found
+        })
+}
+
+fn settle_telemetry_defaults_for(settings: &mut Settings, claude_installed: bool) -> bool {
+    if settings.telemetry_claude_init != crate::settings::TelemetryInit::Unsettled {
+        return false;
+    }
+    if claude_installed {
+        settings.telemetry_disable_claude = true;
+        settings.telemetry_claude_init = crate::settings::TelemetryInit::Settled;
+    } else {
+        settings.telemetry_disable_claude = false;
+        settings.telemetry_claude_init = crate::settings::TelemetryInit::AbsentAtInit;
+    }
+    true
 }
 
 fn on_off(v: bool) -> State {
@@ -1618,6 +1667,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         paid_linux_direct_net: false,
         paid_direct_bypass: String::new(),
         telemetry_disable_claude: true,
+        claude_telemetry_offer: false,
         group_proxy: State::Off,
         own_proxy_configured: false,
         group_proxy_configured: false,
@@ -3560,6 +3610,7 @@ mod tests {
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
             relay_outdated: false,
             relay_running: false,
             rules: false,
@@ -3731,5 +3782,50 @@ mod tests {
             Some(&None),
             "expected startup auto-patch to clear Busy(None), got {busy_events:?}"
         );
+    }
+
+    #[test]
+    fn settle_telemetry_defaults_enables_only_when_claude_installed() {
+        let mut s_present = Settings::default();
+        assert!(settle_telemetry_defaults_for(&mut s_present, true));
+        assert!(s_present.telemetry_disable_claude);
+        assert_eq!(
+            s_present.telemetry_claude_init,
+            crate::settings::TelemetryInit::Settled
+        );
+        // Subsequent runs (e.g. app updates) never change settled state.
+        assert!(!settle_telemetry_defaults_for(&mut s_present, false));
+        assert!(s_present.telemetry_disable_claude);
+
+        let mut s_absent = Settings::default();
+        assert!(settle_telemetry_defaults_for(&mut s_absent, false));
+        assert!(!s_absent.telemetry_disable_claude);
+        assert_eq!(
+            s_absent.telemetry_claude_init,
+            crate::settings::TelemetryInit::AbsentAtInit
+        );
+        // Already settled as AbsentAtInit: must stay false and offer instead of flipping on.
+        assert!(!settle_telemetry_defaults_for(&mut s_absent, true));
+        assert!(!s_absent.telemetry_disable_claude);
+        assert!(s_absent.should_offer_claude_telemetry(true));
+    }
+
+    #[test]
+    fn claude_telemetry_offer_triggers_only_for_new_install_never_on_update_or_after_settle() {
+        let mut s = Settings::default();
+        s.telemetry_disable_claude = false;
+        s.telemetry_claude_init = crate::settings::TelemetryInit::AbsentAtInit;
+        assert!(!s.should_offer_claude_telemetry(false));
+        assert!(s.should_offer_claude_telemetry(true));
+
+        let mut settled = Settings::default();
+        settled.telemetry_disable_claude = false;
+        settled.telemetry_claude_init = crate::settings::TelemetryInit::Settled;
+        assert!(!settled.should_offer_claude_telemetry(true));
+
+        let mut enabled = Settings::default();
+        enabled.telemetry_disable_claude = true;
+        enabled.telemetry_claude_init = crate::settings::TelemetryInit::Settled;
+        assert!(!enabled.should_offer_claude_telemetry(true));
     }
 }

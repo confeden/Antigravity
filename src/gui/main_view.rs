@@ -86,6 +86,7 @@ pub(super) struct ViewState {
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
     confirm_force_patch: Option<(PathBuf, String)>,
+    telemetry_claude_info_open: bool,
     product_icons: std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
 }
 
@@ -1529,6 +1530,7 @@ const REPORT_SHOWN_FOR: Duration = Duration::from_secs(30);
 
 fn overview(app: &mut App, ui: &mut egui::Ui) {
     status_card(app, ui);
+    telemetry_offer_card(app, ui);
     ui.add_space(6.0);
     if ui.available_width() >= 620.0 {
         ui.scope(|ui| {
@@ -2664,32 +2666,101 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| advanced_network(app, ui));
 }
 
+const CLAUDE_TELEMETRY_INFO: &str = "Claude Code и Claude Desktop: отключает отчёты об ошибках и опросы, включает политику disableEssentialTelemetry в Desktop, блокирует сторонние хосты телеметрии в PAID, сбрасывает счётчики и некритичные ID, затирает sentry/Crashpad и блокирует запись в ~/.claude/telemetry. Удалённый доступ и автообновления сохраняются.\n\nПримечание: на полноту и эффективность отключения телеметрии не распространяется никаких гарантий — поведение и адреса сторонних приложений могут меняться с обновлениями.";
+
+fn telemetry_offer_card(app: &mut App, ui: &mut egui::Ui) {
+    if !app.status.as_ref().is_some_and(|s| s.claude_telemetry_offer) {
+        return;
+    }
+    let colors = theme::palette(ui);
+    let enabled = !app.is_busy();
+    ui.add_space(6.0);
+    widgets::card(ui, |ui| {
+        ui.label(
+            egui::RichText::new(
+                "Обнаружен установленный Claude (Code / Desktop). Отключить телеметрию?",
+            )
+            .size(13.5)
+            .strong(),
+        );
+        ui.label(
+            egui::RichText::new("Удалённый доступ и автообновления сохраняются.")
+                .size(12.0)
+                .color(colors.muted),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if widgets::primary(ui, "Отключить телеметрию", enabled).clicked() {
+                app.worker.send(Cmd::SetTelemetryDisableClaude(true));
+            }
+            if ui
+                .add_enabled(enabled, egui::Button::new("Не напоминать"))
+                .clicked()
+            {
+                app.worker.send(Cmd::DismissTelemetryOfferClaude);
+            }
+        });
+    });
+}
+
 fn telemetry_settings_section(app: &mut App, ui: &mut egui::Ui) {
     section_title(ui, "Отключить телеметрию");
     let colors = theme::palette(ui);
     let enabled = !app.is_busy();
-    let hint = "Claude Code и Claude Desktop: отключает отчёты об ошибках и опросы, включает политику disableEssentialTelemetry в Desktop, блокирует сторонние хосты телеметрии в PAID, сбрасывает счётчики и некритичные ID, затирает sentry/Crashpad и блокирует запись в ~/.claude/telemetry. Удалённый доступ и автообновления сохраняются.";
     if widgets::switch_row(
         ui,
         &mut app.telemetry_disable_claude,
         enabled,
         "Claude (Code и Desktop)",
         |ui| {
-            control_label(ui, widgets::SETTINGS, "Claude (Code и Desktop)", hint);
-            ui.label(egui::RichText::new(hint).size(12.0).color(colors.muted));
+            ui.horizontal(|ui| {
+                control_label(
+                    ui,
+                    widgets::SETTINGS,
+                    "Claude (Code и Desktop)",
+                    CLAUDE_TELEMETRY_INFO,
+                );
+                let info_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("(i)")
+                                .size(11.5)
+                                .color(if app.main_view.telemetry_claude_info_open {
+                                    colors.accent_text
+                                } else {
+                                    colors.muted
+                                }),
+                        )
+                        .frame_when_inactive(false)
+                        .min_size(egui::vec2(22.0, 20.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(CLAUDE_TELEMETRY_INFO);
+                if info_btn.clicked() {
+                    app.main_view.telemetry_claude_info_open =
+                        !app.main_view.telemetry_claude_info_open;
+                }
+            });
         },
     ) {
         app.worker
             .send(Cmd::SetTelemetryDisableClaude(app.telemetry_disable_claude));
     }
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new(
-            "Примечание: на полноту и эффективность отключения телеметрии не распространяется никаких гарантий — поведение и адреса сторонних приложений могут меняться с обновлениями.",
-        )
-        .size(11.5)
-        .color(colors.muted),
-    );
+    if app.main_view.telemetry_claude_info_open {
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(colors.sunken)
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(CLAUDE_TELEMETRY_INFO)
+                        .size(12.0)
+                        .color(colors.muted),
+                );
+            });
+    }
 }
 
 fn proxy_configured(app: &App, cap: Cap) -> bool {
@@ -3784,6 +3855,7 @@ mod panel_tests {
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -3895,6 +3967,7 @@ mod panel_tests {
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: false,
@@ -4016,6 +4089,7 @@ mod panel_tests {
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4276,6 +4350,7 @@ mod panel_tests {
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4549,6 +4624,7 @@ mod panel_tests {
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -5053,6 +5129,7 @@ mod panel_tests {
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -5412,19 +5489,60 @@ mod panel_tests {
             .find(|(t, _)| t.contains("Claude (Code и Desktop)"))
             .map(|(_, r)| *r)
             .expect("missing Claude telemetry row");
-        let hint_rect = texts
-            .iter()
-            .find(|(t, _)| t.contains("Удалённый доступ и автообновления сохраняются"))
-            .map(|(_, r)| *r)
-            .expect("missing Claude telemetry hint");
+        // Long text and disclaimer are hidden behind the (i) spoiler by default.
         assert!(
-            texts
+            !texts
                 .iter()
                 .any(|(t, _)| t.contains("не распространяется никаких гарантий")),
-            "missing no-warranty disclaimer: {texts:?}"
+            "disclaimer should be collapsed by default: {texts:?}"
         );
-        let row_top = label_rect.top() - 4.0;
-        let row_bottom = hint_rect.bottom() + 4.0;
+        let info_pos = texts
+            .iter()
+            .find(|(t, _)| t.trim() == "(i)")
+            .map(|(_, r)| r.center())
+            .expect("missing (i) button");
+        let _ = run_settings(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(info_pos),
+                egui::Event::PointerButton {
+                    pos: info_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.22,
+        );
+        let _ = run_settings(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(info_pos),
+                egui::Event::PointerButton {
+                    pos: info_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.24,
+        );
+        let (expanded_texts, _) = run_settings(&mut app, Vec::new(), 0.26);
+        assert!(
+            expanded_texts
+                .iter()
+                .any(|(t, _)| t.contains("disableEssentialTelemetry")),
+            "spoiler should show disableEssentialTelemetry: {expanded_texts:?}"
+        );
+        assert!(
+            expanded_texts
+                .iter()
+                .any(|(t, _)| t.contains("не распространяется никаких гарантий")),
+            "spoiler should show disclaimer: {expanded_texts:?}"
+        );
+
+        let row_top = label_rect.top() - 6.0;
+        let row_bottom = label_rect.bottom() + 6.0;
         let click_pos = rects
             .iter()
             .find(|r| {
@@ -5471,5 +5589,122 @@ mod panel_tests {
             Ok(Cmd::SetTelemetryDisableClaude(false)) => {}
             other => panic!("expected Cmd::SetTelemetryDisableClaude(false), got {}", other.is_ok()),
         }
+    }
+
+    #[test]
+    fn overview_shows_claude_telemetry_offer_only_when_flag_is_set() {
+        let (mut app, rx) = force_patch_test_app();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let run_card = |app: &mut App, events: Vec<egui::Event>, time: f64| {
+            let mut texts = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(940.0, 400.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        telemetry_offer_card(app, ui);
+                    });
+                },
+            );
+            for shape in &out.shapes {
+                if let egui::epaint::Shape::Text(text) = &shape.shape {
+                    texts.push((text.galley.job.text.clone(), text.visual_bounding_rect()));
+                }
+            }
+            out.textures_delta.clear();
+            texts
+        };
+
+        // Hidden when flag is false.
+        let hidden = run_card(&mut app, Vec::new(), 0.1);
+        assert!(hidden.is_empty(), "expected hidden card: {hidden:?}");
+
+        // Visible when flag is true.
+        app.status = Some(crate::ops::Status {
+            admin: true,
+            installs: Vec::new(),
+            client_patch: State::On,
+            watchdog: State::On,
+            dns: State::On,
+            local_proxy: State::On,
+            own_proxy: State::Off,
+            group_proxy: State::Off,
+            own_proxy_configured: false,
+            group_proxy_configured: false,
+            dns_rotation: State::On,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
+            telemetry_disable_claude: false,
+            claude_telemetry_offer: true,
+            relay_outdated: false,
+            relay_running: true,
+            rules: true,
+            providers: Vec::new(),
+            paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
+            relay_egress: None,
+        });
+        let _ = run_card(&mut app, Vec::new(), 0.2);
+        let shown = run_card(&mut app, Vec::new(), 0.3);
+        let enable_pos = shown
+            .iter()
+            .find(|(t, _)| t == "Отключить телеметрию")
+            .map(|(_, r)| r.center())
+            .expect("missing enable button");
+        let dismiss_pos = shown
+            .iter()
+            .find(|(t, _)| t == "Не напоминать")
+            .map(|(_, r)| r.center())
+            .expect("missing dismiss button");
+
+        for (pos, t) in [(enable_pos, 0.4), (dismiss_pos, 0.6)] {
+            let _ = run_card(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                t,
+            );
+            let _ = run_card(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                t + 0.1,
+            );
+        }
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::SetTelemetryDisableClaude(true))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::DismissTelemetryOfferClaude)
+        ));
     }
 }

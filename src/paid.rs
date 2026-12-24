@@ -5619,7 +5619,7 @@ mod tests {
     fn telemetry_mask_matches_o11y_and_otel_only() {
         assert!(is_blocked_telemetry_host("67713089.otel.gitlab-o11y.com"));
         assert!(is_blocked_telemetry_host("GITLAB-O11Y.com."));
-        assert!(is_blocked_telemetry_host("o1.ingest.sentry.io"));
+        assert!(is_blocked_telemetry_host_with("o1.ingest.sentry.io", true));
         assert!(is_blocked_telemetry_host("otel.example.org"));
         assert!(!is_blocked_telemetry_host("evilsentry.io"));
         assert!(!is_blocked_telemetry_host("daily-cloudcode-pa.googleapis.com"));

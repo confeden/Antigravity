@@ -221,6 +221,10 @@ fn is_claude_present(paths: &ClaudePaths) -> bool {
     paths.config_dir.exists() || paths.state_json.exists() || !paths.desktop_dirs.is_empty()
 }
 
+pub fn is_claude_present_real() -> bool {
+    real_claude_paths().is_some_and(|paths| is_claude_present(&paths))
+}
+
 /// Runs Claude telemetry sync asynchronously on a dedicated background thread.
 /// Calls are serialized with `CLAUDE_LOCK` and converge to the latest requested target.
 pub fn sync_claude_async(

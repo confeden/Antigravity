@@ -25,8 +25,17 @@ use std::time::Instant;
 
 const FILE_NAME: &str = "settings.json";
 
-fn default_true() -> bool {
-    true
+/// Settlement state for `telemetry_disable_claude`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryInit {
+    /// Not yet settled on this machine (first run or upgrade from older settings).
+    #[default]
+    Unsettled,
+    /// Settled while the app was not installed; offer in Overview if installed later.
+    AbsentAtInit,
+    /// Settled while installed or after explicit user toggle/dismiss; never re-prompt on updates.
+    Settled,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,8 +186,14 @@ pub struct Settings {
     pub paid_direct_bypass: String,
 
     /// Family "Отключить телеметрию": Claude (Claude Code + Claude Desktop).
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub telemetry_disable_claude: bool,
+
+    /// One-time settlement state so telemetry is auto-enabled only for apps that
+    /// were already installed, and newly installed apps get an Overview offer
+    /// without re-triggering on routine updates.
+    #[serde(default)]
+    pub telemetry_claude_init: TelemetryInit,
 }
 
 impl Default for Settings {
@@ -210,7 +225,8 @@ impl Default for Settings {
             paid_system_route: false,
             paid_linux_direct_net: false,
             paid_direct_bypass: String::new(),
-            telemetry_disable_claude: true,
+            telemetry_disable_claude: false,
+            telemetry_claude_init: TelemetryInit::Unsettled,
         }
     }
 }
@@ -289,6 +305,12 @@ impl Settings {
             self.disabled_providers.push(name.to_string());
         }
     }
+
+    pub fn should_offer_claude_telemetry(&self, claude_installed: bool) -> bool {
+        claude_installed
+            && !self.telemetry_disable_claude
+            && self.telemetry_claude_init == TelemetryInit::AbsentAtInit
+    }
 }
 
 /// What reading the file found. Missing and broken are told apart because they
@@ -328,6 +350,11 @@ fn parse(text: &str) -> Option<Settings> {
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let unrecorded = value.get("patch_declined").is_none();
     let group_unrecorded = value.get("group_proxy").is_none();
+    let tel_init_missing = value.get("telemetry_claude_init").is_none();
+    let tel_explicit_off = value
+        .get("telemetry_disable_claude")
+        .and_then(|v| v.as_bool())
+        == Some(false);
     let mut s: Settings = serde_json::from_value(value).ok()?;
     if unrecorded {
         s.patch_declined = !s.client_patch;
@@ -335,6 +362,9 @@ fn parse(text: &str) -> Option<Settings> {
     }
     if group_unrecorded || !s.group_proxy_configured() {
         s.group_proxy = s.group_proxy_configured();
+    }
+    if tel_init_missing && tel_explicit_off {
+        s.telemetry_claude_init = TelemetryInit::Settled;
     }
     Some(s)
 }
@@ -741,17 +771,44 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_disable_claude_defaults_to_true_and_round_trips() {
-        assert!(Settings::default().telemetry_disable_claude);
-        let legacy = parse(r#"{"dns": true}"#).unwrap();
-        assert!(legacy.telemetry_disable_claude);
+    fn telemetry_disable_claude_settles_and_round_trips() {
+        let def = Settings::default();
+        assert!(!def.telemetry_disable_claude);
+        assert_eq!(def.telemetry_claude_init, TelemetryInit::Unsettled);
 
-        let disabled = Settings {
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.telemetry_disable_claude);
+        assert_eq!(legacy.telemetry_claude_init, TelemetryInit::Unsettled);
+
+        let legacy_off = parse(r#"{"telemetry_disable_claude": false}"#).unwrap();
+        assert!(!legacy_off.telemetry_disable_claude);
+        assert_eq!(legacy_off.telemetry_claude_init, TelemetryInit::Settled);
+        assert!(!legacy_off.should_offer_claude_telemetry(true));
+
+        let absent = Settings {
             telemetry_disable_claude: false,
+            telemetry_claude_init: TelemetryInit::AbsentAtInit,
             ..Settings::default()
         };
-        let json = serde_json::to_string(&disabled).unwrap();
+        assert!(!absent.should_offer_claude_telemetry(false));
+        assert!(absent.should_offer_claude_telemetry(true));
+
+        let settled = Settings {
+            telemetry_disable_claude: false,
+            telemetry_claude_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!settled.should_offer_claude_telemetry(true));
+
+        let enabled = Settings {
+            telemetry_disable_claude: true,
+            telemetry_claude_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!enabled.should_offer_claude_telemetry(true));
+        let json = serde_json::to_string(&enabled).unwrap();
         let parsed = parse(&json).unwrap();
-        assert!(!parsed.telemetry_disable_claude);
+        assert!(parsed.telemetry_disable_claude);
+        assert_eq!(parsed.telemetry_claude_init, TelemetryInit::Settled);
     }
 }
