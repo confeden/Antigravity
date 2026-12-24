@@ -42,7 +42,7 @@ let channel;
 let sites = [];
 let requested = { mode: "OFF", reason: "pending", port: 0 };
 let state = { ...requested };
-let pac = "";
+let pac = null;
 let sequence = 0;
 let initialized = false;
 let google;
@@ -131,9 +131,16 @@ function setting(method, details) {
   });
 }
 
+function validPacUrl(url, port) {
+  if (typeof url !== "string" || !/^http:\/\/127\.0\.0\.1:\d+\/pac\?v=[a-f0-9]{1,64}$/.test(url)) return false;
+  return Number(url.slice(17, url.indexOf("/", 17))) === port;
+}
+
 function owns(value, expected) {
-  return !!expected && value.levelOfControl === "controlled_by_this_extension" &&
-    value.value?.mode === "pac_script" && value.value.pacScript?.data === expected;
+  if (!expected || value.levelOfControl !== "controlled_by_this_extension" || value.value?.mode !== "pac_script") return false;
+  return expected.url
+    ? value.value.pacScript?.url === expected.url
+    : value.value.pacScript?.data === expected.data;
 }
 
 function available(value) {
@@ -163,7 +170,7 @@ async function release() {
   // Remove only this extension's regular-profile layer, including one hidden
   // under a higher-priority policy. Never restore a snapshot over a user edit.
   cancelGoogle();
-  pac = "";
+  pac = null;
   try {
     await setting("clear", { scope });
   } finally {
@@ -174,9 +181,19 @@ async function release() {
 async function activate(next, replace = false) {
   const current = await setting("get", { incognito: false });
   if (replace ? !owns(current, pac) : !available(current)) return "conflict";
-  const script = buildPac(sites, next.mode, next.port, google?.port ? google : undefined);
-  await setting("set", { scope, value: { mode: "pac_script", pacScript: { data: script, mandatory: true } } });
-  pac = script;
+  let pacScript;
+  let marker;
+  if (next.pacUrl) {
+    if (!validPacUrl(next.pacUrl, next.port)) throw new Error("Invalid PAC URL");
+    pacScript = { url: next.pacUrl, mandatory: true };
+    marker = { url: next.pacUrl };
+  } else {
+    const script = buildPac(sites, next.mode, next.port, google?.port ? google : undefined);
+    pacScript = { data: script, mandatory: true };
+    marker = { data: script };
+  }
+  await setting("set", { scope, value: { mode: "pac_script", pacScript } });
+  pac = marker;
   if (!owns(await setting("get", { incognito: false }), pac)) {
     await release();
     return "conflict";
@@ -216,7 +233,7 @@ async function stopGoogle(notify = true) {
   if (!google) return;
   const active = google.port;
   cancelGoogle(notify);
-  if (active) await replaceGooglePac();
+  if (active && !state.pacUrl) await replaceGooglePac();
   else await display();
 }
 
@@ -239,6 +256,10 @@ async function googleReply(msg) {
   }
   if (google.port) return;
   if (!page || msg.port < 1024 || msg.port > 65535 || msg.port === state.port) return stopGoogle();
+  if (msg.pacUrl !== undefined) {
+    if (!validPacUrl(msg.pacUrl, state.port)) return stopGoogle();
+    state = { ...state, pacUrl: msg.pacUrl };
+  }
   google.port = msg.port;
   await replaceGooglePac();
   if (google && (!googleTab(google.tab) || Date.now() >= google.until)) return stopGoogle();
@@ -329,8 +350,25 @@ function enqueue(task) {
 
 async function apply(next) {
   requested = next;
-  const changed = state.mode !== next.mode || state.port !== next.port || state.reason !== next.reason;
+  const nextPacUrl = next.pacUrl || "";
+  const statePacUrl = state.pacUrl || "";
+  const changed = state.mode !== next.mode || state.port !== next.port ||
+    state.reason !== next.reason || statePacUrl !== nextPacUrl;
   if (!changed && state.reason !== "conflict") return;
+  // In-place PAC refresh (Nova PAC update or switching between composed URL
+  // and standalone script) avoids briefly exposing active AI tabs.
+  if (state.reason === "ready" && next.reason === "ready" &&
+      state.mode === next.mode && state.port === next.port && statePacUrl !== nextPacUrl) {
+    const conflict = await activate(next, true);
+    if (conflict) {
+      await release();
+      state = { ...next, reason: conflict };
+    } else {
+      state = { ...next, reason: "ready" };
+    }
+    await display();
+    return;
+  }
   await release();
   evidence.clear();
   navigations.clear();
@@ -356,7 +394,8 @@ function validState(msg) {
   return msg.type === "state" && msg.version === 1 && ["OFF", "FREE", "PAID"].includes(msg.mode) &&
     ["ready", "pending", "license", "system", "unknown", "listener", "legacy", "off"].includes(msg.reason) &&
     (msg.mode === "OFF") === (msg.reason === "off") &&
-    (msg.reason === "ready" ? Number.isInteger(msg.port) && msg.port >= 1024 && msg.port <= 65535 : msg.port === 0);
+    (msg.reason === "ready" ? Number.isInteger(msg.port) && msg.port >= 1024 && msg.port <= 65535 : msg.port === 0) &&
+    (msg.pacUrl === undefined || msg.pacUrl === null || (msg.reason === "ready" && validPacUrl(msg.pacUrl, msg.port)));
 }
 
 function onNative(msg) {
@@ -409,7 +448,12 @@ function connect() {
       void api.runtime.lastError;
       if (channel === active) disconnected();
     });
-    active.postMessage({ op: "watch", version: 1 });
+    const extVersion = api.runtime.getManifest?.()?.version;
+    active.postMessage(
+      typeof extVersion === "string" && extVersion
+        ? { op: "watch", version: 1, extVersion }
+        : { op: "watch", version: 1 }
+    );
   } catch {
     disconnected();
   }

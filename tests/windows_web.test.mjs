@@ -30,7 +30,7 @@ function port(name, sender) {
   };
 }
 
-async function start({ foreign = system() } = {}) {
+async function start({ foreign = system(), manifestVersion } = {}) {
   const settings = { onChange: event() };
   let layer, other = foreign, priority = false;
   const calls = [];
@@ -66,7 +66,7 @@ async function start({ foreign = system() } = {}) {
     },
     runtime: {
       id, getURL: name => "chrome-extension://" + id + "/" + name,
-      getManifest: () => ({ content_scripts: [{ matches: sites.flatMap(s =>
+      getManifest: () => ({ ...(manifestVersion ? { version: manifestVersion } : {}), content_scripts: [{ matches: sites.flatMap(s =>
         [s.hosts[0], ...s.aliases || []].map(h => "https://" + h + "/*")) }] }),
       connectNative: name => { assert.equal(name, "eu.nova_app.ai_unlocker.web"); return n; },
       onConnect: event(), onStartup: event(), onInstalled: event()
@@ -99,7 +99,10 @@ async function start({ foreign = system() } = {}) {
     assert.fail("proxy setting events must converge");
   }
   await flush();
-  assert.equal(JSON.stringify(n.sent), '[{"op":"watch","version":1}]');
+  assert.equal(
+    JSON.stringify(n.sent),
+    JSON.stringify([manifestVersion ? { op: "watch", version: 1, extVersion: manifestVersion } : { op: "watch", version: 1 }])
+  );
   async function send(data) { n.onMessage.fire(data); await flush(); }
   async function route(mode, reason = mode === "OFF" ? "off" : "ready", port = 48191) {
     await send({ type: "state", version: 1, mode, reason, port: reason === "ready" ? port : 0, googleCheck: true });
@@ -729,4 +732,54 @@ test("reconnect uses bounded backoff and resets after a handshake or popup retry
   h.native.disconnect();
   await h.flush();
   assert.deepEqual(h.alarmCalls.at(-1), ["aiu-reconnect", 1]);
+});
+
+test("composed Nova pacUrl updates in place, rejects unsafe URLs, and falls back to system on OFF", async () => {
+  const h = await start();
+  const url1 = "http://127.0.0.1:48191/pac?v=0123456789abcdef";
+  const url2 = "http://127.0.0.1:48191/pac?v=fedcba9876543210";
+
+  await h.send({ type: "state", version: 1, mode: "PAID", reason: "ready", port: 48191, pacUrl: url1, googleCheck: true });
+  assert.equal(h.current().value.mode, "pac_script");
+  assert.equal(h.current().value.pacScript.url, url1);
+  assert.equal(h.current().value.pacScript.mandatory, true);
+  assert.equal(h.current().value.pacScript.data, undefined);
+  assert.equal(h.registered.size, 2);
+
+  // Unsafe / mismatched URLs are rejected without disturbing active routing.
+  for (const bad of [
+    "https://127.0.0.1:48191/pac?v=abc123",
+    "http://127.0.0.1:49999/pac?v=abc123",
+    "http://example.com:48191/pac?v=abc123",
+    "http://127.0.0.1:48191/other?v=abc123",
+  ]) {
+    await h.send({ type: "state", version: 1, mode: "PAID", reason: "ready", port: 48191, pacUrl: bad, googleCheck: true });
+    assert.equal(h.current().value.pacScript.url, url1, bad);
+  }
+
+  // In-place Nova PAC refresh updates url without calling clear or unregistering Flow scripts.
+  const clearsBefore = h.calls.filter(([op]) => op === "clear").length;
+  await h.send({ type: "state", version: 1, mode: "PAID", reason: "ready", port: 48191, pacUrl: url2, googleCheck: true });
+  assert.equal(h.current().value.pacScript.url, url2);
+  assert.equal(h.calls.filter(([op]) => op === "clear").length, clearsBefore);
+  assert.equal(h.registered.size, 2);
+
+  // Switching back to standalone PAC (Nova exited) replaces in place without calling clear.
+  await h.send({ type: "state", version: 1, mode: "PAID", reason: "ready", port: 48191, googleCheck: true });
+  assert.equal(h.current().value.pacScript.url, undefined);
+  assert.equal(typeof h.current().value.pacScript.data, "string");
+  assert.equal(h.calls.filter(([op]) => op === "clear").length, clearsBefore);
+
+  // OFF clears the extension proxy so the browser immediately falls back to system (Nova PAC).
+  await h.route("OFF");
+  assert.deepEqual(h.current(), system());
+  assert.equal(h.registered.size, 0);
+});
+
+test("sends loaded manifest version in watch handshake when available", async () => {
+  const h = await start({ manifestVersion: "2.43.0" });
+  assert.equal(
+    JSON.stringify(h.native.sent),
+    '[{"op":"watch","version":1,"extVersion":"2.43.0"}]'
+  );
 });

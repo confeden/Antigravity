@@ -36,16 +36,30 @@ impl Drop for WebEvent {
     }
 }
 
-fn web_event(app: Browser, settings: bool, create: bool) -> Option<WebEvent> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EventKind {
+    Presence,
+    Settings,
+    Outdated,
+    CurrentVersion,
+}
+
+fn web_event(app: Browser, kind: EventKind, create: bool) -> Option<WebEvent> {
     use std::ptr;
     use windows_sys::Win32::System::Threading::{
         CreateEventW, OpenEventW, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
+    };
+    let suffix = match kind {
+        EventKind::Presence => String::new(),
+        EventKind::Settings => ".Settings".to_string(),
+        EventKind::Outdated => ".Outdated".to_string(),
+        EventKind::CurrentVersion => format!(".V.{}", crate::update::current_version()),
     };
     let name = format!(
         r"Local\AIUnlocker.Web.{}.{}{}",
         crate::paid_firewall::current_sid().ok()?,
         app.id(),
-        if settings { ".Settings" } else { "" }
+        suffix
     );
     // Test signals must never reach an installed browser profile.
     #[cfg(test)]
@@ -54,9 +68,14 @@ fn web_event(app: Browser, settings: bool, create: bool) -> Option<WebEvent> {
     // SAFETY: name is NUL terminated, process-owned handles are closed on drop.
     let handle = unsafe {
         if create {
-            CreateEventW(ptr::null(), i32::from(!settings), 0, name.as_ptr())
+            CreateEventW(
+                ptr::null(),
+                i32::from(kind != EventKind::Settings),
+                0,
+                name.as_ptr(),
+            )
         } else {
-            let access = if settings {
+            let access = if kind == EventKind::Settings {
                 EVENT_MODIFY_STATE
             } else {
                 SYNCHRONIZATION_SYNCHRONIZE
@@ -67,13 +86,25 @@ fn web_event(app: Browser, settings: bool, create: bool) -> Option<WebEvent> {
     (!handle.is_null()).then(|| WebEvent(handle))
 }
 
+pub(crate) fn is_extension_outdated(ext_version: Option<&str>, current: &str) -> bool {
+    match ext_version.map(str::trim).filter(|v| !v.is_empty()) {
+        None => true,
+        Some(loaded) => crate::update::is_newer_version(current, loaded),
+    }
+}
+
 pub(crate) fn connected(app: Browser) -> bool {
-    web_event(app, false, false).is_some()
+    web_event(app, EventKind::Presence, false).is_some()
+}
+
+pub(crate) fn outdated(app: Browser) -> bool {
+    (connected(app) && web_event(app, EventKind::CurrentVersion, false).is_none())
+        || web_event(app, EventKind::Outdated, false).is_some()
 }
 
 pub(crate) fn request_settings(app: Browser) -> bool {
     // SAFETY: the WebEvent owns a handle opened with EVENT_MODIFY_STATE.
-    web_event(app, true, false).is_some_and(|event| unsafe {
+    web_event(app, EventKind::Settings, false).is_some_and(|event| unsafe {
         windows_sys::Win32::System::Threading::SetEvent(event.0) != 0
     })
 }
@@ -299,12 +330,12 @@ mod tests {
     #[test]
     fn setup_signal_reaches_one_profile_of_the_requested_browser_only() {
         let browser = Browser::Yandex;
-        let presence = web_event(browser, false, true).unwrap();
+        let presence = web_event(browser, EventKind::Presence, true).unwrap();
         assert!(connected(browser));
         assert!(!request_settings(browser));
-        let first = web_event(browser, true, true).unwrap();
-        let second = web_event(browser, true, true).unwrap();
-        let chrome = web_event(Browser::Chrome, true, true).unwrap();
+        let first = web_event(browser, EventKind::Settings, true).unwrap();
+        let second = web_event(browser, EventKind::Settings, true).unwrap();
+        let chrome = web_event(Browser::Chrome, EventKind::Settings, true).unwrap();
         assert!(request_settings(browser));
         assert!(!chrome.signalled());
         assert!(first.signalled());
@@ -314,6 +345,31 @@ mod tests {
         assert!(!first.signalled());
         drop(presence);
         assert!(!connected(browser));
+    }
+
+    #[test]
+    fn extension_version_and_outdated_events_track_loaded_extension() {
+        assert!(is_extension_outdated(None, "2.43.0"));
+        assert!(is_extension_outdated(Some(""), "2.43.0"));
+        assert!(is_extension_outdated(Some("2.42.0.5"), "2.43.0"));
+        assert!(!is_extension_outdated(Some("2.43.0"), "2.43.0"));
+        assert!(!is_extension_outdated(Some("2.43.0.0"), "2.43.0"));
+        assert!(!is_extension_outdated(Some("2.44.0"), "2.43.0"));
+
+        let browser = Browser::Edge;
+        assert!(!outdated(browser));
+        let presence = web_event(browser, EventKind::Presence, true).unwrap();
+        // Connected without CurrentVersion event => treated as outdated (pre-extVersion build).
+        assert!(outdated(browser));
+        let current = web_event(browser, EventKind::CurrentVersion, true).unwrap();
+        assert!(!outdated(browser));
+        let old = web_event(browser, EventKind::Outdated, true).unwrap();
+        assert!(outdated(browser));
+        drop(old);
+        assert!(!outdated(browser));
+        drop(current);
+        drop(presence);
+        assert!(!outdated(browser));
     }
 
     #[test]

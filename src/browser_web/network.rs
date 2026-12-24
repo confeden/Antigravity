@@ -3,7 +3,9 @@
 use super::Browser;
 use crate::paid_windows::browsers;
 use crate::relay_traffic::{sources_link, Link};
-use std::net::IpAddr;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::ptr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, ERROR_INSUFFICIENT_BUFFER};
@@ -13,11 +15,94 @@ use windows_sys::Win32::Networking::{
     WinSock::{AF_INET, AF_INET6},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum SystemProxy {
     Direct,
+    NovaPac { body: String, digest: String },
     Configured,
     Unknown,
+}
+
+const MAX_NOVA_PAC_BYTES: usize = 2 * 1024 * 1024;
+
+/// Accepts only `http://127.0.0.1:<port>/nova.pac[?...|/...]`.
+fn parse_local_nova_pac_url(url: &str) -> Option<(u16, String)> {
+    if url.is_empty()
+        || url.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || url.chars().any(char::is_whitespace)
+        || url.contains('@')
+    {
+        return None;
+    }
+    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else {
+        return None;
+    };
+    let rest = rest.strip_prefix("127.0.0.1:")?;
+    let (port_str, path) = rest.split_once('/')?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let full_path = format!("/{path}");
+    let tail = full_path.strip_prefix("/nova.pac")?;
+    if !(tail.is_empty() || tail.starts_with('?') || tail.starts_with('/')) {
+        return None;
+    }
+    Some((port, full_path))
+}
+
+/// Fetches the local Nova PAC script and confirms its identity via either the
+/// `X-Nova-PAC: 1` header or (for running Nova instances prior to restart) its
+/// characteristic script markers. Returns `(body, 16-char sha256 hex digest)`.
+fn fetch_nova_pac(port: u16, path: &str) -> Option<(String, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(800))).ok();
+    stream.set_write_timeout(Some(Duration::from_millis(800))).ok();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > MAX_NOVA_PAC_BYTES {
+            return None;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head_bytes = &raw[..split];
+    let body_bytes = &raw[split + 4..];
+    let head_text = std::str::from_utf8(head_bytes).ok()?;
+    let mut lines = head_text.split("\r\n");
+    let status = lines.next()?;
+    if !(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    let has_nova_header = lines.any(|line| {
+        line.split_once(':')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("x-nova-pac") && v.trim() == "1")
+    });
+    let body = String::from_utf8(body_bytes.to_vec()).ok()?;
+    if !body.contains("FindProxyForURL") {
+        return None;
+    }
+    let is_nova_body = body.contains("var pac_mode") && body.contains("nova-app.eu");
+    if !has_nova_header && !is_nova_body {
+        return None;
+    }
+    let digest = hex::encode(Sha256::digest(body.as_bytes()));
+    Some((body, digest[..16].to_string()))
 }
 
 fn is_valid_wpad_url(url: &str) -> bool {
@@ -96,13 +181,17 @@ impl ProxyCheck {
         let mut config = http::WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
         // SAFETY: WinHTTP fills the initialized struct and allocates its strings
         // with GlobalAlloc. No addresses or bypass lists leave this function.
-        let configured = unsafe {
+        let (has_static_proxy, auto_url) = unsafe {
             if http::WinHttpGetIEProxyConfigForCurrentUser(&mut config) == 0 {
                 return Unknown;
             }
-            let configured = [config.lpszProxy, config.lpszAutoConfigUrl]
-                .iter()
-                .any(|&p| !p.is_null() && *p != 0);
+            let has_static_proxy = !config.lpszProxy.is_null() && *config.lpszProxy != 0;
+            let auto_url = if !config.lpszAutoConfigUrl.is_null() && *config.lpszAutoConfigUrl != 0
+            {
+                read_wide_bounded(config.lpszAutoConfigUrl, 4096)
+            } else {
+                None
+            };
             for p in [
                 config.lpszProxy,
                 config.lpszAutoConfigUrl,
@@ -112,15 +201,28 @@ impl ProxyCheck {
                     GlobalFree(p.cast());
                 }
             }
-            configured
+            (has_static_proxy, auto_url)
         };
-        if configured || config.fAutoDetect == 0 {
+        if has_static_proxy {
             self.auto = None;
-            return if configured { Configured } else { Direct };
+            return Configured;
         }
-        if let Some((at, result)) = self.auto {
+        if let Some(url) = auto_url.filter(|s| !s.is_empty()) {
+            self.auto = None;
+            if let Some((port, path)) = parse_local_nova_pac_url(&url) {
+                if let Some((body, digest)) = fetch_nova_pac(port, &path) {
+                    return NovaPac { body, digest };
+                }
+            }
+            return Configured;
+        }
+        if config.fAutoDetect == 0 {
+            self.auto = None;
+            return Direct;
+        }
+        if let Some((at, result)) = &self.auto {
             if at.elapsed() < Duration::from_secs(30) {
-                return result;
+                return result.clone();
             }
         }
         let mut url = ptr::null_mut();
@@ -132,8 +234,8 @@ impl ProxyCheck {
                 if url.is_null() {
                     Direct
                 } else {
-                    let valid = read_wide_bounded(url, 4096)
-                        .is_some_and(|s| is_valid_wpad_url(&s));
+                    let valid =
+                        read_wide_bounded(url, 4096).is_some_and(|s| is_valid_wpad_url(&s));
                     GlobalFree(url.cast());
                     if valid {
                         Configured
@@ -147,7 +249,7 @@ impl ProxyCheck {
                 Unknown
             }
         };
-        self.auto = Some((Instant::now(), result));
+        self.auto = Some((Instant::now(), result.clone()));
         result
     }
 }
@@ -291,6 +393,73 @@ mod tests {
         ] {
             assert!(!is_valid_wpad_url(invalid), "expected invalid: {invalid:?}");
         }
+    }
+
+    #[test]
+    fn parses_only_loopback_nova_pac_urls() {
+        assert_eq!(
+            parse_local_nova_pac_url("http://127.0.0.1:8088/nova.pac"),
+            Some((8088, "/nova.pac".to_string()))
+        );
+        assert_eq!(
+            parse_local_nova_pac_url("HTTP://127.0.0.1:1375/nova.pac?v=12345"),
+            Some((1375, "/nova.pac?v=12345".to_string()))
+        );
+        assert_eq!(
+            parse_local_nova_pac_url("http://127.0.0.1:1375/nova.pac/sub"),
+            Some((1375, "/nova.pac/sub".to_string()))
+        );
+        for bad in [
+            "",
+            "https://127.0.0.1:8088/nova.pac",
+            "http://localhost:8088/nova.pac",
+            "http://192.168.1.1:8088/nova.pac",
+            "http://127.0.0.1:0/nova.pac",
+            "http://127.0.0.1:8088/other.pac",
+            "http://127.0.0.1:8088/nova.pac.evil",
+            "http://user@127.0.0.1:8088/nova.pac",
+            "http://127.0.0.1:8088/nova.pac\r\nX: 1",
+        ] {
+            assert_eq!(parse_local_nova_pac_url(bad), None, "expected reject: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn fetches_and_verifies_nova_pac_from_local_listener() {
+        use std::net::TcpListener;
+        let serve_once = |resp: &'static str| -> u16 {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            port
+        };
+
+        let pac_body = "function FindProxyForURL(url,host){return 'DIRECT';}";
+        let p_hdr = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nX-Nova-PAC: 1\r\n\r\nfunction FindProxyForURL(url,host){return 'DIRECT';}",
+        );
+        let (body, digest) = fetch_nova_pac(p_hdr, "/nova.pac").expect("header-marked Nova PAC");
+        assert_eq!(body, pac_body);
+        assert_eq!(digest.len(), 16);
+
+        let p_compat = serve_once(
+            "HTTP/1.1 200 OK\r\n\r\nfunction FindProxyForURL(url,host){var pac_mode='auto';return 'nova-app.eu';}",
+        );
+        assert!(fetch_nova_pac(p_compat, "/nova.pac").is_some());
+
+        let p_foreign = serve_once(
+            "HTTP/1.1 200 OK\r\n\r\nfunction FindProxyForURL(url,host){return 'PROXY 10.0.0.1:8080';}",
+        );
+        assert!(fetch_nova_pac(p_foreign, "/nova.pac").is_none());
+
+        let p_404 = serve_once("HTTP/1.1 404 Not Found\r\nX-Nova-PAC: 1\r\n\r\nFindProxyForURL");
+        assert!(fetch_nova_pac(p_404, "/nova.pac").is_none());
     }
 
     #[test]

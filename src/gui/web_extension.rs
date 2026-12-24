@@ -13,6 +13,7 @@ pub(super) struct Panel {
     selected: Mode,
     checked: Option<Instant>,
     connected: Vec<Browser>,
+    outdated: Vec<Browser>,
     installed: Vec<Browser>,
     last_scan: Option<Instant>,
     setup: Option<(Browser, PathBuf)>,
@@ -109,6 +110,10 @@ impl Panel {
                 .into_iter()
                 .filter(|&app| browser_web::connected(app))
                 .collect();
+            self.outdated = Browser::ALL
+                .into_iter()
+                .filter(|&app| browser_web::outdated(app))
+                .collect();
             self.uac_blocked = browser_web::uac_blocked_native_host();
             self.checked = Some(Instant::now());
         }
@@ -198,13 +203,18 @@ impl Panel {
                     continue;
                 }
                 let connected = self.connected.contains(&app);
+                let outdated = self.outdated.contains(&app);
                 let name = app.label();
-                let label = if connected {
+                let label = if outdated {
+                    format!("{name} · устарело")
+                } else if connected {
                     format!("{name} · на связи")
                 } else {
                     format!("Подключить {name}")
                 };
-                let text = egui::RichText::new(label).color(if connected {
+                let text = egui::RichText::new(label).color(if outdated {
+                    colors.warn
+                } else if connected {
                     colors.ok
                 } else {
                     colors.text
@@ -232,6 +242,36 @@ impl Panel {
                 }
             }
         });
+        if !self.outdated.is_empty() {
+            let names = self
+                .outdated
+                .iter()
+                .map(|b| b.label())
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.add_space(4.0);
+            ui.colored_label(
+                colors.warn,
+                format!(
+                    "Обнаружена устаревшая версия расширения ({names}). Откройте страницу расширений в браузере и нажмите кнопку обновления (↻) на карточке AI Unlocker."
+                ),
+            );
+            let target_browser = self.outdated[0];
+            if ui
+                .add_enabled(idle, egui::Button::new("Открыть страницу расширений"))
+                .clicked()
+            {
+                self.setup = None;
+                self.copied = None;
+                match browser_web::prepare(target_browser) {
+                    Ok(dir) => {
+                        self.setup = Some((target_browser, dir));
+                        self.run(ui.ctx(), move || browser_web::open_settings(target_browser));
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
         if self.installed.is_empty() {
             widgets::hint(
                 ui,
@@ -501,5 +541,59 @@ mod tests {
         assert!(!labels
             .iter()
             .any(|s| s == "Подключить Chrome" || s == "PAID"));
+    }
+
+    #[test]
+    fn outdated_extension_shows_update_button_instruction() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let rows = crate::paid_windows::browsers::LEGACY.map(|app| PaidAppStatus {
+            app,
+            active: false,
+            found: true,
+            path_hint: None,
+        });
+        let mut panel = Panel {
+            installed: Browser::ALL.to_vec(),
+            connected: vec![Browser::Chrome],
+            outdated: vec![Browser::Chrome],
+            last_scan: Some(Instant::now()),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(540.0, 460.0),
+                )),
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    assert!(!panel.show(ui, &rows, true));
+                });
+            },
+        );
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(
+            texts.iter().any(|s| s.contains("устаревшая версия расширения")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|s| s.contains("кнопку обновления")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|s| s == "Открыть страницу расширений"),
+            "{texts:?}"
+        );
     }
 }
