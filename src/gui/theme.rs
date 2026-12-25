@@ -79,18 +79,15 @@ fn ui_font() -> Option<(&'static str, egui::FontData)> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn ui_font() -> Option<(&'static str, egui::FontData)> {
     // Noto Sans v2.015 hinted static TTF covers Cyrillic at weight 600.
+    // Used on Linux and macOS so the native window keeps the same typography
+    // as the Windows build instead of egui's lighter bundled fallback.
     Some((
         "Noto Sans SemiBold",
         egui::FontData::from_static(include_bytes!("../../assets/NotoSans-SemiBold.ttf")),
     ))
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn ui_font() -> Option<(&'static str, egui::FontData)> {
-    None
 }
 
 fn install_font(ctx: &egui::Context) {

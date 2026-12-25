@@ -438,9 +438,16 @@ pub fn run() -> Result<(), String> {
                     .with_max_inner_size([WIN_W, 4000.0])
                     .with_maximize_button(false)
                     .with_title(title());
-                // The exe resource covers Explorer and the taskbar; this is what
-                // puts the same picture in the title bar and Alt-Tab.
-                if let Some(ico) = icon::window_icon() {
+                // On macOS eframe sets NSApp.applicationIconImage from this
+                // runtime icon, overriding the bundle's AppIcon.icns; it needs
+                // the 856 pt-grid artwork. Elsewhere the exe resource covers
+                // Explorer and the taskbar, and this puts the same picture in
+                // the title bar and Alt-Tab.
+                #[cfg(target_os = "macos")]
+                let runtime_icon = icon::macos_icon();
+                #[cfg(not(target_os = "macos"))]
+                let runtime_icon = icon::window_icon();
+                if let Some(ico) = runtime_icon {
                     vp = vp.with_icon(ico);
                 }
                 vp
