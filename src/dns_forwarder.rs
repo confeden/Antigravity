@@ -18,6 +18,9 @@ use crate::resolvers::{self, Verdict};
 use crate::routes;
 use crate::upstream;
 
+#[cfg(windows)]
+mod delivery;
+
 // A loopback DNS relay, so the answers stay fresh.
 //
 // Pinning the substituted address into `hosts` works but breaks its own
@@ -212,7 +215,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 95 = FREE mode fixes (EU Gemini failover, cold-start pool discovery, ISP pinning, PumpEnd::Upstream) and gradual jittered PAID relay-to-EU recovery.
 /// 96 = Gate Claude & third-party telemetry hosts in paid::is_blocked_telemetry_host on settings::telemetry_disable_claude; hedge PAID DoH behind system DNS, throttle host-cache invalidation, and reap idle DoH/DoT pools.
 /// 97 = Block hyphenated Datadog intake hosts (exempting MCP connectors), add native Desktop disableEssentialTelemetry policy, and periodic relay telemetry hygiene.
-pub const RELAY_VERSION: u32 = 97;
+/// 98 = Check Windows loopback UDP delivery after a successful DNS bind.
+pub const RELAY_VERSION: u32 = 98;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -1663,8 +1667,8 @@ fn serve_dns_forever() -> ! {
             Ok(sock) => {
                 if said.take().is_some() {
                     log("порт DNS-релея освободился");
-                    gate::set_blocker("dns", None);
                 }
+                gate::set_blocker("dns", None);
                 sock
             }
             Err(e) => {
@@ -1699,6 +1703,9 @@ fn serve_dns_forever() -> ! {
             log("кэш DNS-клиента по гейт-именам сброшен — клиент спросит заново");
         }
         let up = Instant::now();
+        #[cfg(windows)]
+        delivery::serve(&sock, addr);
+        #[cfg(not(windows))]
         serve_queries(&sock);
         drop(sock);
         log("DNS-сокет перестал принимать запросы — занимаем заново");
