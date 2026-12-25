@@ -194,6 +194,14 @@ pub struct Settings {
     /// without re-triggering on routine updates.
     #[serde(default)]
     pub telemetry_claude_init: TelemetryInit,
+
+    /// Family "Отключить телеметрию": VS Code (Stable & Insiders).
+    #[serde(default)]
+    pub telemetry_disable_vscode: bool,
+
+    /// One-time settlement state for `telemetry_disable_vscode`.
+    #[serde(default)]
+    pub telemetry_vscode_init: TelemetryInit,
 }
 
 impl Default for Settings {
@@ -227,6 +235,8 @@ impl Default for Settings {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: false,
             telemetry_claude_init: TelemetryInit::Unsettled,
+            telemetry_disable_vscode: false,
+            telemetry_vscode_init: TelemetryInit::Unsettled,
         }
     }
 }
@@ -311,6 +321,12 @@ impl Settings {
             && !self.telemetry_disable_claude
             && self.telemetry_claude_init == TelemetryInit::AbsentAtInit
     }
+
+    pub fn should_offer_vscode_telemetry(&self, vscode_installed: bool) -> bool {
+        vscode_installed
+            && !self.telemetry_disable_vscode
+            && self.telemetry_vscode_init == TelemetryInit::AbsentAtInit
+    }
 }
 
 /// What reading the file found. Missing and broken are told apart because they
@@ -355,6 +371,11 @@ fn parse(text: &str) -> Option<Settings> {
         .get("telemetry_disable_claude")
         .and_then(|v| v.as_bool())
         == Some(false);
+    let vscode_tel_init_missing = value.get("telemetry_vscode_init").is_none();
+    let vscode_tel_explicit_off = value
+        .get("telemetry_disable_vscode")
+        .and_then(|v| v.as_bool())
+        == Some(false);
     let mut s: Settings = serde_json::from_value(value).ok()?;
     if unrecorded {
         s.patch_declined = !s.client_patch;
@@ -365,6 +386,9 @@ fn parse(text: &str) -> Option<Settings> {
     }
     if tel_init_missing && tel_explicit_off {
         s.telemetry_claude_init = TelemetryInit::Settled;
+    }
+    if vscode_tel_init_missing && vscode_tel_explicit_off {
+        s.telemetry_vscode_init = TelemetryInit::Settled;
     }
     Some(s)
 }
@@ -584,6 +608,10 @@ pub fn paid_direct_bypass() -> String {
 
 pub fn telemetry_disable_claude() -> bool {
     cached().telemetry_disable_claude
+}
+
+pub fn telemetry_disable_vscode() -> bool {
+    cached().telemetry_disable_vscode
 }
 
 
@@ -810,5 +838,47 @@ mod tests {
         let parsed = parse(&json).unwrap();
         assert!(parsed.telemetry_disable_claude);
         assert_eq!(parsed.telemetry_claude_init, TelemetryInit::Settled);
+    }
+
+    #[test]
+    fn telemetry_disable_vscode_settles_and_round_trips() {
+        let def = Settings::default();
+        assert!(!def.telemetry_disable_vscode);
+        assert_eq!(def.telemetry_vscode_init, TelemetryInit::Unsettled);
+
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.telemetry_disable_vscode);
+        assert_eq!(legacy.telemetry_vscode_init, TelemetryInit::Unsettled);
+
+        let legacy_off = parse(r#"{"telemetry_disable_vscode": false}"#).unwrap();
+        assert!(!legacy_off.telemetry_disable_vscode);
+        assert_eq!(legacy_off.telemetry_vscode_init, TelemetryInit::Settled);
+        assert!(!legacy_off.should_offer_vscode_telemetry(true));
+
+        let absent = Settings {
+            telemetry_disable_vscode: false,
+            telemetry_vscode_init: TelemetryInit::AbsentAtInit,
+            ..Settings::default()
+        };
+        assert!(!absent.should_offer_vscode_telemetry(false));
+        assert!(absent.should_offer_vscode_telemetry(true));
+
+        let settled = Settings {
+            telemetry_disable_vscode: false,
+            telemetry_vscode_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!settled.should_offer_vscode_telemetry(true));
+
+        let enabled = Settings {
+            telemetry_disable_vscode: true,
+            telemetry_vscode_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!enabled.should_offer_vscode_telemetry(true));
+        let json = serde_json::to_string(&enabled).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.telemetry_disable_vscode);
+        assert_eq!(parsed.telemetry_vscode_init, TelemetryInit::Settled);
     }
 }

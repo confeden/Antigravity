@@ -58,12 +58,66 @@ enum Action {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WebTransition {
+    Keep,
+    EnablePaid,
+    DisablePaid,
+}
+
+#[cfg(windows)]
 #[derive(Clone)]
 struct Transition {
     desired: Vec<PaidApp>,
     inspect_apps: Vec<PaidApp>,
     enable_mode: bool,
-    disable_web: bool,
+    web: WebTransition,
+}
+
+#[cfg(windows)]
+fn merge_warnings(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (a, b) => a.or(b),
+    }
+}
+
+#[cfg(windows)]
+fn execute_apply(
+    apply_apps: &[PaidApp],
+    web: WebTransition,
+    had_new_apps: bool,
+    run_apps: impl FnOnce(&[PaidApp]) -> Result<Option<String>, String>,
+    enable_web_full: impl FnOnce() -> Result<(), String>,
+    enable_web_verified: impl FnOnce() -> Result<(), String>,
+    disable_web: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    match web {
+        WebTransition::EnablePaid if apply_apps.is_empty() => {
+            enable_web_full()?;
+            Ok(None)
+        }
+        WebTransition::EnablePaid => {
+            let desktop_warning = run_apps(apply_apps)?;
+            let web_result = if had_new_apps {
+                enable_web_verified()
+            } else {
+                enable_web_full()
+            };
+            let web_warning = web_result
+                .err()
+                .map(|err| format!("Расширение в браузере: {err}"));
+            Ok(merge_warnings(desktop_warning, web_warning))
+        }
+        WebTransition::DisablePaid => {
+            let desktop_warning = run_apps(apply_apps)?;
+            let web_warning = disable_web()
+                .err()
+                .map(|err| format!("Расширение в браузере: {err}"));
+            Ok(merge_warnings(desktop_warning, web_warning))
+        }
+        WebTransition::Keep => run_apps(apply_apps),
+    }
 }
 
 enum ResultValue {
@@ -163,9 +217,14 @@ impl PaidActivation {
     }
 
     fn waiting_for_expiry(&self) -> bool {
+        #[cfg(windows)]
+        let active =
+            crate::paid::enabled() || crate::browser_web::mode() == crate::browser_web::Mode::Paid;
+        #[cfg(not(windows))]
+        let active = crate::paid::enabled();
         self.license.expires_at.is_none()
             && (!self.checked_once || self.license.eligible)
-            && crate::paid::enabled()
+            && active
     }
 
     fn status_check_interval(&self) -> Duration {
@@ -262,11 +321,11 @@ impl PaidActivation {
 
     #[cfg(windows)]
     pub(super) fn request_apps(&mut self, desired: Vec<PaidApp>, ctx: &egui::Context) {
-        self.request_routes(desired, false, ctx);
+        self.request_routes(desired, WebTransition::Keep, ctx);
     }
 
     #[cfg(windows)]
-    fn request_routes(&mut self, desired: Vec<PaidApp>, disable_web: bool, ctx: &egui::Context) {
+    fn request_routes(&mut self, desired: Vec<PaidApp>, web: WebTransition, ctx: &egui::Context) {
         if self.busy() {
             return;
         }
@@ -287,15 +346,26 @@ impl PaidActivation {
         } else if !removed.is_empty() {
             (removed, false)
         } else {
-            (Vec::new(), !desired.is_empty())
+            (
+                Vec::new(),
+                !desired.is_empty() || web == WebTransition::EnablePaid,
+            )
         };
+        let skip_inspect = inspect_apps.is_empty();
         self.pending_transition = Some(Transition {
             desired,
             inspect_apps,
             enable_mode,
-            disable_web,
+            web,
         });
-        self.launch(Action::Inspect, ctx);
+        self.launch(
+            if skip_inspect {
+                Action::Apply
+            } else {
+                Action::Inspect
+            },
+            ctx,
+        );
     }
 
     pub(super) fn connect_with_pin(&mut self, ctx: &egui::Context) {
@@ -352,7 +422,10 @@ impl PaidActivation {
             .map(|t| t.desired.clone())
             .unwrap_or_default();
         #[cfg(windows)]
-        let disable_web = self.pending_transition.as_ref().is_some_and(|t| t.disable_web);
+        let web_transition = self
+            .pending_transition
+            .as_ref()
+            .map_or(WebTransition::Keep, |t| t.web);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let thread = std::thread::Builder::new()
@@ -364,14 +437,23 @@ impl PaidActivation {
                         .map(ResultValue::Inspected)
                         .map_err(DeviceError::from),
                     #[cfg(windows)]
-                    Action::Apply => crate::paid_windows::transition_apps_with_report(&apply_apps)
-                        .and_then(|warning| {
-                            if disable_web {
-                                crate::browser_web::disable_paid()?;
-                            }
-                            Ok(ResultValue::Applied(warning))
-                        })
-                        .map_err(DeviceError::from),
+                    Action::Apply => {
+                        let current_active = crate::paid::active_apps();
+                        let had_new_apps = apply_apps
+                            .iter()
+                            .any(|app| app.include_in_bulk() && !current_active.contains(app));
+                        execute_apply(
+                            &apply_apps,
+                            web_transition,
+                            had_new_apps,
+                            crate::paid_windows::transition_apps_with_report,
+                            || crate::browser_web::set_mode(crate::browser_web::Mode::Paid),
+                            crate::browser_web::enable_paid_verified,
+                            crate::browser_web::disable_paid,
+                        )
+                        .map(ResultValue::Applied)
+                        .map_err(DeviceError::from)
+                    }
                     Action::Register => device
                         .ok_or_else(|| DeviceError::from("Сначала получите код устройства"))
                         .and_then(|device| device.register().map(|()| ResultValue::Registered)),
@@ -713,7 +795,7 @@ impl PaidActivation {
                     .add_enabled(idle, egui::Button::new("Отключить PAID"))
                     .clicked()
                 {
-                    self.request_routes(Vec::new(), true, ui.ctx());
+                    self.request_routes(Vec::new(), WebTransition::DisablePaid, ui.ctx());
                 }
             } else if self.license.eligible
                 && ui
@@ -727,10 +809,17 @@ impl PaidActivation {
                     )
                     .clicked()
             {
-                if found_paid_apps.is_empty() {
+                let enable_web =
+                    crate::browser_web::should_enable_paid_in_bulk(&crate::paid::active_apps());
+                if found_paid_apps.is_empty() && !enable_web {
                     self.note = Some("Приложения для общей активации не найдены. Расширение для браузеров доступно на вкладке «Интеграция».".into());
                 } else {
-                    self.request_apps(found_paid_apps.to_vec(), ui.ctx());
+                    let web_transition = if enable_web {
+                        WebTransition::EnablePaid
+                    } else {
+                        WebTransition::Keep
+                    };
+                    self.request_routes(found_paid_apps.to_vec(), web_transition, ui.ctx());
                 }
             }
             if !selected && web_paid
@@ -944,5 +1033,114 @@ mod tests {
         assert!(!should_rotate_device(None, true, true));
         assert!(!should_rotate_device(Some(LicenseReason::DeviceLimit), true, true));
         assert!(!should_rotate_device(Some(LicenseReason::Expired), true, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn execute_apply_coordinates_desktop_and_extension_paid() {
+        use std::cell::Cell;
+
+        // 1. New desktop apps + EnablePaid uses verified fast path (no duplicate check).
+        let full_called = Cell::new(false);
+        let verified_called = Cell::new(false);
+        let res = execute_apply(
+            &[PaidApp::AntigravityDesktop],
+            WebTransition::EnablePaid,
+            true,
+            |_| Ok(None),
+            || {
+                full_called.set(true);
+                Ok(())
+            },
+            || {
+                verified_called.set(true);
+                Ok(())
+            },
+            || panic!("disable_web must not be called"),
+        );
+        assert_eq!(res, Ok(None));
+        assert!(verified_called.get());
+        assert!(!full_called.get());
+
+        // 2. Failing desktop apps does NOT invoke web enable.
+        let full_called = Cell::new(false);
+        let verified_called = Cell::new(false);
+        let res = execute_apply(
+            &[PaidApp::AntigravityDesktop],
+            WebTransition::EnablePaid,
+            true,
+            |_| Err("uac cancelled".into()),
+            || {
+                full_called.set(true);
+                Ok(())
+            },
+            || {
+                verified_called.set(true);
+                Ok(())
+            },
+            || panic!("disable_web must not be called"),
+        );
+        assert_eq!(res, Err("uac cancelled".into()));
+        assert!(!verified_called.get());
+        assert!(!full_called.get());
+
+        // 3. Empty desktop apps + EnablePaid calls enable_web_full without calling run_apps.
+        let run_called = Cell::new(false);
+        let full_called = Cell::new(false);
+        let res = execute_apply(
+            &[],
+            WebTransition::EnablePaid,
+            false,
+            |_| {
+                run_called.set(true);
+                Ok(None)
+            },
+            || {
+                full_called.set(true);
+                Ok(())
+            },
+            || panic!("enable_web_verified must not be called"),
+            || panic!("disable_web must not be called"),
+        );
+        assert_eq!(res, Ok(None));
+        assert!(!run_called.get());
+        assert!(full_called.get());
+
+        // 4. Non-empty desktop apps with had_new_apps == false falls back to enable_web_full.
+        let full_called = Cell::new(false);
+        let verified_called = Cell::new(false);
+        let res = execute_apply(
+            &[PaidApp::AntigravityDesktop],
+            WebTransition::EnablePaid,
+            false,
+            |_| Ok(None),
+            || {
+                full_called.set(true);
+                Ok(())
+            },
+            || {
+                verified_called.set(true);
+                Ok(())
+            },
+            || panic!("disable_web must not be called"),
+        );
+        assert_eq!(res, Ok(None));
+        assert!(!verified_called.get());
+        assert!(full_called.get());
+
+        // 5. Web error after desktop success merges into Ok(Some(warning)) preserving desktop warning.
+        let res = execute_apply(
+            &[PaidApp::AntigravityDesktop],
+            WebTransition::EnablePaid,
+            true,
+            |_| Ok(Some("desktop warn".into())),
+            || panic!("enable_web_full must not be called"),
+            || Err("file locked".into()),
+            || panic!("disable_web must not be called"),
+        );
+        assert_eq!(
+            res,
+            Ok(Some("desktop warn\nРасширение в браузере: file locked".into()))
+        );
     }
 }

@@ -90,7 +90,6 @@ pub(super) struct ViewState {
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
     confirm_force_patch: Option<(PathBuf, String)>,
-    telemetry_claude_info_open: bool,
     product_icons: std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
 }
 
@@ -1834,6 +1833,8 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             product_icon(&mut app.main_view, ui, crate::paid::PaidGroup::Browsers);
             section_title(ui, "Браузеры");
+            widgets::badge(ui, "FREE", colors.chrome, colors.muted);
+            widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
         });
         ui.separator();
         if app.main_view.web.show(ui, &paid_apps, idle) {
@@ -2261,6 +2262,8 @@ fn paid_group_section(
                         }
                     } else if cfg!(windows) && item.app == crate::paid::PaidApp::CodexCli {
                         "Включить PAID для Codex CLI в новых сеансах PowerShell"
+                    } else if cfg!(windows) && item.app == crate::paid::PaidApp::CodexVscode {
+                        "Включить PAID для расширения Codex в VS Code (после включения перезагрузите окно VS Code)"
                     } else {
                         "Включить PAID для этого приложения"
                     };
@@ -2745,44 +2748,76 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
 
 const CLAUDE_TELEMETRY_INFO: &str = "Claude Code и Claude Desktop: отключает отчёты об ошибках и опросы, включает политику disableEssentialTelemetry в Desktop, блокирует сторонние хосты телеметрии в PAID, сбрасывает счётчики и некритичные ID, затирает sentry/Crashpad и блокирует запись в ~/.claude/telemetry. Удалённый доступ и автообновления сохраняются.\n\nПримечание: на полноту и эффективность отключения телеметрии не распространяется никаких гарантий — поведение и адреса сторонних приложений могут меняться с обновлениями.";
 
+const VSCODE_TELEMETRY_INFO: &str = "VS Code (Stable и Insiders): отключает телеметрию, опросы и A/B-эксперименты в settings.json, отключает отправку краш-дампов в argv.json, включает политики TelemetryLevel=off и EnableFeedback=0 в Windows, блокирует официальные домены телеметрии Microsoft/VS Code/Application Insights/AppCenter/Copilot в PAID и очищает очередь Crashpad. Обновления VS Code, Marketplace, авторизация и расширения сохраняются.\n\nПримечание: на полноту и эффективность отключения телеметрии не распространяется никаких гарантий — поведение и адреса сторонних приложений могут меняться с обновлениями.";
+
 fn telemetry_offer_card(app: &mut App, ui: &mut egui::Ui) {
-    if !app.status.as_ref().is_some_and(|s| s.claude_telemetry_offer) {
+    let claude_offer = app.status.as_ref().is_some_and(|s| s.claude_telemetry_offer);
+    let vscode_offer = app.status.as_ref().is_some_and(|s| s.vscode_telemetry_offer);
+    if !claude_offer && !vscode_offer {
         return;
     }
     let colors = theme::palette(ui);
     let enabled = !app.is_busy();
-    ui.add_space(6.0);
-    widgets::card(ui, |ui| {
-        ui.label(
-            egui::RichText::new(
-                "Обнаружен установленный Claude (Code / Desktop). Отключить телеметрию?",
-            )
-            .size(13.5)
-            .strong(),
-        );
-        ui.label(
-            egui::RichText::new("Удалённый доступ и автообновления сохраняются.")
-                .size(12.0)
-                .color(colors.muted),
-        );
+    if claude_offer {
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if widgets::primary(ui, "Отключить телеметрию", enabled).clicked() {
-                app.worker.send(Cmd::SetTelemetryDisableClaude(true));
-            }
-            if ui
-                .add_enabled(enabled, egui::Button::new("Не напоминать"))
-                .clicked()
-            {
-                app.worker.send(Cmd::DismissTelemetryOfferClaude);
-            }
+        widgets::card(ui, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Обнаружен установленный Claude (Code / Desktop). Отключить телеметрию?",
+                )
+                .size(13.5)
+                .strong(),
+            );
+            ui.label(
+                egui::RichText::new("Удалённый доступ и автообновления сохраняются.")
+                    .size(12.0)
+                    .color(colors.muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::primary(ui, "Отключить телеметрию", enabled).clicked() {
+                    app.worker.send(Cmd::SetTelemetryDisableClaude(true));
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Не напоминать"))
+                    .clicked()
+                {
+                    app.worker.send(Cmd::DismissTelemetryOfferClaude);
+                }
+            });
         });
-    });
+    }
+    if vscode_offer {
+        ui.add_space(6.0);
+        widgets::card(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Обнаружен установленный VS Code. Отключить телеметрию?")
+                    .size(13.5)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new("Обновления VS Code, Marketplace и расширения сохраняются.")
+                    .size(12.0)
+                    .color(colors.muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::primary(ui, "Отключить телеметрию", enabled).clicked() {
+                    app.worker.send(Cmd::SetTelemetryDisableVscode(true));
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Не напоминать"))
+                    .clicked()
+                {
+                    app.worker.send(Cmd::DismissTelemetryOfferVscode);
+                }
+            });
+        });
+    }
 }
 
 fn telemetry_settings_section(app: &mut App, ui: &mut egui::Ui) {
     section_title(ui, "Отключить телеметрию");
-    let colors = theme::palette(ui);
     let enabled = !app.is_busy();
     if widgets::switch_row(
         ui,
@@ -2797,46 +2832,28 @@ fn telemetry_settings_section(app: &mut App, ui: &mut egui::Ui) {
                     "Claude (Code и Desktop)",
                     CLAUDE_TELEMETRY_INFO,
                 );
-                let info_btn = ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("(i)")
-                                .size(11.5)
-                                .color(if app.main_view.telemetry_claude_info_open {
-                                    colors.accent_text
-                                } else {
-                                    colors.muted
-                                }),
-                        )
-                        .frame_when_inactive(false)
-                        .min_size(egui::vec2(22.0, 20.0)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(CLAUDE_TELEMETRY_INFO);
-                if info_btn.clicked() {
-                    app.main_view.telemetry_claude_info_open =
-                        !app.main_view.telemetry_claude_info_open;
-                }
+                widgets::tooltip_button(ui, CLAUDE_TELEMETRY_INFO);
             });
         },
     ) {
         app.worker
             .send(Cmd::SetTelemetryDisableClaude(app.telemetry_disable_claude));
     }
-    if app.main_view.telemetry_claude_info_open {
-        ui.add_space(4.0);
-        egui::Frame::new()
-            .fill(colors.sunken)
-            .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new(CLAUDE_TELEMETRY_INFO)
-                        .size(12.0)
-                        .color(colors.muted),
-                );
+    ui.add_space(4.0);
+    if widgets::switch_row(
+        ui,
+        &mut app.telemetry_disable_vscode,
+        enabled,
+        "VS Code",
+        |ui| {
+            ui.horizontal(|ui| {
+                control_label(ui, widgets::SETTINGS, "VS Code", VSCODE_TELEMETRY_INFO);
+                widgets::tooltip_button(ui, VSCODE_TELEMETRY_INFO);
             });
+        },
+    ) {
+        app.worker
+            .send(Cmd::SetTelemetryDisableVscode(app.telemetry_disable_vscode));
     }
 }
 
@@ -3986,6 +4003,8 @@ mod panel_tests {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
             claude_telemetry_offer: false,
+            telemetry_disable_vscode: true,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4042,6 +4061,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -4099,6 +4119,8 @@ mod panel_tests {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
             claude_telemetry_offer: false,
+            telemetry_disable_vscode: true,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: false,
@@ -4154,6 +4176,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -4222,6 +4245,8 @@ mod panel_tests {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
             claude_telemetry_offer: false,
+            telemetry_disable_vscode: true,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4283,6 +4308,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -4484,6 +4510,8 @@ mod panel_tests {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
             claude_telemetry_offer: false,
+            telemetry_disable_vscode: true,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4534,6 +4562,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
         let run_overview = |app: &mut App| {
@@ -4759,6 +4788,8 @@ mod panel_tests {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
             claude_telemetry_offer: false,
+            telemetry_disable_vscode: true,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4821,6 +4852,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
         let settings_out = ctx.run_ui(
@@ -4925,6 +4957,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
 
@@ -5054,6 +5087,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
         let row = InstallRow {
@@ -5265,6 +5299,8 @@ mod panel_tests {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
             claude_telemetry_offer: false,
+            telemetry_disable_vscode: true,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -5314,6 +5350,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
 
@@ -5441,6 +5478,7 @@ mod panel_tests {
             paid_system_route: false,
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
+            telemetry_disable_vscode: true,
             last_icon_dark: None,
         };
         (app, rx)
@@ -5625,24 +5663,31 @@ mod panel_tests {
             .find(|(t, _)| t.contains("Claude (Code и Desktop)"))
             .map(|(_, r)| *r)
             .expect("missing Claude telemetry row");
-        // Long text and disclaimer are hidden behind the (i) spoiler by default.
+        // No text-symbol "(i)" button; hover-only tooltip button never expands inline below.
+        assert!(
+            !texts.iter().any(|(t, _)| t.trim() == "(i)"),
+            "expected styled tooltip button instead of (i) symbol: {texts:?}"
+        );
         assert!(
             !texts
                 .iter()
                 .any(|(t, _)| t.contains("не распространяется никаких гарантий")),
-            "disclaimer should be collapsed by default: {texts:?}"
+            "disclaimer should not appear inline: {texts:?}"
         );
-        let info_pos = texts
+        let vscode_label_rect = texts
             .iter()
-            .find(|(t, _)| t.trim() == "(i)")
-            .map(|(_, r)| r.center())
-            .expect("missing (i) button");
+            .find(|(t, _)| t.trim() == "VS Code")
+            .map(|(_, r)| *r)
+            .expect("missing VS Code telemetry row");
+
+        // Clicking right beside the label (where the tooltip button sits) must NOT expand inline text.
+        let tooltip_click_pos = egui::pos2(label_rect.right() + 14.0, label_rect.center().y);
         let _ = run_settings(
             &mut app,
             vec![
-                egui::Event::PointerMoved(info_pos),
+                egui::Event::PointerMoved(tooltip_click_pos),
                 egui::Event::PointerButton {
-                    pos: info_pos,
+                    pos: tooltip_click_pos,
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers: egui::Modifiers::NONE,
@@ -5653,9 +5698,9 @@ mod panel_tests {
         let _ = run_settings(
             &mut app,
             vec![
-                egui::Event::PointerMoved(info_pos),
+                egui::Event::PointerMoved(tooltip_click_pos),
                 egui::Event::PointerButton {
-                    pos: info_pos,
+                    pos: tooltip_click_pos,
                     button: egui::PointerButton::Primary,
                     pressed: false,
                     modifiers: egui::Modifiers::NONE,
@@ -5663,18 +5708,18 @@ mod panel_tests {
             ],
             0.24,
         );
-        let (expanded_texts, _) = run_settings(&mut app, Vec::new(), 0.26);
+        let (after_click_texts, _) = run_settings(&mut app, Vec::new(), 0.26);
         assert!(
-            expanded_texts
-                .iter()
-                .any(|(t, _)| t.contains("disableEssentialTelemetry")),
-            "spoiler should show disableEssentialTelemetry: {expanded_texts:?}"
-        );
-        assert!(
-            expanded_texts
+            !after_click_texts
                 .iter()
                 .any(|(t, _)| t.contains("не распространяется никаких гарантий")),
-            "spoiler should show disclaimer: {expanded_texts:?}"
+            "clicking tooltip button must not expand inline spoiler: {after_click_texts:?}"
+        );
+        assert!(
+            !after_click_texts
+                .iter()
+                .any(|(t, _)| t.contains("disableEssentialTelemetry")),
+            "clicking tooltip button must not expand inline text: {after_click_texts:?}"
         );
 
         let row_top = label_rect.top() - 6.0;
@@ -5724,6 +5769,55 @@ mod panel_tests {
         match rx.try_recv() {
             Ok(Cmd::SetTelemetryDisableClaude(false)) => {}
             other => panic!("expected Cmd::SetTelemetryDisableClaude(false), got {}", other.is_ok()),
+        }
+
+        // Toggle VS Code switch as well.
+        let v_top = vscode_label_rect.top() - 6.0;
+        let v_bottom = vscode_label_rect.bottom() + 6.0;
+        let v_click_pos = rects
+            .iter()
+            .find(|r| {
+                r.width() >= 28.0
+                    && r.width() <= 48.0
+                    && r.height() >= 14.0
+                    && r.height() <= 28.0
+                    && r.center().x > 800.0
+                    && r.center().y >= v_top
+                    && r.center().y <= v_bottom
+            })
+            .map(|r| r.center())
+            .expect("missing VS Code telemetry toggle switch");
+
+        let _ = run_settings(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(v_click_pos),
+                egui::Event::PointerButton {
+                    pos: v_click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.5,
+        );
+        let _ = run_settings(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(v_click_pos),
+                egui::Event::PointerButton {
+                    pos: v_click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.6,
+        );
+        assert!(!app.telemetry_disable_vscode);
+        match rx.try_recv() {
+            Ok(Cmd::SetTelemetryDisableVscode(false)) => {}
+            other => panic!("expected Cmd::SetTelemetryDisableVscode(false), got {}", other.is_ok()),
         }
     }
 
@@ -5783,6 +5877,8 @@ mod panel_tests {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: false,
             claude_telemetry_offer: true,
+            telemetry_disable_vscode: false,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -5842,6 +5938,122 @@ mod panel_tests {
         assert!(matches!(
             rx.try_recv(),
             Ok(Cmd::DismissTelemetryOfferClaude)
+        ));
+    }
+
+    #[test]
+    fn overview_shows_vscode_telemetry_offer_and_dispatches_cmds() {
+        let (mut app, rx) = force_patch_test_app();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let run_card = |app: &mut App, events: Vec<egui::Event>, time: f64| {
+            let mut texts = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(940.0, 400.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        telemetry_offer_card(app, ui);
+                    });
+                },
+            );
+            for shape in &out.shapes {
+                if let egui::epaint::Shape::Text(text) = &shape.shape {
+                    texts.push((text.galley.job.text.clone(), text.visual_bounding_rect()));
+                }
+            }
+            out.textures_delta.clear();
+            texts
+        };
+
+        app.status = Some(crate::ops::Status {
+            admin: true,
+            installs: Vec::new(),
+            client_patch: State::On,
+            watchdog: State::On,
+            dns: State::On,
+            local_proxy: State::On,
+            own_proxy: State::Off,
+            group_proxy: State::Off,
+            own_proxy_configured: false,
+            group_proxy_configured: false,
+            dns_rotation: State::On,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
+            telemetry_disable_vscode: false,
+            vscode_telemetry_offer: true,
+            relay_outdated: false,
+            relay_running: true,
+            rules: true,
+            providers: Vec::new(),
+            paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
+            paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
+            relay_egress: None,
+        });
+        let _ = run_card(&mut app, Vec::new(), 0.2);
+        let shown = run_card(&mut app, Vec::new(), 0.3);
+        assert!(shown.iter().any(|(t, _)| t.contains("VS Code")));
+        let enable_pos = shown
+            .iter()
+            .find(|(t, _)| t == "Отключить телеметрию")
+            .map(|(_, r)| r.center())
+            .expect("missing enable button");
+        let dismiss_pos = shown
+            .iter()
+            .find(|(t, _)| t == "Не напоминать")
+            .map(|(_, r)| r.center())
+            .expect("missing dismiss button");
+
+        for (pos, t) in [(enable_pos, 0.4), (dismiss_pos, 0.6)] {
+            let _ = run_card(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                t,
+            );
+            let _ = run_card(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                t + 0.1,
+            );
+        }
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::SetTelemetryDisableVscode(true))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::DismissTelemetryOfferVscode)
         ));
     }
 }

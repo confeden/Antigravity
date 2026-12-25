@@ -405,6 +405,35 @@ pub fn info_button(ui: &mut egui::Ui, lit: bool) -> egui::Response {
         .on_hover_text("Что это")
 }
 
+/// Circular hover-only tooltip button with a geometric `i` glyph (no click spoiler).
+pub fn tooltip_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let colors = theme::palette(ui);
+        let hovered = resp.hovered();
+        let center = rect.center();
+        let fill = if hovered { colors.soft } else { colors.sunken };
+        let border = if hovered { colors.accent } else { colors.line };
+        let ink = if hovered {
+            colors.accent_text
+        } else {
+            colors.muted
+        };
+        let painter = ui.painter();
+        painter.circle(center, 8.25, fill, Stroke::new(1.0, border));
+        painter.circle_filled(center + egui::vec2(0.0, -3.2), 1.05, ink);
+        painter.line_segment(
+            [center + egui::vec2(0.0, -0.7), center + egui::vec2(0.0, 4.0)],
+            Stroke::new(1.6, ink),
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::Help)
+        .on_hover_ui(|ui| {
+            ui.set_max_width(340.0);
+            ui.label(egui::RichText::new(tooltip).size(12.0));
+        })
+}
+
 /// A coloured status dot, for install rows and provider rows.
 pub fn dot(ui: &mut egui::Ui, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());

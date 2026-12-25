@@ -105,6 +105,28 @@ pub fn run_forever() {
 }
 
 #[cfg(windows)]
+fn has_unproxied_root_ide_process(
+    install: &Path,
+    procs: &[crate::stale_env::ProcessEnv],
+    paid_port: u16,
+) -> bool {
+    let ide_pids: std::collections::HashSet<u32> = procs
+        .iter()
+        .filter(|p| p.path.as_deref().is_some_and(|path| path.starts_with(install)))
+        .map(|p| p.pid)
+        .collect();
+    procs.iter().any(|p| {
+        p.path.as_deref().is_some_and(|path| path.starts_with(install))
+            && !ide_pids.contains(&p.parent_pid)
+            && !crate::paid_windows::env_points_to_port(
+                crate::stale_env::block_var_value(&p.block, crate::endpoint::PROXY_ENV_VAR)
+                    .as_deref(),
+                paid_port,
+            )
+    })
+}
+
+#[cfg(windows)]
 fn repair_paid_bootstrap(install: &Path, ide_restarted_at: &mut HashMap<PathBuf, Instant>) {
     if !crate::paid::is_app_active(crate::paid::PaidApp::AntigravityIde) {
         return;
@@ -130,19 +152,8 @@ fn repair_paid_bootstrap(install: &Path, ide_restarted_at: &mut HashMap<PathBuf,
                 return;
             }
             let paid_port = crate::proxy::paid_port();
-            let unproxied_running = crate::stale_env::running_processes_with_env()
-                .into_iter()
-                .any(|(_, _, p, block)| {
-                    p.as_deref().is_some_and(|p| p.starts_with(install))
-                        && !crate::paid_windows::env_points_to_port(
-                            crate::stale_env::block_var_value(
-                                &block,
-                                crate::endpoint::PROXY_ENV_VAR,
-                            )
-                            .as_deref(),
-                            paid_port,
-                        )
-                });
+            let procs = crate::stale_env::running_processes_with_parent_and_env();
+            let unproxied_running = has_unproxied_root_ide_process(install, &procs, paid_port);
             if unproxied_running {
                 ide_restarted_at.insert(install.to_path_buf(), Instant::now());
                 log(&format!(
@@ -271,6 +282,8 @@ fn run() {
                     &mut gemini_verified_asars,
                     &log,
                 );
+                #[cfg(windows)]
+                crate::paid_windows::repair_codex_vscode(&log);
             }
             thread::sleep(FAST_POLL);
             continue;
@@ -326,6 +339,9 @@ fn run() {
                 &mut gemini_verified_asars,
                 &log,
             );
+            if unlock_subticks == 0 {
+                crate::paid_windows::repair_codex_vscode(&log);
+            }
         }
 
         #[cfg(windows)]
@@ -916,5 +932,61 @@ mod tests {
         assert!(st.handled.is_some());
 
         fs::remove_dir_all(&inst).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn has_unproxied_root_ide_process_ignores_sandboxed_children() {
+        let make_block = |entries: &[&str]| -> Vec<u16> {
+            let mut out = Vec::new();
+            for e in entries {
+                out.extend(e.encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        let install = PathBuf::from(r"C:\Users\U\AppData\Local\Programs\Antigravity IDE");
+        let ide_exe = install.join("Antigravity IDE.exe");
+
+        let proxied_with_sandboxed_child = vec![
+            crate::stale_env::ProcessEnv {
+                pid: 8368,
+                parent_pid: 14808,
+                image: "Antigravity IDE.exe".into(),
+                path: Some(ide_exe.clone()),
+                block: make_block(&["AG_LS_PROXY=http://127.0.0.1:53130"]),
+            },
+            crate::stale_env::ProcessEnv {
+                pid: 1152,
+                parent_pid: 8368,
+                image: "Antigravity IDE.exe".into(),
+                path: Some(ide_exe.clone()),
+                block: make_block(&["PATH=C:\\Windows"]),
+            },
+        ];
+        assert!(!has_unproxied_root_ide_process(
+            &install,
+            &proxied_with_sandboxed_child,
+            53130
+        ));
+
+        let unproxied_root = vec![
+            crate::stale_env::ProcessEnv {
+                pid: 8368,
+                parent_pid: 14808,
+                image: "Antigravity IDE.exe".into(),
+                path: Some(ide_exe.clone()),
+                block: make_block(&["PATH=C:\\Windows"]),
+            },
+            crate::stale_env::ProcessEnv {
+                pid: 1152,
+                parent_pid: 8368,
+                image: "Antigravity IDE.exe".into(),
+                path: Some(ide_exe),
+                block: make_block(&["PATH=C:\\Windows"]),
+            },
+        ];
+        assert!(has_unproxied_root_ide_process(&install, &unproxied_root, 53130));
     }
 }

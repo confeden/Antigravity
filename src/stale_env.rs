@@ -49,6 +49,16 @@ fn fold(c: u16) -> u16 {
     }
 }
 
+/// One running process with its parent PID, image name, path, and environment block.
+#[derive(Debug, Clone)]
+pub struct ProcessEnv {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub image: String,
+    pub path: Option<std::path::PathBuf>,
+    pub block: Vec<u16>,
+}
+
 /// Every process of this session whose environment holds `name`, except this
 /// one. A process that cannot be opened (another user's, a protected one) is
 /// skipped: it is not ours to restart anyway.
@@ -57,8 +67,8 @@ pub fn holders(name: &str) -> Vec<Holder> {
     let own = std::process::id();
     win::processes()
         .into_iter()
-        .filter(|(pid, _)| *pid != own && *pid != 0)
-        .filter_map(|(pid, image)| {
+        .filter(|(pid, _, _)| *pid != own && *pid != 0)
+        .filter_map(|(pid, _, image)| {
             let (block, path) = win::environment_of(pid)?;
             block_has_var(&block, name).then_some(Holder {
                 pid,
@@ -70,15 +80,29 @@ pub fn holders(name: &str) -> Vec<Holder> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn running_processes_with_env() -> Vec<(u32, String, Option<std::path::PathBuf>, Vec<u16>)> {
+pub fn running_processes_with_parent_and_env() -> Vec<ProcessEnv> {
     let own = std::process::id();
     win::processes()
         .into_iter()
-        .filter(|(pid, _)| *pid != own && *pid != 0)
-        .filter_map(|(pid, image)| {
+        .filter(|(pid, _, _)| *pid != own && *pid != 0)
+        .filter_map(|(pid, parent_pid, image)| {
             let (block, path) = win::environment_of(pid)?;
-            Some((pid, image, path, block))
+            Some(ProcessEnv {
+                pid,
+                parent_pid,
+                image,
+                path,
+                block,
+            })
         })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+pub fn running_processes_with_env() -> Vec<(u32, String, Option<std::path::PathBuf>, Vec<u16>)> {
+    running_processes_with_parent_and_env()
+        .into_iter()
+        .map(|p| (p.pid, p.image, p.path, p.block))
         .collect()
 }
 
@@ -172,7 +196,7 @@ mod win {
         }
     }
 
-    pub fn processes() -> Vec<(u32, String)> {
+    pub fn processes() -> Vec<(u32, u32, String)> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap.is_null() || snap == INVALID_HANDLE {
             return Vec::new();
@@ -184,7 +208,7 @@ mod win {
         let mut ok = unsafe { Process32FirstW(snap.0, &mut e) };
         while ok != 0 {
             let len = e.exe.iter().position(|&c| c == 0).unwrap_or(e.exe.len());
-            out.push((e.pid, String::from_utf16_lossy(&e.exe[..len])));
+            out.push((e.pid, e.parent, String::from_utf16_lossy(&e.exe[..len])));
             ok = unsafe { Process32NextW(snap.0, &mut e) };
         }
         out

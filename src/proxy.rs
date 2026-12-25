@@ -1602,14 +1602,20 @@ fn is_antigravity_ide_image(image: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
-fn is_vscode_ide_image(image: &std::path::Path) -> bool {
+fn is_vscode_host_exe(image: &std::path::Path) -> bool {
     let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    if lower == "code.exe" || lower == "code - insiders.exe" {
-        return true;
-    }
+    lower == "code.exe" || lower == "code - insiders.exe"
+}
+
+#[cfg(windows)]
+fn is_vscode_language_server_image(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
     if lower.starts_with("language_server") && lower.ends_with(".exe") {
         let norm = normalize_windows_path(image);
         return norm.contains("\\.vscode\\") || norm.contains("\\google.antigravity");
@@ -1656,7 +1662,7 @@ fn classify_paid_image(
 ) -> Option<crate::paid::PaidApp> {
     use crate::paid::PaidApp::{
         AntigravityCli, AntigravityCliWsl, AntigravityDesktop, AntigravityIde, AntigravityVscode,
-        ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, GeminiDesktop,
+        ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, CodexVscode, GeminiDesktop,
     };
     if let Some(browser) = crate::paid_windows::browsers::by_name(image) {
         Some(browser)
@@ -1674,8 +1680,12 @@ fn classify_paid_image(
         }
     } else if is_antigravity_ide_image(image) {
         Some(AntigravityIde)
-    } else if active.contains(&AntigravityVscode) && is_vscode_ide_image(image) {
+    } else if active.contains(&AntigravityVscode) && is_vscode_language_server_image(image) {
         Some(AntigravityVscode)
+    } else if is_vscode_host_exe(image) && active.contains(&AntigravityVscode) {
+        Some(AntigravityVscode)
+    } else if is_vscode_host_exe(image) && active.contains(&CodexVscode) {
+        Some(CodexVscode)
     } else if active.contains(&AntigravityCliWsl) && is_wsl_bridge_image(image) {
         Some(AntigravityCliWsl)
     } else if crate::paid_windows::is_chatgpt_desktop_image(image)
@@ -1684,6 +1694,8 @@ fn classify_paid_image(
             && crate::paid_windows::is_chatgpt_shared_daemon_image(image))
     {
         Some(ChatGptDesktop)
+    } else if crate::paid_windows::is_codex_vscode_image(image) {
+        Some(CodexVscode)
     } else if crate::paid_windows::is_codex_cli_image(image) {
         Some(CodexCli)
     } else if crate::paid_windows::is_claude_desktop_image(image) {
@@ -1699,9 +1711,15 @@ fn classify_paid_image(
     } else if is_gemini_desktop_image(image) {
         Some(GeminiDesktop)
     } else if is_cockpit_tools_image(image) {
-        [ChatGptDesktop, CodexCli, AntigravityDesktop, AntigravityIde]
-            .into_iter()
-            .find(|app| active.contains(app))
+        [
+            ChatGptDesktop,
+            CodexCli,
+            CodexVscode,
+            AntigravityDesktop,
+            AntigravityIde,
+        ]
+        .into_iter()
+        .find(|app| active.contains(app))
     } else {
         None
     }
@@ -2833,6 +2851,7 @@ fn serve_paid(mut client: TcpStream) {
     };
     use crate::paid::PaidApp::{
         AntigravityCli, AntigravityDesktop, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli,
+        CodexVscode,
     };
     // CLI and VS Code can keep the shared environment on this port after
     // Desktop opts out. The connecting process is what identifies Desktop/CLI.
@@ -2840,7 +2859,7 @@ fn serve_paid(mut client: TcpStream) {
     let app = detect_paid_app(&client, &active);
     let disabled_non_ag_client = matches!(
         app,
-        Some(client @ (ClaudeCode | ClaudeDesktop | CodexCli | ChatGptDesktop))
+        Some(client @ (ClaudeCode | ClaudeDesktop | CodexCli | CodexVscode | ChatGptDesktop))
             if !active.contains(&client)
     );
     if active.iter().all(|a| a.is_browser()) || app.is_some_and(|a| a.is_browser()) || disabled_non_ag_client {
@@ -3016,7 +3035,8 @@ mod tests {
     fn paid_client_authorization_covers_all_apps_children_and_blocks() {
         use crate::paid::PaidApp::{
             AntigravityCli, AntigravityCliWsl, AntigravityDesktop, AntigravityIde,
-            AntigravityVscode, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, GeminiDesktop,
+            AntigravityVscode, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, CodexVscode,
+            GeminiDesktop,
         };
         use std::collections::HashMap;
 
@@ -3029,6 +3049,7 @@ mod tests {
             ClaudeCode,
             ClaudeDesktop,
             CodexCli,
+            CodexVscode,
             ChatGptDesktop,
             GeminiDesktop,
         ];
@@ -3039,7 +3060,7 @@ mod tests {
             .map(|h| PathBuf::from(h).join(r".codex\packages\standalone\codex.exe"))
             .unwrap_or_else(|| PathBuf::from(r"C:\Users\User\.codex\packages\standalone\codex.exe"));
 
-        // 1. All 10 non-browser PaidApp variants allowed when active.
+        // All non-browser PaidApp variants allowed when active.
         let app_paths = [
             (
                 AntigravityDesktop,
@@ -3074,6 +3095,24 @@ mod tests {
             ),
             (CodexCli, codex_path.clone()),
             (
+                CodexVscode,
+                PathBuf::from(
+                    r"C:\Users\User\.vscode\extensions\openai.chatgpt-26.51201.41126-win32-x64\bin\windows-x86_64\codex.exe",
+                ),
+            ),
+            (
+                CodexVscode,
+                PathBuf::from(
+                    r"C:\Users\User\.vscode\extensions\openai.chatgpt-26.51201.41126-win32-x64\bin\windows-x86_64\codex-code-mode-host.exe",
+                ),
+            ),
+            (
+                CodexVscode,
+                PathBuf::from(
+                    r"C:\Users\User\.vscode\extensions\openai.chatgpt-26.51201.41126-win32-x64\bin\windows-x86_64\codex-resources\voice\bin\codex-voice-host.exe",
+                ),
+            ),
+            (
                 ChatGptDesktop,
                 PathBuf::from(
                     r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.0.0.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
@@ -3093,6 +3132,53 @@ mod tests {
                 path.display()
             );
         }
+        // CodexVscode inactive denies extension binaries.
+        let vscode_codex = HashMap::from([(
+            200u32,
+            (
+                PathBuf::from(
+                    r"C:\Users\User\.vscode\extensions\openai.chatgpt-26.51201.41126-win32-x64\bin\windows-x86_64\codex.exe",
+                ),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(200, &[CodexCli], |pid| vscode_codex.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+        // Code.exe allowed for CodexVscode when only CodexVscode is active, denied when neither VS Code app is active.
+        let code_exe = HashMap::from([(
+            201u32,
+            (
+                PathBuf::from(r"D:\Programs\Microsoft VS Code\Code.exe"),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(201, &[CodexVscode], |pid| code_exe.get(&pid).cloned()),
+            PaidClientDecision::Allow(CodexVscode)
+        );
+        assert_eq!(
+            authorize_paid_pid_with(201, &[CodexCli], |pid| code_exe.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+        // Antigravity language_server under .vscode must NOT be allowed when only CodexVscode is active.
+        let ag_ls = HashMap::from([(
+            202u32,
+            (
+                PathBuf::from(
+                    r"C:\Users\User\.vscode\extensions\google.antigravity-1.0.0\bin\language_server.exe",
+                ),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(202, &[CodexVscode], |pid| ag_ls.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
         // npm Claude Code via node.exe when ClaudeCode is active.
         let node_proc = HashMap::from([(
             101u32,

@@ -209,6 +209,8 @@ pub struct Status {
     pub paid_direct_bypass: String,
     pub telemetry_disable_claude: bool,
     pub claude_telemetry_offer: bool,
+    pub telemetry_disable_vscode: bool,
+    pub vscode_telemetry_offer: bool,
     pub relay_outdated: bool,
     /// Whether the relay task is registered *and* running. The raw fact, kept
     /// beside the `dns` row that already folds it into a verdict: the gate strip
@@ -319,6 +321,16 @@ pub enum Cmd {
     TelemetrySynced {
         enabled: bool,
         report: crate::telemetry::ClaudeSyncReport,
+        explicit: bool,
+    },
+    /// Toggle safe telemetry disabling for VS Code (Stable & Insiders).
+    SetTelemetryDisableVscode(bool),
+    /// Dismiss the one-time Overview offer to disable telemetry for a newly installed VS Code.
+    DismissTelemetryOfferVscode,
+    /// Background completion of `telemetry::sync_vscode_async`.
+    VscodeTelemetrySynced {
+        enabled: bool,
+        report: crate::telemetry::VscodeSyncReport,
         explicit: bool,
     },
     /// Ask the system again where the client's traffic leaves.
@@ -534,7 +546,13 @@ fn run_worker(
         .last
         .as_ref()
         .is_some_and(|s| claude_is_installed(&s.paid_apps));
-    if settle_telemetry_defaults_for(&mut ctx.settings, claude_installed) {
+    let vscode_installed = ctx
+        .last
+        .as_ref()
+        .is_some_and(|s| vscode_is_installed(&s.paid_apps));
+    let settled_claude = settle_telemetry_defaults_for(&mut ctx.settings, claude_installed);
+    let settled_vscode = settle_vscode_telemetry_defaults_for(&mut ctx.settings, vscode_installed);
+    if settled_claude || settled_vscode {
         ctx.settings.save();
         push_status(&mut ctx, Scan::Settings);
     }
@@ -542,6 +560,16 @@ fn run_worker(
         let back = own.clone();
         crate::telemetry::sync_claude_async(true, move |enabled, report| {
             let _ = back.send(Cmd::TelemetrySynced {
+                enabled,
+                report,
+                explicit: false,
+            });
+        });
+    }
+    if ctx.settings.telemetry_disable_vscode {
+        let back = own.clone();
+        crate::telemetry::sync_vscode_async(true, move |enabled, report| {
+            let _ = back.send(Cmd::VscodeTelemetrySynced {
                 enabled,
                 report,
                 explicit: false,
@@ -648,6 +676,57 @@ fn run_worker(
                 }
                 for warning in report.warnings {
                     ctx.log(Level::Warn, format!("Телеметрия Claude: {warning}"));
+                }
+            }
+            Cmd::SetTelemetryDisableVscode(on) => {
+                let changed = ctx.settings.telemetry_disable_vscode != on
+                    || ctx.settings.telemetry_vscode_init
+                        != crate::settings::TelemetryInit::Settled;
+                if changed {
+                    ctx.settings.telemetry_disable_vscode = on;
+                    ctx.settings.telemetry_vscode_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                    let back = own.clone();
+                    crate::telemetry::sync_vscode_async(on, move |enabled, report| {
+                        let _ = back.send(Cmd::VscodeTelemetrySynced {
+                            enabled,
+                            report,
+                            explicit: true,
+                        });
+                    });
+                }
+            }
+            Cmd::DismissTelemetryOfferVscode => {
+                if ctx.settings.telemetry_vscode_init
+                    != crate::settings::TelemetryInit::Settled
+                {
+                    ctx.settings.telemetry_vscode_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+            }
+            Cmd::VscodeTelemetrySynced {
+                enabled,
+                report,
+                explicit,
+            } => {
+                if let Some(summary) = report.summary(enabled) {
+                    ctx.log(Level::Ok, summary);
+                } else if explicit {
+                    ctx.log(
+                        Level::Info,
+                        if enabled {
+                            "Отключение телеметрии VS Code включено"
+                        } else {
+                            "Отключение телеметрии VS Code выключено"
+                        },
+                    );
+                }
+                for warning in report.warnings {
+                    ctx.log(Level::Warn, format!("Телеметрия VS Code: {warning}"));
                 }
             }
             // Off the queue, not on it. The measurement drives PowerShell and
@@ -1499,6 +1578,9 @@ impl Status {
         self.telemetry_disable_claude = s.telemetry_disable_claude;
         self.claude_telemetry_offer =
             s.should_offer_claude_telemetry(claude_is_installed(&self.paid_apps));
+        self.telemetry_disable_vscode = s.telemetry_disable_vscode;
+        self.vscode_telemetry_offer =
+            s.should_offer_vscode_telemetry(vscode_is_installed(&self.paid_apps));
         self.dns_rotation = if s.rotate_providers {
             State::On
         } else {
@@ -1532,6 +1614,16 @@ fn claude_is_installed(paid_apps: &[crate::paid::PaidAppStatus]) -> bool {
         })
 }
 
+fn vscode_is_installed(paid_apps: &[crate::paid::PaidAppStatus]) -> bool {
+    crate::telemetry::is_vscode_present_real()
+        || paid_apps.iter().any(|r| {
+            matches!(
+                r.app,
+                crate::paid::PaidApp::AntigravityVscode | crate::paid::PaidApp::CodexVscode
+            ) && r.found
+        })
+}
+
 fn settle_telemetry_defaults_for(settings: &mut Settings, claude_installed: bool) -> bool {
     if settings.telemetry_claude_init != crate::settings::TelemetryInit::Unsettled {
         return false;
@@ -1542,6 +1634,20 @@ fn settle_telemetry_defaults_for(settings: &mut Settings, claude_installed: bool
     } else {
         settings.telemetry_disable_claude = false;
         settings.telemetry_claude_init = crate::settings::TelemetryInit::AbsentAtInit;
+    }
+    true
+}
+
+fn settle_vscode_telemetry_defaults_for(settings: &mut Settings, vscode_installed: bool) -> bool {
+    if settings.telemetry_vscode_init != crate::settings::TelemetryInit::Unsettled {
+        return false;
+    }
+    if vscode_installed {
+        settings.telemetry_disable_vscode = true;
+        settings.telemetry_vscode_init = crate::settings::TelemetryInit::Settled;
+    } else {
+        settings.telemetry_disable_vscode = false;
+        settings.telemetry_vscode_init = crate::settings::TelemetryInit::AbsentAtInit;
     }
     true
 }
@@ -1679,6 +1785,8 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         paid_direct_bypass: String::new(),
         telemetry_disable_claude: true,
         claude_telemetry_offer: false,
+        telemetry_disable_vscode: true,
+        vscode_telemetry_offer: false,
         group_proxy: State::Off,
         own_proxy_configured: false,
         group_proxy_configured: false,
@@ -3643,6 +3751,8 @@ mod tests {
             paid_direct_bypass: String::new(),
             telemetry_disable_claude: true,
             claude_telemetry_offer: false,
+            telemetry_disable_vscode: true,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: false,
             rules: false,
@@ -3860,5 +3970,29 @@ mod tests {
         enabled.telemetry_disable_claude = true;
         enabled.telemetry_claude_init = crate::settings::TelemetryInit::Settled;
         assert!(!enabled.should_offer_claude_telemetry(true));
+    }
+
+    #[test]
+    fn settle_vscode_telemetry_defaults_enables_only_when_installed() {
+        let mut s_present = Settings::default();
+        assert!(settle_vscode_telemetry_defaults_for(&mut s_present, true));
+        assert!(s_present.telemetry_disable_vscode);
+        assert_eq!(
+            s_present.telemetry_vscode_init,
+            crate::settings::TelemetryInit::Settled
+        );
+        assert!(!settle_vscode_telemetry_defaults_for(&mut s_present, false));
+        assert!(s_present.telemetry_disable_vscode);
+
+        let mut s_absent = Settings::default();
+        assert!(settle_vscode_telemetry_defaults_for(&mut s_absent, false));
+        assert!(!s_absent.telemetry_disable_vscode);
+        assert_eq!(
+            s_absent.telemetry_vscode_init,
+            crate::settings::TelemetryInit::AbsentAtInit
+        );
+        assert!(!settle_vscode_telemetry_defaults_for(&mut s_absent, true));
+        assert!(!s_absent.telemetry_disable_vscode);
+        assert!(s_absent.should_offer_vscode_telemetry(true));
     }
 }

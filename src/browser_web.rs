@@ -97,6 +97,24 @@ pub(crate) fn connected(app: Browser) -> bool {
     web_event(app, EventKind::Presence, false).is_some()
 }
 
+pub(crate) fn any_connected() -> bool {
+    Browser::ALL.into_iter().any(connected)
+}
+
+fn should_enable_paid_in_bulk_with(
+    current_mode: Mode,
+    has_connected_browser: bool,
+    active_paid_apps: &[crate::paid::PaidApp],
+) -> bool {
+    current_mode != Mode::Paid
+        && !active_paid_apps.iter().any(|app| app.is_browser())
+        && (current_mode == Mode::Free || has_connected_browser)
+}
+
+pub(crate) fn should_enable_paid_in_bulk(active_paid_apps: &[crate::paid::PaidApp]) -> bool {
+    should_enable_paid_in_bulk_with(mode(), any_connected(), active_paid_apps)
+}
+
 pub(crate) fn outdated(app: Browser) -> bool {
     (connected(app) && web_event(app, EventKind::CurrentVersion, false).is_none())
         || web_event(app, EventKind::Outdated, false).is_some()
@@ -252,6 +270,24 @@ pub(crate) fn set_mode(next: Mode) -> Result<(), String> {
     crate::patch_ide::write_atomic(&dir.join("mode"), next.label()).map_err(|e| e.to_string())
 }
 
+pub(crate) fn enable_paid_verified() -> Result<(), String> {
+    if crate::paid::active_apps()
+        .iter()
+        .any(|app| app.is_browser())
+    {
+        return Err(
+            "Сначала отключите прежний маршрут всех сайтов на вкладке «Интеграция».".into(),
+        );
+    }
+    if !Device::exists() {
+        return Err("Сначала подключите устройство к PAID.".into());
+    }
+    let dir = root();
+    setup::ensure_directory(&dir)?;
+    crate::patch_ide::write_atomic(&dir.join("mode"), Mode::Paid.label())
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn disable_paid() -> Result<(), String> {
     if mode() == Mode::Paid {
         set_mode(Mode::Off)?;
@@ -345,6 +381,34 @@ mod tests {
         assert!(!first.signalled());
         drop(presence);
         assert!(!connected(browser));
+    }
+
+    #[test]
+    fn bulk_paid_enables_extension_only_when_active_and_not_blocked_by_legacy() {
+        use crate::paid::PaidApp;
+        let none: &[PaidApp] = &[];
+        let desktop: &[PaidApp] = &[PaidApp::AntigravityDesktop];
+        let legacy: &[PaidApp] = &[PaidApp::Chrome];
+
+        for (mode, connected, apps, expected) in [
+            (Mode::Off, false, none, false),
+            (Mode::Off, false, desktop, false),
+            (Mode::Off, true, none, true),
+            (Mode::Off, true, desktop, true),
+            (Mode::Off, true, legacy, false),
+            (Mode::Free, false, none, true),
+            (Mode::Free, true, desktop, true),
+            (Mode::Free, false, legacy, false),
+            (Mode::Paid, false, none, false),
+            (Mode::Paid, true, desktop, false),
+            (Mode::Paid, true, legacy, false),
+        ] {
+            assert_eq!(
+                should_enable_paid_in_bulk_with(mode, connected, apps),
+                expected,
+                "mode={mode:?}, connected={connected}, apps={apps:?}"
+            );
+        }
     }
 
     #[test]

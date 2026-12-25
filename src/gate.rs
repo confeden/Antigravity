@@ -1145,7 +1145,7 @@ mod tests {
             Some(crate::ops::Level::Err)
         );
         assert_eq!(
-            classify_forwarder_line("22:50:57 proxy        PAID отказ [conn=abc123] host=daily-cloudcode-pa.googleapis.com:443 via=eu1-aiu.nova-app.eu:443 stage=pre_connect_status status=503 reason=store_timeout — Сбой проверки лицензии на Витрине (503)").map(|(l, _)| l),
+            classify_forwarder_line("22:50:57 proxy        PAID отказ [conn=abc123] host=daily-cloudcode-pa.googleapis.com:443 stage=pre_connect_status status=503 reason=store_timeout — Сбой проверки лицензии на Витрине (503)").map(|(l, _)| l),
             Some(crate::ops::Level::Err)
         );
         assert_eq!(
@@ -1165,7 +1165,7 @@ mod tests {
         let log_file = dir.join("forwarder.log");
         std::fs::write(
             &log_file,
-            "00:00:01 proxy        PAID -> daily-cloudcode-pa.googleapis.com:443 [conn=c1] via=eu1:443\n",
+            "00:00:01 proxy        PAID -> daily-cloudcode-pa.googleapis.com:443 [conn=c1]\n",
         )
         .unwrap();
         let mut offset = None;

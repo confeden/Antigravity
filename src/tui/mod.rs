@@ -148,6 +148,7 @@ enum Row {
     PaidLinuxDirectNet,
     PaidDirectBypassText,
     TelemetryDisableClaude,
+    TelemetryDisableVscode,
     GroupProxyText,
     GroupProxyOpenRoom,
     GroupProxyCopy,
@@ -686,6 +687,13 @@ impl App {
                 let on = crate::settings::telemetry_disable_claude();
                 self.worker.send(Cmd::SetTelemetryDisableClaude(!on));
             }
+            Row::TelemetryDisableVscode => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = crate::settings::telemetry_disable_vscode();
+                self.worker.send(Cmd::SetTelemetryDisableVscode(!on));
+            }
             Row::Report => self.save_report(),
         }
     }
@@ -887,6 +895,7 @@ impl App {
             #[cfg(not(target_os = "macos"))]
             rows.push(Row::PaidDirectBypassText);
             rows.push(Row::TelemetryDisableClaude);
+            rows.push(Row::TelemetryDisableVscode);
         }
         if crate::gui::report::ENABLED {
             rows.push(Row::Report);
@@ -952,6 +961,9 @@ impl App {
             }
             Row::TelemetryDisableClaude => {
                 "Claude Code и Desktop: безопасное отключение отчётов об ошибках/опросов, хостов телеметрии в PAID, сброс счётчиков/некритичных ID, затирание и блокировка ~/.claude/telemetry. Без гарантий полноты и эффективности — поведение сторонних приложений может меняться.".into()
+            }
+            Row::TelemetryDisableVscode => {
+                "VS Code (Stable и Insiders): отключает телеметрию/опросы/эксперименты в settings.json, краш-репорты в argv.json, политики TelemetryLevel=off и EnableFeedback=0, домены телеметрии в PAID и очищает Crashpad. Обновления и Marketplace сохраняются. Без гарантий полноты и эффективности — поведение сторонних приложений может меняться.".into()
             }
             Row::Report => {
                 "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом для группы.".into()
@@ -1199,6 +1211,20 @@ impl App {
                 switch_line(
                     "      ",
                     "Отключить телеметрию: Claude (Code и Desktop)",
+                    &state,
+                    busy,
+                    width,
+                )
+            }
+            Row::TelemetryDisableVscode => {
+                let state = if crate::settings::telemetry_disable_vscode() {
+                    State::On
+                } else {
+                    State::Off
+                };
+                switch_line(
+                    "      ",
+                    "Отключить телеметрию: VS Code",
                     &state,
                     busy,
                     width,

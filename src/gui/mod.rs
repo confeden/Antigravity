@@ -113,6 +113,7 @@ pub struct App {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     paid_linux_direct_net: bool,
     telemetry_disable_claude: bool,
+    telemetry_disable_vscode: bool,
     last_icon_dark: Option<bool>,
 }
 
@@ -193,6 +194,7 @@ impl App {
             paid_system_route: settings.paid_system_route,
             paid_linux_direct_net: settings.paid_linux_direct_net,
             telemetry_disable_claude: settings.telemetry_disable_claude,
+            telemetry_disable_vscode: settings.telemetry_disable_vscode,
             last_icon_dark: None,
         }
     }
@@ -289,6 +291,7 @@ impl App {
                     }
                     self.paid_linux_direct_net = status.paid_linux_direct_net;
                     self.telemetry_disable_claude = status.telemetry_disable_claude;
+                    self.telemetry_disable_vscode = status.telemetry_disable_vscode;
                     if self.paid_direct_bypass_input.is_empty()
                         && !status.paid_direct_bypass.is_empty()
                     {
@@ -369,6 +372,7 @@ impl eframe::App for App {
                 {
                     if self.paid_activation.take_applied() {
                         self.last_paid_restart_check = None;
+                        self.main_view.web.invalidate();
                         self.worker.send(Cmd::RefreshSystem);
                     }
                     let should_poll_restart = crate::paid::enabled()

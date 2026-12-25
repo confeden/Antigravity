@@ -24,13 +24,26 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BACKUP_FILE: &str = "claude-telemetry-backup.json";
+const VSCODE_BACKUP_FILE: &str = "vscode-telemetry-backup.json";
 #[cfg(windows)]
 const DESKTOP_POLICY_SUBKEY: &str = r"SOFTWARE\Policies\Claude";
 #[cfg(windows)]
 const DESKTOP_POLICY_VALUE: &str = "disableEssentialTelemetry";
 #[cfg(windows)]
 const DESKTOP_POLICY_BACKUP_FILE: &str = "claude-desktop-policy-backup.json";
+#[cfg(windows)]
+const VSCODE_POLICY_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\VSCode";
+#[cfg(windows)]
+const VSCODE_POLICY_BACKUP_FILE: &str = "vscode-policy-backup.json";
 const WIPE_CHUNK_LEN: usize = 65_536;
+
+const VSCODE_SETTINGS_MANAGED: &[(&str, &str)] = &[
+    ("telemetry.telemetryLevel", "\"off\""),
+    ("telemetry.feedback.enabled", "false"),
+    ("workbench.enableExperiments", "false"),
+];
+const VSCODE_ARGV_MANAGED: &[(&str, &str)] = &[("enable-crash-reporter", "false")];
+const VSCODE_CRASHPAD_SUBDIRS: &[&str] = &["reports", "attachments", "pending", "completed"];
 
 /// Safe Claude Code environment variables that reduce telemetry/error/survey leaks
 /// without breaking Remote Control, GrowthBook flags, Message Threads, or updates.
@@ -281,6 +294,13 @@ pub fn spawn_relay_maintainer() {
                     if let Ok(_guard) = CLAUDE_LOCK.lock() {
                         if let Some(paths) = real_claude_paths() {
                             let _ = maintain_claude_periodic_at(&paths);
+                        }
+                    }
+                }
+                if crate::settings::telemetry_disable_vscode() {
+                    if let Ok(_guard) = VSCODE_LOCK.lock() {
+                        if let Some(paths) = real_vscode_paths() {
+                            let _ = maintain_vscode_periodic_at(&paths);
                         }
                     }
                 }
@@ -1423,12 +1443,59 @@ mod desktop_policy {
     }
 
     #[cfg(test)]
+    pub(super) fn read_string_hkcu(subkey: &str, name: &str) -> Option<String> {
+        read_string(HKEY_CURRENT_USER, subkey, name)
+    }
+
+    #[cfg(test)]
     pub(super) fn read_dword_hkcu(subkey: &str, name: &str) -> Option<u32> {
         read_dword(HKEY_CURRENT_USER, subkey, name)
     }
 
     #[cfg(test)]
     pub(super) fn write_string_hkcu(subkey: &str, name: &str, value: &str) -> Result<(), u32> {
+        write_string(HKEY_CURRENT_USER, subkey, name, value)
+    }
+
+    fn read_string(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+        use windows_sys::Win32::System::Registry::REG_SZ;
+        let wk = wide(subkey);
+        let wn = wide(name);
+        let mut hkey = null_mut();
+        let status = unsafe { RegOpenKeyExW(root, wk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
+        if status != 0 || hkey.is_null() {
+            return None;
+        }
+        let key = RegKey(hkey);
+        let mut val_type = 0u32;
+        let mut size = 0u32;
+        let q = unsafe {
+            RegQueryValueExW(key.0, wn.as_ptr(), null(), &mut val_type, null_mut(), &mut size)
+        };
+        if q != 0 || val_type != REG_SZ || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let q2 = unsafe {
+            RegQueryValueExW(
+                key.0,
+                wn.as_ptr(),
+                null(),
+                &mut val_type,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if q2 != 0 || val_type != REG_SZ {
+            return None;
+        }
+        let len = (size as usize) / 2;
+        let slice = &buf[..len.min(buf.len())];
+        let trimmed = slice.iter().position(|&c| c == 0).map_or(slice, |i| &slice[..i]);
+        String::from_utf16(trimmed).ok()
+    }
+
+    fn write_string(root: HKEY, subkey: &str, name: &str, value: &str) -> Result<(), u32> {
         use windows_sys::Win32::System::Registry::REG_SZ;
         let wk = wide(subkey);
         let wn = wide(name);
@@ -1436,7 +1503,7 @@ mod desktop_policy {
         let mut hkey = null_mut();
         let status = unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                root,
                 wk.as_ptr(),
                 0,
                 null(),
@@ -1460,6 +1527,174 @@ mod desktop_policy {
         } else {
             Ok(())
         }
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    struct VscodePolicyBackup {
+        hive: String,
+        telemetry_level_had: bool,
+        telemetry_level_prev: Option<String>,
+        enable_feedback_had: bool,
+        enable_feedback_prev: Option<u32>,
+    }
+
+    fn load_vscode_policy_backup(path: &Path) -> Result<Option<VscodePolicyBackup>, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let parsed: VscodePolicyBackup = serde_json::from_str(strip_bom(&text))
+                    .map_err(|e| format!("{}: ошибка чтения бэкапа политики ({e})", path.display()))?;
+                Ok(Some(parsed))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn save_vscode_policy_backup(path: &Path, backup: &VscodePolicyBackup) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let encoded = serde_json::to_string_pretty(backup).map_err(|e| e.to_string())?;
+        crate::patch_ide::write_atomic(path, &encoded)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn apply_vscode_policy_at(
+        subkey: &str,
+        backup_path: &Path,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        const LEVEL_VAL: &str = "TelemetryLevel";
+        const FEEDBACK_VAL: &str = "EnableFeedback";
+
+        if !enabled {
+            let Some(backup) = load_vscode_policy_backup(backup_path)? else {
+                return Ok(false);
+            };
+            let Some(root) = hkey_for(&backup.hive) else {
+                return Err(format!("Неизвестный раздел реестра: {}", backup.hive));
+            };
+            let res_level = if backup.telemetry_level_had {
+                match backup.telemetry_level_prev.as_deref() {
+                    Some(prev) => write_string(root, subkey, LEVEL_VAL, prev),
+                    None => delete_value(root, subkey, LEVEL_VAL),
+                }
+            } else {
+                delete_value(root, subkey, LEVEL_VAL)
+            };
+            let res_fb = if backup.enable_feedback_had {
+                match backup.enable_feedback_prev {
+                    Some(prev) => write_dword(root, subkey, FEEDBACK_VAL, prev),
+                    None => delete_value(root, subkey, FEEDBACK_VAL),
+                }
+            } else {
+                delete_value(root, subkey, FEEDBACK_VAL)
+            };
+            for (name, res) in [(LEVEL_VAL, res_level), (FEEDBACK_VAL, res_fb)] {
+                if let Err(code) = res {
+                    if code == ERROR_ACCESS_DENIED && backup.hive == "HKLM" {
+                        return Err(format!(
+                            "Для снятия политики VS Code {name} из HKLM требуются права администратора"
+                        ));
+                    }
+                    return Err(format!(
+                        "Не удалось восстановить политику VS Code {name} ({}): {}",
+                        backup.hive,
+                        io::Error::from_raw_os_error(code as i32)
+                    ));
+                }
+            }
+            if let Err(e) = fs::remove_file(backup_path) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(format!("{}: {e}", backup_path.display()));
+                }
+            }
+            return Ok(true);
+        }
+
+        let (hive_name, root) = if subkey_value_count(HKEY_LOCAL_MACHINE, subkey) > 0 {
+            ("HKLM", HKEY_LOCAL_MACHINE)
+        } else {
+            ("HKCU", HKEY_CURRENT_USER)
+        };
+
+        let existing_level = read_string(root, subkey, LEVEL_VAL);
+        let existing_fb = read_dword(root, subkey, FEEDBACK_VAL);
+
+        if !backup_path.exists() {
+            let need_level = existing_level.as_deref() != Some("off");
+            let need_fb = existing_fb != Some(0);
+            if !need_level && !need_fb {
+                return Ok(false);
+            }
+            let backup = VscodePolicyBackup {
+                hive: hive_name.to_string(),
+                telemetry_level_had: existing_level.is_some(),
+                telemetry_level_prev: existing_level,
+                enable_feedback_had: existing_fb.is_some(),
+                enable_feedback_prev: existing_fb,
+            };
+            if need_level {
+                match write_string(root, subkey, LEVEL_VAL, "off") {
+                    Ok(()) => {}
+                    Err(code) if code == ERROR_ACCESS_DENIED && hive_name == "HKLM" => {
+                        return Ok(false);
+                    }
+                    Err(code) => {
+                        return Err(format!(
+                            "Не удалось записать политику VS Code {LEVEL_VAL} ({hive_name}): {}",
+                            io::Error::from_raw_os_error(code as i32)
+                        ));
+                    }
+                }
+            }
+            if need_fb {
+                match write_dword(root, subkey, FEEDBACK_VAL, 0) {
+                    Ok(()) => {}
+                    Err(code) if code == ERROR_ACCESS_DENIED && hive_name == "HKLM" => {
+                        if need_level && !backup.telemetry_level_had {
+                            let _ = delete_value(root, subkey, LEVEL_VAL);
+                        }
+                        return Ok(false);
+                    }
+                    Err(code) => {
+                        return Err(format!(
+                            "Не удалось записать политику VS Code {FEEDBACK_VAL} ({hive_name}): {}",
+                            io::Error::from_raw_os_error(code as i32)
+                        ));
+                    }
+                }
+            }
+            save_vscode_policy_backup(backup_path, &backup)?;
+            return Ok(true);
+        }
+
+        let mut changed = false;
+        if existing_level.as_deref() != Some("off") {
+            match write_string(root, subkey, LEVEL_VAL, "off") {
+                Ok(()) => changed = true,
+                Err(code) if code == ERROR_ACCESS_DENIED && hive_name == "HKLM" => {}
+                Err(code) => {
+                    return Err(format!(
+                        "Не удалось обновить политику VS Code {LEVEL_VAL} ({hive_name}): {}",
+                        io::Error::from_raw_os_error(code as i32)
+                    ));
+                }
+            }
+        }
+        if existing_fb != Some(0) {
+            match write_dword(root, subkey, FEEDBACK_VAL, 0) {
+                Ok(()) => changed = true,
+                Err(code) if code == ERROR_ACCESS_DENIED && hive_name == "HKLM" => {}
+                Err(code) => {
+                    return Err(format!(
+                        "Не удалось обновить политику VS Code {FEEDBACK_VAL} ({hive_name}): {}",
+                        io::Error::from_raw_os_error(code as i32)
+                    ));
+                }
+            }
+        }
+        Ok(changed)
     }
 
     #[cfg(test)]
@@ -1861,5 +2096,1059 @@ mod tests {
         );
         assert!(desktop_policy::has_value_hkcu(&subkey, "egressProxyUrl"));
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn vscode_jsonc_settings_and_argv_apply_and_restore_preserving_comments_and_bom() {
+        let tmp = TempDir::new("vscode_jsonc");
+        let data_dir = tmp.path().join("Code");
+        let user_dir = data_dir.join("User");
+        let dot_dir = tmp.path().join(".vscode");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&dot_dir).unwrap();
+        let settings = user_dir.join("settings.json");
+        let argv = dot_dir.join("argv.json");
+        let orig_settings = "\u{feff}{\n  // User comment\n  \"editor.fontSize\": 14,\n  \"telemetry.telemetryLevel\": \"error\",\n}\n";
+        let orig_argv = "{\n  // Crash reporter comment\n  \"enable-crash-reporter\": true,\n  \"crash-reporter-id\": \"keep-me\",\n  \"locale\": \"ru\"\n}\n";
+        fs::write(&settings, orig_settings).unwrap();
+        fs::write(&argv, orig_argv).unwrap();
+
+        let paths = VscodePaths {
+            user_data_dirs: vec![data_dir.clone()],
+            dot_dirs: vec![dot_dir.clone()],
+            backup_path: tmp.path().join(VSCODE_BACKUP_FILE),
+            #[cfg(windows)]
+            policy_subkey: None,
+            #[cfg(windows)]
+            policy_backup_path: None,
+        };
+
+        let on = apply_vscode_at(&paths, true);
+        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
+        assert!(on.settings_changed);
+        assert!(on.argv_changed);
+        let s_after = fs::read_to_string(&settings).unwrap();
+        assert!(s_after.starts_with('\u{feff}'));
+        assert!(s_after.contains("// User comment"));
+        assert!(s_after.contains("\"telemetry.telemetryLevel\": \"off\""));
+        assert!(s_after.contains("\"telemetry.feedback.enabled\": false"));
+        assert!(s_after.contains("\"workbench.enableExperiments\": false"));
+        let a_after = fs::read_to_string(&argv).unwrap();
+        assert!(a_after.contains("// Crash reporter comment"));
+        assert!(a_after.contains("\"enable-crash-reporter\": false"));
+        assert!(a_after.contains("\"crash-reporter-id\": \"keep-me\""));
+
+        // Idempotent re-apply.
+        let again = apply_vscode_at(&paths, true);
+        assert!(!again.settings_changed);
+        assert!(!again.argv_changed);
+
+        // Restore brings back exact prior values and removes added keys.
+        let off = apply_vscode_at(&paths, false);
+        assert!(off.warnings.is_empty(), "{:?}", off.warnings);
+        assert!(off.settings_changed);
+        assert!(off.argv_changed);
+        let s_restored = fs::read_to_string(&settings).unwrap();
+        assert!(s_restored.starts_with('\u{feff}'));
+        assert!(s_restored.contains("// User comment"));
+        assert!(s_restored.contains("\"telemetry.telemetryLevel\": \"error\""));
+        assert!(!s_restored.contains("telemetry.feedback.enabled"));
+        assert!(!s_restored.contains("workbench.enableExperiments"));
+        let a_restored = fs::read_to_string(&argv).unwrap();
+        assert!(a_restored.contains("// Crash reporter comment"));
+        assert!(a_restored.contains("\"enable-crash-reporter\": true"));
+        assert!(a_restored.contains("\"crash-reporter-id\": \"keep-me\""));
+        assert!(!paths.backup_path.exists());
+    }
+
+    #[test]
+    fn vscode_crashpad_wipe_preserves_metadata_and_settings() {
+        let tmp = TempDir::new("vscode_crashpad");
+        let data_dir = tmp.path().join("Code");
+        let reports = data_dir.join("Crashpad/reports");
+        let attachments = data_dir.join("Crashpad/attachments");
+        fs::create_dir_all(&reports).unwrap();
+        fs::create_dir_all(&attachments).unwrap();
+        let dmp = reports.join("abc.dmp");
+        let att = attachments.join("extra.bin");
+        let meta = data_dir.join("Crashpad/metadata");
+        let sdat = data_dir.join("Crashpad/settings.dat");
+        fs::write(&dmp, b"dump").unwrap();
+        fs::write(&att, b"att").unwrap();
+        fs::write(&meta, b"keep-meta").unwrap();
+        fs::write(&sdat, b"keep-sdat").unwrap();
+
+        let paths = VscodePaths {
+            user_data_dirs: vec![data_dir],
+            dot_dirs: Vec::new(),
+            backup_path: tmp.path().join(VSCODE_BACKUP_FILE),
+            #[cfg(windows)]
+            policy_subkey: None,
+            #[cfg(windows)]
+            policy_backup_path: None,
+        };
+        let report = maintain_vscode_periodic_at(&paths);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.wiped_files, 2);
+        assert!(!dmp.exists());
+        assert!(!att.exists());
+        assert!(meta.exists());
+        assert!(sdat.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vscode_policy_sets_and_restores_cleanly_in_isolated_hkcu_key() {
+        struct RegCleanup(String);
+        impl Drop for RegCleanup {
+            fn drop(&mut self) {
+                desktop_policy::delete_key_hkcu(&self.0);
+            }
+        }
+
+        let tmp = TempDir::new("vscode_reg_policy");
+        let subkey = format!(
+            r"SOFTWARE\AI Unlocker\TestVscodePolicy_{}_{}",
+            std::process::id(),
+            fresh_hex_id().get(..8).unwrap_or("0")
+        );
+        let _cleanup = RegCleanup(subkey.clone());
+        let backup = tmp.path().join(VSCODE_POLICY_BACKUP_FILE);
+
+        desktop_policy::write_string_hkcu(&subkey, "UpdateMode", "default").unwrap();
+        let changed = desktop_policy::apply_vscode_policy_at(&subkey, &backup, true).unwrap();
+        assert!(changed);
+        assert_eq!(
+            desktop_policy::read_string_hkcu(&subkey, "TelemetryLevel").as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            desktop_policy::read_dword_hkcu(&subkey, "EnableFeedback"),
+            Some(0)
+        );
+        assert_eq!(
+            desktop_policy::read_string_hkcu(&subkey, "UpdateMode").as_deref(),
+            Some("default")
+        );
+        assert!(backup.exists());
+
+        assert!(!desktop_policy::apply_vscode_policy_at(&subkey, &backup, true).unwrap());
+
+        let reverted = desktop_policy::apply_vscode_policy_at(&subkey, &backup, false).unwrap();
+        assert!(reverted);
+        assert_eq!(
+            desktop_policy::read_string_hkcu(&subkey, "TelemetryLevel"),
+            None
+        );
+        assert_eq!(
+            desktop_policy::read_dword_hkcu(&subkey, "EnableFeedback"),
+            None
+        );
+        assert_eq!(
+            desktop_policy::read_string_hkcu(&subkey, "UpdateMode").as_deref(),
+            Some("default")
+        );
+        assert!(!backup.exists());
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VscodeSyncReport {
+    pub present: bool,
+    pub settings_changed: bool,
+    pub argv_changed: bool,
+    pub policy_changed: bool,
+    pub wiped_files: usize,
+    pub warnings: Vec<String>,
+}
+
+impl VscodeSyncReport {
+    pub fn has_changes(&self) -> bool {
+        self.settings_changed || self.argv_changed || self.policy_changed || self.wiped_files > 0
+    }
+
+    pub fn summary(&self, enabled: bool) -> Option<String> {
+        if !self.has_changes() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.settings_changed {
+            parts.push(if enabled {
+                "обновлён settings.json"
+            } else {
+                "восстановлен settings.json"
+            }
+            .to_string());
+        }
+        if self.argv_changed {
+            parts.push(if enabled {
+                "обновлён argv.json"
+            } else {
+                "восстановлен argv.json"
+            }
+            .to_string());
+        }
+        if self.policy_changed {
+            parts.push(if enabled {
+                "обновлена политика VS Code"
+            } else {
+                "восстановлена политика VS Code"
+            }
+            .to_string());
+        }
+        if self.wiped_files > 0 {
+            parts.push(format!("затёрто файлов Crashpad: {}", self.wiped_files));
+        }
+        let prefix = if enabled {
+            "Отключение телеметрии VS Code применено"
+        } else {
+            "Отключение телеметрии VS Code снято"
+        };
+        Some(format!("{prefix}: {}", parts.join(", ")))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VscodePaths {
+    user_data_dirs: Vec<PathBuf>,
+    dot_dirs: Vec<PathBuf>,
+    backup_path: PathBuf,
+    #[cfg(windows)]
+    policy_subkey: Option<String>,
+    #[cfg(windows)]
+    policy_backup_path: Option<PathBuf>,
+}
+
+static VSCODE_TARGET: AtomicBool = AtomicBool::new(false);
+static VSCODE_GEN: AtomicU64 = AtomicU64::new(0);
+static VSCODE_LOCK: Mutex<()> = Mutex::new(());
+
+fn real_vscode_paths() -> Option<VscodePaths> {
+    let home = home_dir()?;
+    let mut user_data_dirs = Vec::new();
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(appdata);
+        for name in ["Code", "Code - Insiders"] {
+            let candidate = base.join(name);
+            if candidate.is_dir() {
+                user_data_dirs.push(candidate);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for name in ["Code", "Code - Insiders"] {
+            let candidate = home.join("Library/Application Support").join(name);
+            if candidate.is_dir() {
+                user_data_dirs.push(candidate);
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        for name in ["Code", "Code - Insiders"] {
+            let candidate = base.join(name);
+            if candidate.is_dir() {
+                user_data_dirs.push(candidate);
+            }
+        }
+    }
+    let mut dot_dirs = Vec::new();
+    for name in [".vscode", ".vscode-insiders"] {
+        let candidate = home.join(name);
+        if candidate.is_dir() {
+            dot_dirs.push(candidate);
+        }
+    }
+    let backup_dir = crate::dns_forwarder::log_dir();
+    if backup_dir.as_os_str().is_empty() {
+        return None;
+    }
+    Some(VscodePaths {
+        user_data_dirs,
+        dot_dirs,
+        backup_path: backup_dir.join(VSCODE_BACKUP_FILE),
+        #[cfg(windows)]
+        policy_subkey: Some(VSCODE_POLICY_SUBKEY.to_string()),
+        #[cfg(windows)]
+        policy_backup_path: Some(backup_dir.join(VSCODE_POLICY_BACKUP_FILE)),
+    })
+}
+
+fn vscode_exe_present() -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            if PathBuf::from(local)
+                .join(r"Programs\Microsoft VS Code\Code.exe")
+                .is_file()
+            {
+                return true;
+            }
+        }
+        if PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe").is_file() {
+            return true;
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.join("code.cmd").is_file() || dir.join("code.exe").is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_vscode_present(paths: &VscodePaths) -> bool {
+    !paths.user_data_dirs.is_empty() || !paths.dot_dirs.is_empty() || vscode_exe_present()
+}
+
+pub fn is_vscode_present_real() -> bool {
+    real_vscode_paths().is_some_and(|paths| is_vscode_present(&paths))
+}
+
+pub fn sync_vscode_async(
+    enabled: bool,
+    on_done: impl FnOnce(bool, VscodeSyncReport) + Send + 'static,
+) {
+    VSCODE_TARGET.store(enabled, Ordering::SeqCst);
+    let my_gen = VSCODE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("vscode-telemetry".to_string())
+        .spawn(move || {
+            let _guard = VSCODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if VSCODE_GEN.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            let desired = VSCODE_TARGET.load(Ordering::SeqCst);
+            let report = apply_vscode_real(desired);
+            on_done(desired, report);
+        });
+}
+
+pub fn revert_vscode() -> Result<(), String> {
+    let _guard = VSCODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    VSCODE_TARGET.store(false, Ordering::SeqCst);
+    VSCODE_GEN.fetch_add(1, Ordering::SeqCst);
+    let report = apply_vscode_real(false);
+    if report.warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(report.warnings.join("; "))
+    }
+}
+
+fn apply_vscode_real(enabled: bool) -> VscodeSyncReport {
+    let Some(paths) = real_vscode_paths() else {
+        return VscodeSyncReport::default();
+    };
+    apply_vscode_at(&paths, enabled)
+}
+
+fn maintain_vscode_periodic_at(paths: &VscodePaths) -> VscodeSyncReport {
+    let mut report = VscodeSyncReport::default();
+    let present = is_vscode_present(paths);
+    report.present = present;
+    if !present {
+        return report;
+    }
+    wipe_vscode_crashpad(paths, &mut report);
+    report
+}
+
+fn apply_vscode_at(paths: &VscodePaths, enabled: bool) -> VscodeSyncReport {
+    let mut report = VscodeSyncReport::default();
+    let present = is_vscode_present(paths);
+    report.present = present;
+
+    if !enabled {
+        #[cfg(windows)]
+        let has_policy_backup = paths
+            .policy_backup_path
+            .as_ref()
+            .is_some_and(|p| p.exists());
+        #[cfg(not(windows))]
+        let has_policy_backup = false;
+        if !present && !paths.backup_path.exists() && !has_policy_backup {
+            return report;
+        }
+        sync_vscode_jsonc_files(paths, false, &mut report);
+        #[cfg(windows)]
+        sync_vscode_policy(paths, false, &mut report);
+        return report;
+    }
+
+    if !present {
+        return report;
+    }
+
+    sync_vscode_jsonc_files(paths, true, &mut report);
+    #[cfg(windows)]
+    sync_vscode_policy(paths, true, &mut report);
+    wipe_vscode_crashpad(paths, &mut report);
+    report
+}
+
+#[cfg(windows)]
+fn sync_vscode_policy(paths: &VscodePaths, enabled: bool, report: &mut VscodeSyncReport) {
+    let (Some(subkey), Some(backup_path)) = (&paths.policy_subkey, &paths.policy_backup_path)
+    else {
+        return;
+    };
+    match desktop_policy::apply_vscode_policy_at(subkey, backup_path, enabled) {
+        Ok(changed) => {
+            if changed {
+                report.policy_changed = true;
+            }
+        }
+        Err(err) => report.warnings.push(err),
+    }
+}
+
+fn load_vscode_backup(
+    path: &Path,
+) -> Result<Option<BTreeMap<String, BTreeMap<String, Option<Value>>>>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let map = serde_json::from_str(strip_bom(&text))
+                .map_err(|e| format!("{}: ошибка чтения бэкапа VS Code ({e})", path.display()))?;
+            Ok(Some(map))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn save_vscode_backup(
+    path: &Path,
+    map: &BTreeMap<String, BTreeMap<String, Option<Value>>>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let encoded = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    crate::patch_ide::write_atomic(path, &encoded)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(windows)]
+fn parse_cst_json_value(raw: &str) -> Result<jsonc_parser::cst::CstInputValue, String> {
+    let val: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    Ok(serde_value_to_cst(val))
+}
+
+#[cfg(windows)]
+fn serde_value_to_cst(val: Value) -> jsonc_parser::cst::CstInputValue {
+    match val {
+        Value::Null => jsonc_parser::cst::CstInputValue::Null,
+        Value::Bool(b) => jsonc_parser::cst::CstInputValue::Bool(b),
+        Value::Number(n) => jsonc_parser::cst::CstInputValue::Number(n.to_string()),
+        Value::String(s) => jsonc_parser::cst::CstInputValue::String(s),
+        Value::Array(items) => {
+            jsonc_parser::cst::CstInputValue::Array(items.into_iter().map(serde_value_to_cst).collect())
+        }
+        Value::Object(map) => jsonc_parser::cst::CstInputValue::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, serde_value_to_cst(v)))
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn read_cst_property_value(
+    object: &jsonc_parser::cst::CstObject,
+    key: &str,
+) -> Option<Value> {
+    let prop = object.get(key)?;
+    let val_node = prop.value()?;
+    serde_json::from_str(&val_node.to_string()).ok()
+}
+
+#[cfg(not(windows))]
+mod jsonc_text {
+    use serde_json::Value;
+
+    /// Strips `//` and `/* */` comments and trailing commas outside string literals
+    /// so `serde_json` can parse a JSONC file strictly for reading existing values.
+    fn strip_comments_and_trailing_commas(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        let mut in_str = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                out.push(b);
+                if b == b'\\' && i + 1 < bytes.len() {
+                    out.push(bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_str = true;
+                out.push(b);
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b',' {
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b' ' | b'\t' | b'\r' | b'\n' => j += 1,
+                        b'/' if j + 1 < bytes.len() && bytes[j + 1] == b'/' => {
+                            j += 2;
+                            while j < bytes.len() && bytes[j] != b'\n' {
+                                j += 1;
+                            }
+                        }
+                        b'/' if j + 1 < bytes.len() && bytes[j + 1] == b'*' => {
+                            j += 2;
+                            while j + 1 < bytes.len()
+                                && !(bytes[j] == b'*' && bytes[j + 1] == b'/')
+                            {
+                                j += 1;
+                            }
+                            j = (j + 2).min(bytes.len());
+                        }
+                        _ => break,
+                    }
+                }
+                if j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b']') {
+                    i += 1;
+                    continue;
+                }
+            }
+            out.push(b);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub(super) fn read_object(text: &str) -> Result<serde_json::Map<String, Value>, String> {
+        let stripped = text.trim_start_matches('\u{feff}');
+        if stripped.trim().is_empty() {
+            return Ok(serde_json::Map::new());
+        }
+        let clean = strip_comments_and_trailing_commas(stripped);
+        match serde_json::from_str::<Value>(&clean) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err("Ожидался JSONC-объект".into()),
+            Err(e) => Err(format!("Ошибка разбора JSONC: {e}")),
+        }
+    }
+
+    /// Locates the byte range `(prop_start, val_start, val_end)` of a top-level key
+    /// inside a JSONC object without disturbing comments or nested objects.
+    fn find_top_level_key(text: &str, target: &str) -> Option<(usize, usize, usize)> {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        let mut depth = 0i32;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'"' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                let end = i;
+                if depth == 1 {
+                    let key: String = serde_json::from_str(&text[start..end]).ok()?;
+                    let mut j = end;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if key == target {
+                            let val_start = j;
+                            let val_end = scan_value_end(bytes, val_start)?;
+                            return Some((start, val_start, val_end));
+                        }
+                    }
+                }
+                continue;
+            }
+            if b == b'{' || b == b'[' {
+                depth += 1;
+            } else if b == b'}' || b == b']' {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn scan_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut i = start;
+        let first = *bytes.get(i)?;
+        if first == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    return Some(i + 1);
+                }
+                i += 1;
+            }
+            return None;
+        }
+        if first == b'{' || first == b'[' {
+            let mut depth = 0i32;
+            let mut in_str = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = true;
+                } else if b == b'{' || b == b'[' {
+                    depth += 1;
+                } else if b == b'}' || b == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                i += 1;
+            }
+            return None;
+        }
+        while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b'\r' | b'\n' | b' ' | b'\t') {
+            i += 1;
+        }
+        Some(i)
+    }
+
+    pub(super) fn set_key(text: &str, key: &str, raw_value: &str) -> Result<String, String> {
+        if let Some((_, val_start, val_end)) = find_top_level_key(text, key) {
+            let mut out = String::with_capacity(text.len() + raw_value.len());
+            out.push_str(&text[..val_start]);
+            out.push_str(raw_value);
+            out.push_str(&text[val_end..]);
+            return Ok(out);
+        }
+        let body = text.trim_start_matches('\u{feff}');
+        let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+        if body.trim().is_empty() {
+            return Ok(format!(
+                "{bom}{{\n  {}: {}\n}}\n",
+                serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\"")),
+                raw_value
+            ));
+        }
+        let cut = body.rfind('}').ok_or("Ожидалась закрывающая скобка } в JSONC")?;
+        let head = body[..cut].trim_end();
+        let entry = format!(
+            "{}: {}",
+            serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\"")),
+            raw_value
+        );
+        let mut out = String::with_capacity(text.len() + entry.len() + 12);
+        out.push_str(bom);
+        out.push_str(head);
+        if !head.ends_with('{') && !head.ends_with(',') {
+            out.push(',');
+        }
+        out.push_str("\n  ");
+        out.push_str(&entry);
+        out.push('\n');
+        out.push_str(&body[cut..]);
+        Ok(out)
+    }
+
+    pub(super) fn remove_key(text: &str, key: &str) -> String {
+        let Some((prop_start, _, val_end)) = find_top_level_key(text, key) else {
+            return text.to_string();
+        };
+        let bytes = text.as_bytes();
+        let mut del_start = prop_start;
+        let mut del_end = val_end;
+        // Consume optional horizontal whitespace and trailing comma on the same property.
+        let mut after = val_end;
+        while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+            after += 1;
+        }
+        if after < bytes.len() && bytes[after] == b',' {
+            del_end = after + 1;
+            if del_end < bytes.len() && bytes[del_end] == b'\r' {
+                del_end += 1;
+            }
+            if del_end < bytes.len() && bytes[del_end] == b'\n' {
+                del_end += 1;
+            }
+            while del_start > 0 && matches!(bytes[del_start - 1], b' ' | b'\t') {
+                del_start -= 1;
+            }
+        } else {
+            let mut before = del_start;
+            while before > 0 && matches!(bytes[before - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                before -= 1;
+            }
+            if before > 0 && bytes[before - 1] == b',' {
+                del_start = before - 1;
+            } else {
+                while del_start > 0 && matches!(bytes[del_start - 1], b' ' | b'\t') {
+                    del_start -= 1;
+                }
+            }
+            if del_end < bytes.len() && bytes[del_end] == b'\r' {
+                del_end += 1;
+            }
+            if del_end < bytes.len() && bytes[del_end] == b'\n' {
+                del_end += 1;
+            }
+        }
+        let mut out = String::with_capacity(text.len());
+        out.push_str(&text[..del_start]);
+        out.push_str(&text[del_end..]);
+        out
+    }
+}
+
+#[cfg(windows)]
+fn apply_jsonc_managed_keys(
+    path: &Path,
+    managed: &[(&str, &str)],
+    backup: &mut BTreeMap<String, BTreeMap<String, Option<Value>>>,
+    enabled: bool,
+) -> Result<(bool, bool), String> {
+    let file_key = path.to_string_lossy().to_string();
+    let original = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if !enabled {
+        let Some(orig_text) = original else {
+            let removed = backup.remove(&file_key).is_some();
+            return Ok((false, removed));
+        };
+        let (root, object) = crate::paid_ide_hub::parse(&orig_text)?;
+        let mut changed = false;
+        let saved = backup.remove(&file_key);
+        if let Some(entries) = saved.as_ref() {
+            for (k, prev) in entries {
+                match prev {
+                    Some(prev_val) => {
+                        if read_cst_property_value(&object, k).as_ref() != Some(prev_val) {
+                            let cst = serde_value_to_cst(prev_val.clone());
+                            if let Some(prop) = object.get(k) {
+                                prop.set_value(cst);
+                            } else {
+                                object.append(k, cst);
+                            }
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        if let Some(prop) = object.get(k) {
+                            prop.remove();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (k, raw_target) in managed {
+                if let Ok(target_val) = serde_json::from_str::<Value>(raw_target) {
+                    if read_cst_property_value(&object, k).as_ref() == Some(&target_val) {
+                        if let Some(prop) = object.get(k) {
+                            prop.remove();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            crate::paid_ide_hub::write(path, &orig_text, &root)?;
+        }
+        return Ok((changed, saved.is_some()));
+    }
+
+    let orig_text = original.unwrap_or_else(|| "{}".to_string());
+    let (root, object) = crate::paid_ide_hub::parse(&orig_text)?;
+    let mut backup_dirty = false;
+    let file_backup = backup.entry(file_key).or_default();
+    for (k, _) in managed {
+        if !file_backup.contains_key(*k) {
+            let prev = read_cst_property_value(&object, k);
+            file_backup.insert((*k).to_string(), prev);
+            backup_dirty = true;
+        }
+    }
+    let mut changed = false;
+    for (k, raw_target) in managed {
+        let target_val: Value = serde_json::from_str(raw_target).map_err(|e| e.to_string())?;
+        if read_cst_property_value(&object, k).as_ref() != Some(&target_val) {
+            let cst = parse_cst_json_value(raw_target)?;
+            if let Some(prop) = object.get(k) {
+                prop.set_value(cst);
+            } else {
+                object.append(k, cst);
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        crate::paid_ide_hub::write(path, &orig_text, &root)?;
+    }
+    Ok((changed, backup_dirty))
+}
+
+#[cfg(not(windows))]
+fn apply_jsonc_managed_keys(
+    path: &Path,
+    managed: &[(&str, &str)],
+    backup: &mut BTreeMap<String, BTreeMap<String, Option<Value>>>,
+    enabled: bool,
+) -> Result<(bool, bool), String> {
+    let file_key = path.to_string_lossy().to_string();
+    let original = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if !enabled {
+        let Some(orig_text) = original else {
+            let removed = backup.remove(&file_key).is_some();
+            return Ok((false, removed));
+        };
+        let current = jsonc_text::read_object(&orig_text)?;
+        let mut next = orig_text.clone();
+        let mut changed = false;
+        let saved = backup.remove(&file_key);
+        if let Some(entries) = saved.as_ref() {
+            for (k, prev) in entries {
+                match prev {
+                    Some(prev_val) => {
+                        if current.get(k) != Some(prev_val) {
+                            let raw = serde_json::to_string(prev_val).map_err(|e| e.to_string())?;
+                            next = jsonc_text::set_key(&next, k, &raw)?;
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        if current.contains_key(k) {
+                            next = jsonc_text::remove_key(&next, k);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (k, raw_target) in managed {
+                if let Ok(target_val) = serde_json::from_str::<Value>(raw_target) {
+                    if current.get(*k) == Some(&target_val) {
+                        next = jsonc_text::remove_key(&next, k);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed && next != orig_text {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            crate::patch_ide::write_atomic(path, &next)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        return Ok((changed, saved.is_some()));
+    }
+
+    let orig_text = original.unwrap_or_else(|| "{}".to_string());
+    let current = jsonc_text::read_object(&orig_text)?;
+    let mut backup_dirty = false;
+    let file_backup = backup.entry(file_key).or_default();
+    for (k, _) in managed {
+        if !file_backup.contains_key(*k) {
+            file_backup.insert((*k).to_string(), current.get(*k).cloned());
+            backup_dirty = true;
+        }
+    }
+    let mut next = orig_text.clone();
+    let mut changed = false;
+    for (k, raw_target) in managed {
+        let target_val: Value = serde_json::from_str(raw_target).map_err(|e| e.to_string())?;
+        if current.get(*k) != Some(&target_val) {
+            next = jsonc_text::set_key(&next, k, raw_target)?;
+            changed = true;
+        }
+    }
+    if changed && next != orig_text {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        crate::patch_ide::write_atomic(path, &next)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok((changed, backup_dirty))
+}
+
+fn sync_vscode_jsonc_files(
+    paths: &VscodePaths,
+    enabled: bool,
+    report: &mut VscodeSyncReport,
+) {
+    let mut backup = match load_vscode_backup(&paths.backup_path) {
+        Ok(Some(m)) => m,
+        Ok(None) => BTreeMap::new(),
+        Err(err) => {
+            report.warnings.push(err);
+            return;
+        }
+    };
+    let mut backup_dirty = false;
+    let had_backup_file = paths.backup_path.exists();
+
+    for dir in &paths.user_data_dirs {
+        let settings_path = dir.join("User").join("settings.json");
+        if !enabled && !settings_path.exists() && !backup.contains_key(&settings_path.to_string_lossy().to_string()) {
+            continue;
+        }
+        match apply_jsonc_managed_keys(
+            &settings_path,
+            VSCODE_SETTINGS_MANAGED,
+            &mut backup,
+            enabled,
+        ) {
+            Ok((changed, dirty)) => {
+                if changed {
+                    report.settings_changed = true;
+                }
+                backup_dirty |= dirty;
+            }
+            Err(err) => report.warnings.push(err),
+        }
+    }
+
+    for dir in &paths.dot_dirs {
+        let argv_path = dir.join("argv.json");
+        if !argv_path.exists() && !backup.contains_key(&argv_path.to_string_lossy().to_string()) {
+            continue;
+        }
+        match apply_jsonc_managed_keys(&argv_path, VSCODE_ARGV_MANAGED, &mut backup, enabled) {
+            Ok((changed, dirty)) => {
+                if changed {
+                    report.argv_changed = true;
+                }
+                backup_dirty |= dirty;
+            }
+            Err(err) => report.warnings.push(err),
+        }
+    }
+
+    if enabled {
+        if backup_dirty && !backup.is_empty() {
+            if let Err(err) = save_vscode_backup(&paths.backup_path, &backup) {
+                report.warnings.push(err);
+            }
+        }
+    } else if backup.is_empty() && had_backup_file {
+        if let Err(e) = fs::remove_file(&paths.backup_path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                report
+                    .warnings
+                    .push(format!("{}: {e}", paths.backup_path.display()));
+            }
+        }
+    } else if backup_dirty {
+        if let Err(err) = save_vscode_backup(&paths.backup_path, &backup) {
+            report.warnings.push(err);
+        }
+    }
+}
+
+fn wipe_vscode_crashpad(paths: &VscodePaths, report: &mut VscodeSyncReport) {
+    for dir in &paths.user_data_dirs {
+        let crashpad_dir = dir.join("Crashpad");
+        if crashpad_dir.is_dir()
+            && !fs::symlink_metadata(&crashpad_dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            for sub in VSCODE_CRASHPAD_SUBDIRS {
+                let target = crashpad_dir.join(sub);
+                if target.is_dir()
+                    && !fs::symlink_metadata(&target)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                {
+                    report.wiped_files +=
+                        secure_wipe_dir_contents(&target, &mut report.warnings, true);
+                }
+            }
+        }
     }
 }

@@ -289,6 +289,14 @@ pub(crate) fn discover_apps_with_msix(
                     Some(path) => (true, Some(path.display().to_string())),
                     None => (false, None),
                 },
+                PaidApp::CodexVscode => {
+                    let dirs = codex_vscode_ext_dirs();
+                    let has_targets = !codex_vscode_targets().is_empty();
+                    match dirs.first().filter(|_| has_targets) {
+                        Some(path) => (true, Some(path.display().to_string())),
+                        None => (false, None),
+                    }
+                }
                 PaidApp::ChatGptDesktop => match msix.chatgpt.clone() {
                     Some(pkg) => (true, Some(pkg)),
                     None => (false, None),
@@ -1409,6 +1417,152 @@ fn configure_codex_cli(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+const CODEX_VSCODE_BOOTSTRAP: &str = include_str!("paid_codex_vscode_bootstrap.js");
+const CODEX_VSCODE_BOOTSTRAP_START: &str = "/* AI Unlocker paid Codex VS Code proxy */";
+const CODEX_VSCODE_BOOTSTRAP_END: &str = "/* End AI Unlocker paid Codex VS Code proxy */";
+const VSCODE_CODEX_EXT_ROOTS: &[&str] = &[
+    ".vscode",
+    ".vscode-insiders",
+    ".vscode-oss",
+    ".cursor",
+    ".windsurf",
+];
+
+fn codex_vscode_ext_dirs_in(userprofile: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = userprofile else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for root in VSCODE_CODEX_EXT_ROOTS {
+        let ext_root = home.join(root).join("extensions");
+        let Ok(entries) = fs::read_dir(&ext_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if path.is_dir()
+                && name.starts_with("openai.chatgpt-")
+                && path.join(r"out\extension.js").is_file()
+            {
+                dirs.push(path);
+            }
+        }
+    }
+    dirs = dedup_paths_canonical(dirs);
+    dirs.sort_by(|a, b| b.cmp(a));
+    dirs
+}
+
+fn codex_vscode_ext_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    codex_vscode_ext_dirs_in(home.as_deref())
+}
+
+fn codex_vscode_targets_in(userprofile: Option<&Path>) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    for dir in codex_vscode_ext_dirs_in(userprofile) {
+        collect_codex_network_exes(&dir.join("bin"), &mut targets, true);
+    }
+    dedup_paths_canonical(targets)
+}
+
+pub fn codex_vscode_targets() -> Vec<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    codex_vscode_targets_in(home.as_deref())
+}
+
+pub fn is_codex_vscode_image(image: &Path) -> bool {
+    let Some(name) = image.file_name() else {
+        return false;
+    };
+    if !is_codex_network_exe_name(name) || is_windowsapps_codex_path(image) {
+        return false;
+    }
+    let norm = strip_extended_prefix(image);
+    norm.contains(r"\extensions\openai.chatgpt-")
+        && VSCODE_CODEX_EXT_ROOTS
+            .iter()
+            .any(|root| norm.contains(&format!(r"\{}\extensions\openai.chatgpt-", root.to_ascii_lowercase())))
+}
+
+fn patch_codex_vscode_extension_source(source: &str, enable: bool) -> Result<String, String> {
+    let stripped = if source.starts_with(CODEX_VSCODE_BOOTSTRAP_START) {
+        let (_, after) = source
+            .split_once(CODEX_VSCODE_BOOTSTRAP_END)
+            .ok_or_else(|| {
+                "Не удалось разобрать заголовок AI Unlocker в расширении Codex для VS Code".to_string()
+            })?;
+        after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or(after)
+    } else {
+        source
+    };
+    if !enable {
+        return Ok(stripped.to_string());
+    }
+    let header = CODEX_VSCODE_BOOTSTRAP.trim_end();
+    Ok(format!("{header}\n{stripped}"))
+}
+
+fn configure_codex_vscode(enabled: bool) -> Result<(), String> {
+    let dirs = codex_vscode_ext_dirs();
+    if dirs.is_empty() {
+        if enabled {
+            return Err("Расширение Codex для VS Code (openai.chatgpt) не найдено.".into());
+        }
+        return Ok(());
+    }
+    for dir in dirs {
+        let entry = dir.join(r"out\extension.js");
+        let source = match fs::read_to_string(&entry) {
+            Ok(text) => text,
+            Err(err) if !enabled && err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("{}: {err}", entry.display())),
+        };
+        let next = patch_codex_vscode_extension_source(&source, enabled)?;
+        if next != source {
+            crate::patch_ide::write_atomic(&entry, &next)
+                .map_err(|err| format!("{}: {err}", entry.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn repair_codex_vscode(log: &dyn Fn(&str)) {
+    if !crate::paid::is_app_active(PaidApp::CodexVscode) {
+        return;
+    }
+    let expected = CODEX_VSCODE_BOOTSTRAP.trim_end();
+    for dir in codex_vscode_ext_dirs() {
+        let entry = dir.join(r"out\extension.js");
+        let Ok(source) = fs::read_to_string(&entry) else {
+            continue;
+        };
+        if source.starts_with(expected) {
+            continue;
+        }
+        match patch_codex_vscode_extension_source(&source, true) {
+            Ok(next) => {
+                if let Err(err) = crate::patch_ide::write_atomic(&entry, &next) {
+                    log(&format!(
+                        "Codex VS Code: не удалось восстановить прокси-загрузчик в {} ({err})",
+                        entry.display()
+                    ));
+                } else {
+                    log(&format!(
+                        "Codex VS Code: восстановлен прокси-загрузчик PAID в {}",
+                        entry.display()
+                    ));
+                }
+            }
+            Err(err) => log(&format!("Codex VS Code: {err}")),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MsixPackages {
     claude: Option<String>,
@@ -1513,7 +1667,7 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
             PaidApp::AntigravityCli | PaidApp::AntigravityVscode => push_name("agy.exe"),
             PaidApp::AntigravityCliWsl => {}
             PaidApp::ClaudeCode | PaidApp::ClaudeDesktop => push_name("claude.exe"),
-            PaidApp::CodexCli => {
+            PaidApp::CodexCli | PaidApp::CodexVscode => {
                 for name in CODEX_NETWORK_EXES {
                     push_name(name);
                 }
@@ -1575,7 +1729,12 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
             }
             PaidApp::CodexCli => {
                 format!(
-                    "if ($procs | Where-Object {{ ($_.Name -ieq 'codex.exe' -or $_.Name -ieq 'codex-exec-server.exe' -or $_.Name -ieq 'codex-code-mode-host.exe' -or $_.Name -ieq 'codex-voice-host.exe') -and ($_.ExecutablePath -notlike '*\\WindowsApps\\*') }}) {{ Write-Output {id} }}"
+                    "if ($procs | Where-Object {{ ($_.Name -ieq 'codex.exe' -or $_.Name -ieq 'codex-exec-server.exe' -or $_.Name -ieq 'codex-code-mode-host.exe' -or $_.Name -ieq 'codex-voice-host.exe') -and ($_.ExecutablePath -notlike '*\\WindowsApps\\*') -and ($_.ExecutablePath -notlike '*\\extensions\\openai.chatgpt-*') }}) {{ Write-Output {id} }}"
+                )
+            }
+            PaidApp::CodexVscode => {
+                format!(
+                    "if ($procs | Where-Object {{ ($_.Name -ieq 'codex.exe' -or $_.Name -ieq 'codex-exec-server.exe' -or $_.Name -ieq 'codex-code-mode-host.exe' -or $_.Name -ieq 'codex-voice-host.exe') -and ($_.ExecutablePath -like '*\\extensions\\openai.chatgpt-*') }}) {{ Write-Output {id} }}"
                 )
             }
             PaidApp::ChatGptDesktop => chatgpt_desktop::CHECK_RUNNING.to_owned(),
@@ -1815,7 +1974,7 @@ pub(crate) fn env_points_to_port(value: Option<&str>, port: u16) -> bool {
 
 fn apps_needing_restart_from(
     active: &[PaidApp],
-    procs: &[(String, Option<PathBuf>, Vec<u16>)],
+    procs: &[crate::stale_env::ProcessEnv],
     paid_port: u16,
     free_port: u16,
     local_appdata: Option<&Path>,
@@ -1823,6 +1982,11 @@ fn apps_needing_restart_from(
     if active.is_empty() {
         return Vec::new();
     }
+    let ide_pids: std::collections::HashSet<u32> = procs
+        .iter()
+        .filter(|p| p.image.eq_ignore_ascii_case("Antigravity IDE.exe"))
+        .map(|p| p.pid)
+        .collect();
     let mut need: Vec<&'static str> = Vec::new();
     let mut mark = |app: PaidApp, image: &str, path_str: &str| {
         let label = app.label();
@@ -1835,9 +1999,11 @@ fn apps_needing_restart_from(
         }
     };
 
-    for (image, path, block) in procs {
+    for p in procs {
+        let image = p.image.as_str();
+        let path = p.path.as_deref();
+        let block = p.block.as_slice();
         let path_str = path
-            .as_ref()
             .map(|p| p.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         let ag_proxy = crate::stale_env::block_var_value(block, crate::endpoint::PROXY_ENV_VAR);
@@ -1846,6 +2012,7 @@ fn apps_needing_restart_from(
 
         if active.contains(&PaidApp::AntigravityIde)
             && image.eq_ignore_ascii_case("Antigravity IDE.exe")
+            && !ide_pids.contains(&p.parent_pid)
             && !env_points_to_port(ag_proxy.as_deref(), paid_port)
         {
             mark(PaidApp::AntigravityIde, image, &path_str);
@@ -1897,6 +2064,13 @@ fn apps_needing_restart_from(
         {
             mark(PaidApp::CodexCli, image, &path_str);
         }
+
+        if active.contains(&PaidApp::CodexVscode)
+            && path.as_deref().is_some_and(is_codex_vscode_image)
+            && !env_points_to_port(https_proxy.as_deref(), paid_port)
+        {
+            mark(PaidApp::CodexVscode, image, &path_str);
+        }
     }
     need
 }
@@ -1906,10 +2080,7 @@ pub fn paid_apps_needing_restart() -> Vec<&'static str> {
     if active.is_empty() {
         return Vec::new();
     }
-    let procs: Vec<(String, Option<PathBuf>, Vec<u16>)> = crate::stale_env::running_processes_with_env()
-        .into_iter()
-        .map(|(_, image, path, block)| (image, path, block))
-        .collect();
+    let procs = crate::stale_env::running_processes_with_parent_and_env();
     let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     apps_needing_restart_from(
         &active,
@@ -2875,6 +3046,17 @@ impl StrictTargets {
                 })?;
             targets.programs.extend(codex_cli_targets());
         }
+        if apps.contains(&PaidApp::CodexVscode) {
+            let exts = codex_vscode_ext_dirs();
+            let bins = codex_vscode_targets();
+            if exts.is_empty() || bins.is_empty() {
+                return Err(ApplyError::Other(
+                    "Расширение Codex для VS Code (openai.chatgpt) не найдено.".into(),
+                ));
+            }
+            targets.loopback_programs.extend(bins.iter().cloned());
+            targets.programs.extend(bins);
+        }
         if apps.contains(&PaidApp::GeminiDesktop) {
             let exe = find_gemini_desktop().ok_or_else(|| {
                 ApplyError::Other(
@@ -3186,6 +3368,10 @@ fn configure_app_proxies(
             crate::portable_log::write("paid", &msg);
             crate::dns_forwarder::log_proxy(&msg);
         }
+    }
+    let codex_vscode = apps.contains(&PaidApp::CodexVscode);
+    if previous.contains(&PaidApp::CodexVscode) != codex_vscode || (refresh && codex_vscode) {
+        configure_codex_vscode(codex_vscode).map_err(ApplyError::Other)?;
     }
     let gemini_desktop = apps.contains(&PaidApp::GeminiDesktop);
     let free_proxy_up = std::net::TcpStream::connect_timeout(
@@ -3651,7 +3837,8 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
 }
 
 pub fn start() -> Result<(), String> {
-    require_admin()?;
+    let current_active = crate::paid::active_apps();
+    let enable_web = crate::browser_web::should_enable_paid_in_bulk(&current_active);
     let installs = crate::ops::collect_install_rows_fast();
     let found: Vec<PaidApp> = discover_apps(&installs)
         .into_iter()
@@ -3659,10 +3846,27 @@ pub fn start() -> Result<(), String> {
         .map(|row| row.app)
         .collect();
     if found.is_empty() {
-        return Err("Поддерживаемые приложения для PAID не найдены".into());
+        return if enable_web {
+            crate::browser_web::set_mode(crate::browser_web::Mode::Paid)
+        } else {
+            require_admin()?;
+            Err("Поддерживаемые приложения для PAID не найдены".into())
+        };
     }
+    require_admin()?;
+    let had_new_apps = found.iter().any(|app| !current_active.contains(app));
     if let Some(warning) = apply_apps_with_report(&found)? {
         crate::dns_forwarder::log_proxy(&warning);
+    }
+    if enable_web {
+        let web_result = if had_new_apps {
+            crate::browser_web::enable_paid_verified()
+        } else {
+            crate::browser_web::set_mode(crate::browser_web::Mode::Paid)
+        };
+        if let Err(err) = web_result {
+            crate::dns_forwarder::log_proxy(&format!("Расширение в браузере: {err}"));
+        }
     }
     Ok(())
 }
@@ -3680,6 +3884,7 @@ pub fn clean() -> Result<(), String> {
     if crate::paid::is_app_active(PaidApp::CodexCli) {
         configure_codex_cli(false)?;
     }
+    let _ = configure_codex_vscode(false);
     configure_gemini_desktop(false)?;
     claude_proxy_policy("remove", "")?;
     chatgpt_desktop::configure_shortcut(false)?;
@@ -3941,22 +4146,39 @@ pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>),
     let mut targets_to_relaunch: Vec<(PaidApp, PathBuf)> = Vec::new();
     let mut seen_paths: Vec<PathBuf> = Vec::new();
     let mut unpatched_by_root: HashMap<PathBuf, bool> = HashMap::new();
-    let procs = crate::stale_env::running_processes_with_env();
-    for (_, image, path_opt, block) in &procs {
-        let Some(path) = path_opt.as_deref() else {
-            continue;
-        };
-        let ag_proxy = crate::stale_env::block_var_value(block, crate::endpoint::PROXY_ENV_VAR);
-        let env_matches_port = env_points_to_port(ag_proxy.as_deref(), port);
-        let is_ide_proc = ide_active
+    let procs = crate::stale_env::running_processes_with_parent_and_env();
+    let is_ide_entry = |image: &str, path: &Path| {
+        ide_active
             && (image.eq_ignore_ascii_case("Antigravity IDE.exe")
                 || ide_exes
                     .iter()
-                    .any(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str())));
+                    .any(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str())))
+    };
+    let ide_pids: std::collections::HashSet<u32> = procs
+        .iter()
+        .filter(|p| p.path.as_deref().is_some_and(|path| is_ide_entry(&p.image, path)))
+        .map(|p| p.pid)
+        .collect();
+    let desktop_exe_pids: std::collections::HashSet<u32> = procs
+        .iter()
+        .filter(|p| desktop_active && p.image.eq_ignore_ascii_case("Antigravity.exe"))
+        .map(|p| p.pid)
+        .collect();
+    for p in &procs {
+        let Some(path) = p.path.as_deref() else {
+            continue;
+        };
+        let image = p.image.as_str();
+        let ag_proxy = crate::stale_env::block_var_value(&p.block, crate::endpoint::PROXY_ENV_VAR);
+        let env_matches_port = env_points_to_port(ag_proxy.as_deref(), port);
+        let is_ide_proc = is_ide_entry(image, path);
         let is_desktop_proc = desktop_active
             && !is_ide_proc
             && (image.eq_ignore_ascii_case("Antigravity.exe") || is_desktop_language_server(path));
         if is_ide_proc {
+            if ide_pids.contains(&p.parent_pid) {
+                continue;
+            }
             let exe = if path.file_name().is_some_and(|n| {
                 n.to_string_lossy().to_ascii_lowercase().starts_with("antigravity")
             }) {
@@ -3976,6 +4198,11 @@ pub fn restart_paid_antigravity_for_user() -> Result<(Vec<String>, Vec<String>),
                 targets_to_relaunch.push((PaidApp::AntigravityIde, exe));
             }
         } else if is_desktop_proc {
+            if image.eq_ignore_ascii_case("Antigravity.exe")
+                && desktop_exe_pids.contains(&p.parent_pid)
+            {
+                continue;
+            }
             let exe = if is_desktop_language_server(path) {
                 path.parent()
                     .and_then(Path::parent)
@@ -4689,11 +4916,13 @@ try {{
             out
         };
         let local_tmp = dir.join("empty_local");
-        let procs_code_no_proxy = vec![(
-            "claude.exe".into(),
-            Some(code_roaming.clone()),
-            make_block(&["PATH=C:\\Windows"]),
-        )];
+        let procs_code_no_proxy = vec![crate::stale_env::ProcessEnv {
+            pid: 100,
+            parent_pid: 1,
+            image: "claude.exe".into(),
+            path: Some(code_roaming.clone()),
+            block: make_block(&["PATH=C:\\Windows"]),
+        }];
         assert_eq!(
             apps_needing_restart_from(
                 &[PaidApp::ClaudeDesktop, PaidApp::ClaudeCode],
@@ -4705,11 +4934,13 @@ try {{
             vec!["Claude Desktop"]
         );
 
-        let procs_code_ok = vec![(
-            "claude.exe".into(),
-            Some(code_roaming),
-            make_block(&["HTTPS_PROXY=http://127.0.0.1:53130"]),
-        )];
+        let procs_code_ok = vec![crate::stale_env::ProcessEnv {
+            pid: 101,
+            parent_pid: 1,
+            image: "claude.exe".into(),
+            path: Some(code_roaming),
+            block: make_block(&["HTTPS_PROXY=http://127.0.0.1:53130"]),
+        }];
         assert!(apps_needing_restart_from(
             &[PaidApp::ClaudeDesktop],
             &procs_code_ok,
@@ -5144,6 +5375,15 @@ public static class Program {{
             out.push(0);
             out
         };
+        let proc_env = |pid: u32, parent_pid: u32, image: &str, path: PathBuf, entries: &[&str]| {
+            crate::stale_env::ProcessEnv {
+                pid,
+                parent_pid,
+                image: image.into(),
+                path: Some(path),
+                block: make_block(entries),
+            }
+        };
         let ag_exe = PathBuf::from(r"C:\Apps\Antigravity\Antigravity.exe");
         let ls_path = PathBuf::from(r"C:\Apps\Antigravity\resources\bin\language_server.exe");
         let agy_path = PathBuf::from(r"C:\Users\U\.gemini\bin\agy.exe");
@@ -5151,15 +5391,13 @@ public static class Program {{
         // Electron Antigravity.exe without AG_LS_PROXY does NOT trigger restart;
         // Desktop with FREE port 53129 does NOT need restart; language_server.exe with no AG_LS_PROXY DOES.
         let procs_free = vec![
-            (
-                "Antigravity.exe".into(),
-                Some(ag_exe),
-                make_block(&["PATH=C:\\Windows"]),
-            ),
-            (
-                "language_server.exe".into(),
-                Some(ls_path.clone()),
-                make_block(&["AG_LS_PROXY=http://127.0.0.1:53129"]),
+            proc_env(1, 100, "Antigravity.exe", ag_exe, &["PATH=C:\\Windows"]),
+            proc_env(
+                2,
+                1,
+                "language_server.exe",
+                ls_path.clone(),
+                &["AG_LS_PROXY=http://127.0.0.1:53129"],
             ),
         ];
         let local = PathBuf::from(r"C:\Users\U\AppData\Local");
@@ -5172,10 +5410,12 @@ public static class Program {{
         )
         .is_empty());
 
-        let procs_free_cli = vec![(
-            "agy.exe".into(),
-            Some(agy_path.clone()),
-            make_block(&["AG_LS_PROXY=http://127.0.0.1:53129"]),
+        let procs_free_cli = vec![proc_env(
+            3,
+            100,
+            "agy.exe",
+            agy_path.clone(),
+            &["AG_LS_PROXY=http://127.0.0.1:53129"],
         )];
         assert!(apps_needing_restart_from(
             &[PaidApp::AntigravityCli],
@@ -5187,16 +5427,8 @@ public static class Program {{
         .is_empty());
 
         let procs_missing = vec![
-            (
-                "language_server.exe".into(),
-                Some(ls_path),
-                make_block(&["PATH=C:\\Windows"]),
-            ),
-            (
-                "agy.exe".into(),
-                Some(agy_path),
-                make_block(&["PATH=C:\\Windows"]),
-            ),
+            proc_env(4, 1, "language_server.exe", ls_path, &["PATH=C:\\Windows"]),
+            proc_env(5, 100, "agy.exe", agy_path, &["PATH=C:\\Windows"]),
         ];
         assert_eq!(
             apps_needing_restart_from(
@@ -5217,16 +5449,8 @@ public static class Program {{
         );
         let codex_cli = local.join(r"Programs\OpenAI\Codex\bin\codex.exe");
         let procs_daemon_and_temp = vec![
-            (
-                "codex.exe".into(),
-                Some(codex_daemon),
-                make_block(&["PATH=C:\\Windows"]),
-            ),
-            (
-                "codex.exe".into(),
-                Some(codex_temp),
-                make_block(&["PATH=C:\\Windows"]),
-            ),
+            proc_env(6, 100, "codex.exe", codex_daemon, &["PATH=C:\\Windows"]),
+            proc_env(7, 100, "codex.exe", codex_temp, &["PATH=C:\\Windows"]),
         ];
         assert!(apps_needing_restart_from(
             &[PaidApp::CodexCli],
@@ -5237,10 +5461,12 @@ public static class Program {{
         )
         .is_empty());
 
-        let procs_codex_no_proxy = vec![(
-            "codex.exe".into(),
-            Some(codex_cli.clone()),
-            make_block(&["PATH=C:\\Windows"]),
+        let procs_codex_no_proxy = vec![proc_env(
+            8,
+            100,
+            "codex.exe",
+            codex_cli.clone(),
+            &["PATH=C:\\Windows"],
         )];
         assert_eq!(
             apps_needing_restart_from(
@@ -5253,10 +5479,12 @@ public static class Program {{
             vec!["Codex CLI"]
         );
 
-        let procs_codex_ok = vec![(
-            "codex.exe".into(),
-            Some(codex_cli),
-            make_block(&["HTTPS_PROXY=http://127.0.0.1:53130"]),
+        let procs_codex_ok = vec![proc_env(
+            9,
+            100,
+            "codex.exe",
+            codex_cli,
+            &["HTTPS_PROXY=http://127.0.0.1:53130"],
         )];
         assert!(apps_needing_restart_from(
             &[PaidApp::CodexCli],
@@ -5275,16 +5503,8 @@ public static class Program {{
         let claude_code_cli = PathBuf::from(r"C:\Users\Test\.local\bin\claude.exe");
 
         let procs_claude_desktop = vec![
-            (
-                "claude.exe".into(),
-                Some(claude_desktop_msix),
-                make_block(&["PATH=C:\\Windows"]),
-            ),
-            (
-                "claude.exe".into(),
-                Some(claude_desktop_squirrel),
-                make_block(&["PATH=C:\\Windows"]),
-            ),
+            proc_env(10, 100, "claude.exe", claude_desktop_msix, &["PATH=C:\\Windows"]),
+            proc_env(11, 100, "claude.exe", claude_desktop_squirrel, &["PATH=C:\\Windows"]),
         ];
         assert!(apps_needing_restart_from(
             &[PaidApp::ClaudeCode],
@@ -5295,10 +5515,12 @@ public static class Program {{
         )
         .is_empty());
 
-        let procs_claude_code_no_proxy = vec![(
-            "claude.exe".into(),
-            Some(claude_code_cli.clone()),
-            make_block(&["PATH=C:\\Windows"]),
+        let procs_claude_code_no_proxy = vec![proc_env(
+            12,
+            100,
+            "claude.exe",
+            claude_code_cli.clone(),
+            &["PATH=C:\\Windows"],
         )];
         assert_eq!(
             apps_needing_restart_from(
@@ -5311,10 +5533,12 @@ public static class Program {{
             vec!["Claude Code"]
         );
 
-        let procs_claude_code_ok = vec![(
-            "claude.exe".into(),
-            Some(claude_code_cli),
-            make_block(&["HTTPS_PROXY=http://127.0.0.1:53130"]),
+        let procs_claude_code_ok = vec![proc_env(
+            13,
+            100,
+            "claude.exe",
+            claude_code_cli,
+            &["HTTPS_PROXY=http://127.0.0.1:53130"],
         )];
         assert!(apps_needing_restart_from(
             &[PaidApp::ClaudeCode],
@@ -5324,6 +5548,85 @@ public static class Program {{
             Some(&local),
         )
         .is_empty());
+    }
+
+    #[test]
+    fn apps_needing_restart_ignores_sandboxed_ide_renderer_children() {
+        let make_block = |entries: &[&str]| -> Vec<u16> {
+            let mut out = Vec::new();
+            for e in entries {
+                out.extend(e.encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        let proc_env = |pid: u32, parent_pid: u32, image: &str, path: PathBuf, entries: &[&str]| {
+            crate::stale_env::ProcessEnv {
+                pid,
+                parent_pid,
+                image: image.into(),
+                path: Some(path),
+                block: make_block(entries),
+            }
+        };
+        let ide_exe = PathBuf::from(
+            r"C:\Users\U\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+        );
+        let agy_exe = PathBuf::from(r"C:\Users\U\.gemini\bin\agy.exe");
+        let local = PathBuf::from(r"C:\Users\U\AppData\Local");
+
+        // Case 1: Root IDE and agy.exe carry PAID port, 3 sandboxed renderers have no AG_LS_PROXY.
+        let procs_healthy = vec![
+            proc_env(8368, 14808, "Antigravity IDE.exe", ide_exe.clone(), &["AG_LS_PROXY=http://127.0.0.1:53130"]),
+            proc_env(1152, 8368, "Antigravity IDE.exe", ide_exe.clone(), &["PATH=C:\\Windows"]),
+            proc_env(20180, 8368, "Antigravity IDE.exe", ide_exe.clone(), &["PATH=C:\\Windows"]),
+            proc_env(11864, 8368, "Antigravity IDE.exe", ide_exe.clone(), &["PATH=C:\\Windows"]),
+            proc_env(26880, 23908, "agy.exe", agy_exe, &["AG_LS_PROXY=http://127.0.0.1:53130"]),
+        ];
+        assert!(apps_needing_restart_from(
+            &[PaidApp::AntigravityIde],
+            &procs_healthy,
+            53130,
+            53129,
+            Some(&local),
+        )
+        .is_empty());
+
+        // Case 2: Root IDE missing AG_LS_PROXY.
+        let procs_stale_missing = vec![
+            proc_env(8368, 14808, "Antigravity IDE.exe", ide_exe.clone(), &["PATH=C:\\Windows"]),
+            proc_env(1152, 8368, "Antigravity IDE.exe", ide_exe.clone(), &["PATH=C:\\Windows"]),
+        ];
+        assert_eq!(
+            apps_needing_restart_from(
+                &[PaidApp::AntigravityIde],
+                &procs_stale_missing,
+                53130,
+                53129,
+                Some(&local),
+            ),
+            vec!["Antigravity IDE"]
+        );
+
+        // Case 3: Root IDE still pointing at FREE port 53129.
+        let procs_stale_free = vec![proc_env(
+            8368,
+            14808,
+            "Antigravity IDE.exe",
+            ide_exe,
+            &["AG_LS_PROXY=http://127.0.0.1:53129"],
+        )];
+        assert_eq!(
+            apps_needing_restart_from(
+                &[PaidApp::AntigravityIde],
+                &procs_stale_free,
+                53130,
+                53129,
+                Some(&local),
+            ),
+            vec!["Antigravity IDE"]
+        );
     }
 
     #[test]
@@ -5446,11 +5749,13 @@ public static class Program {{
 
     #[test]
     fn apps_needing_restart_from_detects_unbootstrapped_ide() {
-        let ide_procs = vec![(
-            "Antigravity IDE.exe".into(),
-            Some(PathBuf::from(r"C:\Apps\Antigravity IDE\Antigravity IDE.exe")),
-            vec![0u16, 0u16],
-        )];
+        let ide_procs = vec![crate::stale_env::ProcessEnv {
+            pid: 200,
+            parent_pid: 1,
+            image: "Antigravity IDE.exe".into(),
+            path: Some(PathBuf::from(r"C:\Apps\Antigravity IDE\Antigravity IDE.exe")),
+            block: vec![0u16, 0u16],
+        }];
         let local = PathBuf::from(r"C:\Users\U\AppData\Local");
         assert_eq!(
             apps_needing_restart_from(
@@ -5688,6 +5993,49 @@ public static class Program {{
         fs::write(&agy, b"padding..ineligible..https_proxy..HTTPS_PROXY..padding").unwrap();
         ensure_antigravity_patched_with(&[PaidApp::AntigravityCli], &[dir.clone()], false).unwrap();
         assert!(!install_needs_paid_patch(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_vscode_discovery_image_matching_and_bootstrap_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "unlocker-codex-vscode-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ext = dir.join(r".vscode\extensions\openai.chatgpt-26.51201.41126-win32-x64");
+        let entry = ext.join(r"out\extension.js");
+        let codex_exe = ext.join(r"bin\windows-x86_64\codex.exe");
+        let voice_exe = ext.join(r"bin\windows-x86_64\codex-resources\voice\bin\codex-voice-host.exe");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::create_dir_all(voice_exe.parent().unwrap()).unwrap();
+        fs::write(&entry, "\"use strict\"; module.exports = {};\n").unwrap();
+        fs::write(&codex_exe, b"bin").unwrap();
+        fs::write(&voice_exe, b"bin").unwrap();
+
+        let found_dirs = codex_vscode_ext_dirs_in(Some(&dir));
+        assert_eq!(found_dirs.len(), 1);
+        let targets = codex_vscode_targets_in(Some(&dir));
+        assert_eq!(targets.len(), 2);
+        assert!(is_codex_vscode_image(&codex_exe));
+        assert!(is_codex_vscode_image(&voice_exe));
+        assert!(!is_codex_vscode_image(Path::new(
+            r"C:\Users\User\.codex\packages\standalone\codex.exe"
+        )));
+        assert!(!is_codex_vscode_image(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0\app\codex.exe"
+        )));
+
+        let original = "\"use strict\"; module.exports = {};\n";
+        let patched = patch_codex_vscode_extension_source(original, true).unwrap();
+        assert!(patched.starts_with(CODEX_VSCODE_BOOTSTRAP_START));
+        assert!(patched.contains(CODEX_VSCODE_BOOTSTRAP_END));
+        assert!(patched.ends_with(original));
+        let re_patched = patch_codex_vscode_extension_source(&patched, true).unwrap();
+        assert_eq!(re_patched, patched);
+        let restored = patch_codex_vscode_extension_source(&patched, false).unwrap();
+        assert_eq!(restored, original);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

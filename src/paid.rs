@@ -957,6 +957,7 @@ pub enum PaidApp {
     ClaudeCode,
     ClaudeDesktop,
     CodexCli,
+    CodexVscode,
     ChatGptDesktop,
     GeminiDesktop,
     Chrome,
@@ -965,7 +966,7 @@ pub enum PaidApp {
 }
 
 impl PaidApp {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::AntigravityDesktop,
         Self::AntigravityIde,
         Self::AntigravityCli,
@@ -974,6 +975,7 @@ impl PaidApp {
         Self::ClaudeCode,
         Self::ClaudeDesktop,
         Self::CodexCli,
+        Self::CodexVscode,
         Self::ChatGptDesktop,
         Self::GeminiDesktop,
         Self::Chrome,
@@ -991,6 +993,7 @@ impl PaidApp {
             Self::ClaudeCode => "claude-code",
             Self::ClaudeDesktop => "claude-desktop",
             Self::CodexCli => "codex-cli",
+            Self::CodexVscode => "codex-vscode",
             Self::ChatGptDesktop => "chatgpt-desktop",
             Self::GeminiDesktop => "gemini-desktop",
             Self::Chrome => "google-chrome",
@@ -1009,6 +1012,7 @@ impl PaidApp {
             "claude-code" => Some(Self::ClaudeCode),
             "claude-desktop" => Some(Self::ClaudeDesktop),
             "codex-cli" => Some(Self::CodexCli),
+            "codex-vscode" => Some(Self::CodexVscode),
             "chatgpt-desktop" => Some(Self::ChatGptDesktop),
             "gemini-desktop" => Some(Self::GeminiDesktop),
             "google-chrome" => Some(Self::Chrome),
@@ -1028,6 +1032,7 @@ impl PaidApp {
             Self::ClaudeCode => "Claude Code",
             Self::ClaudeDesktop => "Claude Desktop",
             Self::CodexCli => "Codex CLI",
+            Self::CodexVscode => "Codex для VS Code",
             Self::ChatGptDesktop => "ChatGPT Desktop",
             Self::GeminiDesktop => "Gemini",
             Self::Chrome => "Google Chrome",
@@ -1044,7 +1049,7 @@ impl PaidApp {
             | Self::AntigravityCliWsl
             | Self::AntigravityVscode => PaidGroup::Antigravity,
             Self::ClaudeCode | Self::ClaudeDesktop => PaidGroup::Claude,
-            Self::CodexCli | Self::ChatGptDesktop => PaidGroup::Codex,
+            Self::CodexCli | Self::CodexVscode | Self::ChatGptDesktop => PaidGroup::Codex,
             Self::GeminiDesktop => PaidGroup::Gemini,
             Self::Chrome | Self::Firefox | Self::Edge => PaidGroup::Browsers,
         }
@@ -1069,7 +1074,7 @@ impl PaidApp {
 
     pub fn paid_implemented(self) -> bool {
         match self {
-            Self::AntigravityCliWsl | Self::Chrome | Self::Firefox | Self::Edge => cfg!(windows),
+            Self::AntigravityCliWsl | Self::CodexVscode | Self::Chrome | Self::Firefox | Self::Edge => cfg!(windows),
             Self::AntigravityDesktop
             | Self::AntigravityIde
             | Self::AntigravityCli
@@ -2618,9 +2623,9 @@ fn apply_direct_recovery(host: &str, port: u16, clear_isp_fallback: bool) {
         if !cfg!(test) {
             let _ = save_pinned_route_to(&pinned_route_path(), host, Some(port));
         }
-        crate::dns_forwarder::log_proxy(&format!(
-            "PAID: прямой путь к {host}:{port} снова доступен — новые соединения переключаются с релея"
-        ));
+        crate::dns_forwarder::log_proxy(
+            "PAID: прямой путь снова доступен — новые соединения переключаются с релея",
+        );
     }
 }
 
@@ -3893,7 +3898,7 @@ pub(crate) fn classify_gateway_refusal(
     conn_id: &str,
     host: &str,
     port: u16,
-    route: &str,
+    _route: &str,
     status: u16,
     body: Option<&serde_json::Value>,
 ) -> (String, crate::gate::PaidFailure) {
@@ -3941,7 +3946,7 @@ pub(crate) fn classify_gateway_refusal(
     };
     let host_port = format!("{host}:{port}");
     let log_line = format!(
-        "PAID отказ [conn={conn}] host={host_port} via={route} stage={stage} status={status} reason={reason} — {summary}"
+        "PAID отказ [conn={conn}] host={host_port} stage={stage} status={status} reason={reason} — {summary}"
     );
     let failure = crate::gate::PaidFailure {
         at: crate::gate::now_unix(),
@@ -4083,10 +4088,18 @@ fn serve_with_reply(
 /// is a per-project id, hence the mask. `play.googleapis.com` (Clearcut) is
 /// deliberately not here: other routes treat it as a support host.
 pub(crate) fn is_blocked_telemetry_host(host: &str) -> bool {
-    is_blocked_telemetry_host_with(host, crate::settings::telemetry_disable_claude())
+    is_blocked_telemetry_host_with(
+        host,
+        crate::settings::telemetry_disable_claude(),
+        crate::settings::telemetry_disable_vscode(),
+    )
 }
 
-pub(crate) fn is_blocked_telemetry_host_with(host: &str, disable_claude: bool) -> bool {
+pub(crate) fn is_blocked_telemetry_host_with(
+    host: &str,
+    disable_claude: bool,
+    disable_vscode: bool,
+) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     const ALWAYS_BLOCKED: &[&str] = &[
         "gitlab-o11y.com",
@@ -4094,9 +4107,6 @@ pub(crate) fn is_blocked_telemetry_host_with(host: &str, disable_claude: bool) -
         "google-analytics.com",
         "firebaselogging-pa.googleapis.com",
         "crashlyticsreports-pa.googleapis.com",
-        "applicationinsights.azure.com",
-        "dc.services.visualstudio.com",
-        "events.data.microsoft.com",
     ];
     const CLAUDE_TELEMETRY: &[&str] = &[
         "sentry.io",
@@ -4116,6 +4126,30 @@ pub(crate) fn is_blocked_telemetry_host_with(host: &str, disable_claude: bool) -
         "rollbar.com",
         "nr-data.net",
     ];
+    const VSCODE_TELEMETRY: &[&str] = &[
+        "data.microsoft.com",
+        "telemetry.microsoft.com",
+        "watson.microsoft.com",
+        "pipe.aria.microsoft.com",
+        "applicationinsights.azure.com",
+        "applicationinsights.microsoft.com",
+        "applicationinsights.io",
+        "in.ai.azure.com",
+        "js.monitor.azure.com",
+        "livediagnostics.monitor.azure.com",
+        "dc.services.visualstudio.com",
+        "dc-int.services.visualstudio.com",
+        "rt.services.visualstudio.com",
+        "exp-tas.com",
+        "exp.enterprise.githubcopilot.com",
+        "exp.business.githubcopilot.com",
+        "hockeyapp.net",
+        "in.appcenter.ms",
+        "copilot-telemetry.githubusercontent.com",
+        "telemetry.individual.githubcopilot.com",
+        "telemetry.business.githubcopilot.com",
+        "telemetry.enterprise.githubcopilot.com",
+    ];
     let suffix_match = |list: &[&str]| {
         list.iter().any(|s| {
             h == *s || (h.len() > s.len() && h.ends_with(s) && h.as_bytes()[h.len() - s.len() - 1] == b'.')
@@ -4129,6 +4163,7 @@ pub(crate) fn is_blocked_telemetry_host_with(host: &str, disable_claude: bool) -
         || (disable_claude
             && !is_mcp_connector
             && (suffix_match(CLAUDE_TELEMETRY) || is_datadog_hyphen))
+        || (disable_vscode && suffix_match(VSCODE_TELEMETRY))
         || h.split('.').any(|label| label == "otel" || label == "otlp")
 }
 
@@ -4214,15 +4249,13 @@ fn serve_with_reply_with_setup(
     };
     let _paid_gate = is_gate.then(|| {
         on_info(&format!(
-            "PAID -> {host}:{port} [conn={conn_id}] via={}{setup_suffix}",
-            reply.route
+            "PAID -> {host}:{port} [conn={conn_id}]{setup_suffix}"
         ));
         crate::routes::begin_paid_gate_connection(host, &conn_id)
     });
     if !is_gate && port == 443 && is_logged_paid_ai_host(host) {
         on_info(&format!(
-            "PAID -> {host}:{port} [conn={conn_id}] via={}{setup_suffix}",
-            reply.route
+            "PAID -> {host}:{port} [conn={conn_id}]{setup_suffix}"
         ));
     }
     if let Some(head) = http {
@@ -4275,8 +4308,7 @@ fn serve_with_reply_with_setup(
     };
     if outcome.why == crate::group::PumpEnd::Idle && (is_gate || is_logged_paid_ai_host(host)) {
         on_info(&format!(
-            "PAID таймаут простоя [conn={conn_id}] host={host}:{port} via={} dur={}ms in={}B out={}B",
-            reply.route,
+            "PAID таймаут простоя [conn={conn_id}] host={host}:{port} dur={}ms in={}B out={}B",
             outcome.duration.as_millis(),
             outcome.to_client,
             outcome.to_upstream
@@ -4295,8 +4327,7 @@ fn serve_with_reply_with_setup(
             .map(|e| format!(" err={}", sanitize_token(e)))
             .unwrap_or_default();
         let line = format!(
-            "PAID обрыв после CONNECT [conn={conn_id}] host={host}:{port} via={} stage=tunnel reason={why_code}{err_suffix} dur={}ms in={}B out={}B",
-            reply.route,
+            "PAID обрыв после CONNECT [conn={conn_id}] host={host}:{port} stage=tunnel reason={why_code}{err_suffix} dur={}ms in={}B out={}B",
             outcome.duration.as_millis(),
             outcome.to_client,
             outcome.to_upstream
@@ -5289,9 +5320,26 @@ mod tests {
             infos2.iter().any(|s| s.contains("PAID -> daily-cloudcode-pa.googleapis.com:443 [conn=gwdrop01]")),
             "{infos2:?}"
         );
+        assert!(
+            infos2.iter().all(|s| !s.contains("via=") && !s.contains(&gw2_addr.to_string())),
+            "PAID info log must not expose gateway host: {infos2:?}"
+        );
         let (line2, snap2, is_gate2) = errors2.pop().expect("paid error 2");
         assert!(is_gate2);
         assert!(line2.contains("PAID обрыв после CONNECT [conn=gwdrop01]"), "{line2}");
+        assert!(!line2.contains("via=") && !line2.contains(&gw2_addr.to_string()), "{line2}");
+        let (refusal_line, _) = classify_gateway_refusal(
+            "r1",
+            "daily-cloudcode-pa.googleapis.com",
+            443,
+            "eu3-aiu.nova-app.eu:443",
+            502,
+            None,
+        );
+        assert!(
+            !refusal_line.contains("via=") && !refusal_line.contains("eu3-aiu.nova-app.eu"),
+            "{refusal_line}"
+        );
         assert_eq!(snap2.conn_id, "gwdrop01");
         assert_eq!(snap2.host, "daily-cloudcode-pa.googleapis.com:443");
         assert_eq!(snap2.stage, "tunnel");
@@ -5619,7 +5667,7 @@ mod tests {
     fn telemetry_mask_matches_o11y_and_otel_only() {
         assert!(is_blocked_telemetry_host("67713089.otel.gitlab-o11y.com"));
         assert!(is_blocked_telemetry_host("GITLAB-O11Y.com."));
-        assert!(is_blocked_telemetry_host_with("o1.ingest.sentry.io", true));
+        assert!(is_blocked_telemetry_host_with("o1.ingest.sentry.io", true, false));
         assert!(is_blocked_telemetry_host("otel.example.org"));
         assert!(!is_blocked_telemetry_host("evilsentry.io"));
         assert!(!is_blocked_telemetry_host("daily-cloudcode-pa.googleapis.com"));
@@ -5651,7 +5699,7 @@ mod tests {
             "sessions.bugsnag.com",
         ] {
             assert!(
-                is_blocked_telemetry_host_with(host, true),
+                is_blocked_telemetry_host_with(host, true, false),
                 "expected {host} blocked when enabled"
             );
         }
@@ -5668,14 +5716,83 @@ mod tests {
             "mcp.sentry.dev",
         ] {
             assert!(
-                !is_blocked_telemetry_host_with(host, true),
+                !is_blocked_telemetry_host_with(host, true, false),
                 "must never block {host}"
             );
         }
-        assert!(!is_blocked_telemetry_host_with("browser-intake-us5-datadoghq.com", false));
-        assert!(!is_blocked_telemetry_host_with("http-intake.logs.us5.datadoghq.com", false));
-        assert!(!is_blocked_telemetry_host_with("o33249.ingest.us.sentry.io", false));
-        assert!(is_blocked_telemetry_host_with("67713089.otel.gitlab-o11y.com", false));
+        assert!(!is_blocked_telemetry_host_with("browser-intake-us5-datadoghq.com", false, false));
+        assert!(!is_blocked_telemetry_host_with("http-intake.logs.us5.datadoghq.com", false, false));
+        assert!(!is_blocked_telemetry_host_with("o33249.ingest.us.sentry.io", false, false));
+        assert!(is_blocked_telemetry_host_with("67713089.otel.gitlab-o11y.com", false, false));
+    }
+
+    #[test]
+    fn vscode_telemetry_hosts_respect_toggle_and_preserve_essential_services() {
+        for host in [
+            "mobile.events.data.microsoft.com",
+            "eu-mobile.events.data.microsoft.com",
+            "browser.events.data.microsoft.com",
+            "self.events.data.microsoft.com",
+            "v10.events.data.microsoft.com",
+            "v20.events.data.microsoft.com",
+            "vortex.data.microsoft.com",
+            "umwatsonc.events.data.microsoft.com",
+            "settings-win.data.microsoft.com",
+            "watson.telemetry.microsoft.com",
+            "oca.telemetry.microsoft.com",
+            "sqm.telemetry.microsoft.com",
+            "watson.microsoft.com",
+            "browser.pipe.aria.microsoft.com",
+            "westeurope-5.in.applicationinsights.azure.com",
+            "westus-0.in.applicationinsights.azure.com",
+            "dc.applicationinsights.azure.com",
+            "dc.applicationinsights.microsoft.com",
+            "breeze.aimon.applicationinsights.io",
+            "in.ai.azure.com",
+            "js.monitor.azure.com",
+            "livediagnostics.monitor.azure.com",
+            "dc.services.visualstudio.com",
+            "dc-int.services.visualstudio.com",
+            "rt.services.visualstudio.com",
+            "default.exp-tas.com",
+            "exp.enterprise.githubcopilot.com",
+            "exp.business.githubcopilot.com",
+            "rink.hockeyapp.net",
+            "in.appcenter.ms",
+            "copilot-telemetry.githubusercontent.com",
+            "telemetry.individual.githubcopilot.com",
+            "telemetry.business.githubcopilot.com",
+            "telemetry.enterprise.githubcopilot.com",
+        ] {
+            assert!(
+                is_blocked_telemetry_host_with(host, false, true),
+                "expected {host} blocked when vscode telemetry disabled"
+            );
+            assert!(
+                !is_blocked_telemetry_host_with(host, false, false),
+                "expected {host} allowed when vscode telemetry toggle is off"
+            );
+        }
+        for host in [
+            "update.code.visualstudio.com",
+            "code.visualstudio.com",
+            "marketplace.visualstudio.com",
+            "ms-python.gallerycdn.vsassets.io",
+            "main.vscode-cdn.net",
+            "www.vscode-unpkg.net",
+            "api.github.com",
+            "api.githubcopilot.com",
+            "login.microsoftonline.com",
+            "management.azure.com",
+            "portal.azure.com",
+            "api.openai.com",
+            "chatgpt.com",
+        ] {
+            assert!(
+                !is_blocked_telemetry_host_with(host, true, true),
+                "must never block essential host {host}"
+            );
+        }
     }
     #[test]
     fn is_logged_paid_ai_host_matches_gemini_claude_openai() {

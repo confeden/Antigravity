@@ -62,6 +62,9 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
         if let Err(e) = crate::telemetry::revert_claude() {
             errors.push(e);
         }
+        if let Err(e) = crate::telemetry::revert_vscode() {
+            errors.push(e);
+        }
     }
     if errors.is_empty() {
         for dir in [
