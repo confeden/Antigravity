@@ -418,6 +418,19 @@ pub fn switch_text(cap: Cap) -> (&'static str, &'static str) {
 /// Every text ends in something the user can do; the relay retries each minute,
 /// so the fixes that need no restart say so.
 fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
+    if b.what == "dns" && b.cause == "udp_delivery" {
+        return Headline {
+            tone: Tone::Action,
+            title: "Нет ответа от локального DNS".into(),
+            detail: format!(
+                "Служба заняла {}, но три проверки по UDP не получили ожидаемого ответа. \
+                 Из-за этого список моделей может быть пустым. Проверьте, разрешают ли VPN \
+                 и сетевой фильтр локальные DNS-запросы. Проверка повторится автоматически.",
+                b.addr
+            ),
+            action: None,
+        };
+    }
     let port = b.addr.rsplit(':').next().unwrap_or(&b.addr);
     let effect = match b.what.as_str() {
         "door" => "Antigravity обращается к Google мимо обхода и получает ошибку 400",
@@ -539,6 +552,7 @@ pub fn blocker_line(b: &crate::gate::Blocker) -> String {
         _ => "локальный прокси",
     };
     let why = match b.cause.as_str() {
+        "udp_delivery" => "нет ожидаемого ответа по UDP после успешного запуска".to_string(),
         "held" if !b.by.is_empty() => format!("порт занят программой «{}»", b.by),
         "held" => "порт занят другой программой".to_string(),
         "reserved" => "порт зарезервирован Windows (Hyper-V/WSL/Docker)".to_string(),
@@ -1170,6 +1184,21 @@ mod tests {
             relay_reporting: true,
             ..Facts::default()
         }
+    }
+
+    #[test]
+    fn silent_dns_is_not_a_port_conflict() {
+        let mut b = blocker("dns", "udp_delivery", "");
+        b.addr = "127.0.0.53:53".into();
+        let f = Facts {
+            dns_blocked: Some(b.clone()),
+            ..working()
+        };
+        let h = headline(&f);
+        assert!(h.detail.contains(&b.addr));
+        assert!(h.action.is_none());
+        assert!(exclusion_path(&f, &h).is_none());
+        assert!(blocker_line(&b).contains("UDP"));
     }
 
     fn secs(n: u64) -> Duration {
