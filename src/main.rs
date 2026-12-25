@@ -665,7 +665,7 @@ pub fn vscode_extension_installed() -> bool {
 }
 
 /// `~/.gemini/bin`: the backend of the VS Code extension and of IDE 2.6.0.
-fn is_gemini_bin(install: &Path) -> bool {
+pub(crate) fn is_gemini_bin(install: &Path) -> bool {
     install.file_name().is_some_and(|n| n == "bin")
         && install
             .parent()

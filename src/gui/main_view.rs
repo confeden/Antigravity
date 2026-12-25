@@ -1852,10 +1852,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     }
     #[cfg(target_os = "linux")]
     if let Some((kind, paid)) = toggle_app {
-        let install = rows
-            .iter()
-            .find(|row| row.label == kind.label())
-            .and_then(|row| row.path.clone());
+        let install = crate::paid_linux_entries::preferred_install_for(kind, &rows);
         app.main_view
             .begin_linux_paid_action(app.log.last().cloned());
         app.worker.send(Cmd::SetLinuxPaidRoute(kind, paid, install));

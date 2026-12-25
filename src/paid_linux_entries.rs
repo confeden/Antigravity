@@ -404,6 +404,45 @@ pub(crate) fn path_shadow_warning(app: PaidApp, install: Option<&Path>) -> Optio
     Some(format_cli_path_shadow_warning(spec, &wrapper_dir, &shadowed_by))
 }
 
+fn cli_install_dirs<'a>(app: PaidApp, rows: &'a [crate::ops::InstallRow]) -> Vec<&'a Path> {
+    rows.iter()
+        .filter(|row| row.label == app.label())
+        .filter_map(|row| row.path.as_deref())
+        .filter(|dir| !(app == PaidApp::AntigravityCli && crate::is_gemini_bin(dir)))
+        .collect()
+}
+
+pub(crate) fn preferred_install_for(
+    app: PaidApp,
+    rows: &[crate::ops::InstallRow],
+) -> Option<PathBuf> {
+    cli_install_dirs(app, rows)
+        .first()
+        .map(|dir| dir.to_path_buf())
+}
+
+fn unwrap_gemini_bin_in(home: &Path) -> io::Result<bool> {
+    let dir = home.join(".gemini").join("bin");
+    let path = dir.join("agy");
+    let backup = dir.join(CLI_BACKUP);
+    if read_shadow_target(&path).is_some() {
+        fs::remove_file(&path)?;
+        return Ok(true);
+    }
+    if cli_wrapper(&path) && fs::symlink_metadata(&backup).is_ok() {
+        fs::rename(&backup, &path)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn unwrap_gemini_bin_if_wrapped() -> io::Result<bool> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Ok(false);
+    };
+    unwrap_gemini_bin_in(&home)
+}
+
 pub(crate) fn path_warnings(rows: &[crate::ops::InstallRow]) -> Vec<(PaidApp, String)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let path_env = std::env::var_os("PATH");
@@ -418,10 +457,7 @@ pub(crate) fn path_warnings(rows: &[crate::ops::InstallRow]) -> Vec<(PaidApp, St
         let install_dirs: Vec<&Path> = if is_agent_cli(app) {
             discovered.as_deref().into_iter().collect()
         } else {
-            rows.iter()
-                .filter(|row| row.label == app.label())
-                .filter_map(|row| row.path.as_deref())
-                .collect()
+            cli_install_dirs(app, rows)
         };
         if let Some(wrapper_dir) = cli_wrapper_dir_in(spec, &install_dirs, home.as_deref()) {
             if let Some(shadowed_by) = cli_path_shadow_in(spec, &wrapper_dir, path_env.as_deref()) {
@@ -448,10 +484,7 @@ pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
             let install_dirs: Vec<&Path> = if is_agent_cli(app) {
                 discovered.as_deref().into_iter().collect()
             } else {
-                rows.iter()
-                    .filter(|row| row.label == app.label())
-                    .filter_map(|row| row.path.as_deref())
-                    .collect()
+                cli_install_dirs(app, rows)
             };
             let install = install_dirs.first().copied();
             let found = if is_agent_cli(app) {
@@ -515,6 +548,9 @@ pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Resul
         }
         let target = crate::paid_linux::executable(app, install)
             .ok_or_else(|| io::Error::other("Исполняемый файл Antigravity не найден."))?;
+        if app == PaidApp::AntigravityIde {
+            let _ = unwrap_gemini_bin_if_wrapped();
+        }
         let first_path = desktop_path(desktop[0])?;
         let user_apps_dir = first_path
             .parent()
@@ -602,6 +638,7 @@ pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Resul
 
 pub(crate) fn restore(installs: &[PathBuf]) -> Vec<String> {
     let mut errors = Vec::new();
+    let _ = unwrap_gemini_bin_if_wrapped();
     if let Err(error) = crate::gemini_linux::remove() {
         errors.push(format!("Gemini: {error}"));
     }
@@ -803,6 +840,11 @@ fn set_cli_in(
     if dir_canon.starts_with(&home_canon) {
         if !paid {
             return Ok(());
+        }
+        if spec.app == PaidApp::AntigravityCli && crate::is_gemini_bin(&dir_canon) {
+            return Err(io::Error::other(
+                "~/.gemini/bin/agy — внутренний компонент Antigravity IDE / VS Code. Включайте PAID для Antigravity IDE.",
+            ));
         }
         let meta = fs::symlink_metadata(&path)
             .map_err(|_| io::Error::other(format!("Исполняемый файл {name} не найден.")))?;
@@ -1407,6 +1449,73 @@ mod tests {
         assert!(msg.contains("agy"));
         assert!(msg.contains("PAID"));
         assert!(msg.contains("PATH"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gemini_bin_is_not_treated_as_standalone_cli_and_refuses_paid_wrap() {
+        let base = std::env::temp_dir().join("ag_gemini_bin_cli_guard");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let gemini_bin = home.join(".gemini/bin");
+        let local_bin = home.join(".local/bin");
+        let launcher = base.join("ag_unlocker");
+        fs::create_dir_all(&gemini_bin).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::write(gemini_bin.join("agy"), b"\x7fELFide-backend").unwrap();
+        fs::write(local_bin.join("agy"), b"\x7fELFstandalone-cli").unwrap();
+        fs::write(&launcher, b"#!/bin/sh\n").unwrap();
+
+        let gemini_row = crate::ops::InstallRow {
+            label: "Antigravity CLI",
+            patched: Some(true),
+            manual: false,
+            path: Some(gemini_bin.clone()),
+        };
+        let local_row = crate::ops::InstallRow {
+            label: "Antigravity CLI",
+            patched: Some(true),
+            manual: false,
+            path: Some(local_bin.clone()),
+        };
+
+        let only_gemini = statuses(std::slice::from_ref(&gemini_row));
+        let cli_status = only_gemini
+            .iter()
+            .find(|s| s.app == PaidApp::AntigravityCli)
+            .unwrap();
+        assert!(!cli_status.found);
+        assert!(!cli_status.active);
+
+        assert_eq!(
+            preferred_install_for(PaidApp::AntigravityCli, &[gemini_row, local_row]),
+            Some(local_bin.clone())
+        );
+
+        let path_env = std::env::join_paths([&local_bin]).unwrap();
+        assert!(set_cli_in(AGY, &gemini_bin, &launcher, true, &home, Some(path_env.as_os_str())).is_err());
+        assert_eq!(fs::read(gemini_bin.join("agy")).unwrap(), b"\x7fELFide-backend");
+        assert!(!gemini_bin.join(CLI_BACKUP).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unwrap_gemini_bin_restores_previously_wrapped_ide_backend() {
+        let base = std::env::temp_dir().join("ag_unwrap_gemini_bin");
+        let _ = fs::remove_dir_all(&base);
+        let gemini_bin = base.join(".gemini/bin");
+        fs::create_dir_all(&gemini_bin).unwrap();
+        let agy = gemini_bin.join("agy");
+        let backup = gemini_bin.join(CLI_BACKUP);
+        fs::write(&agy, format!("{CLI_MARK}exec /bin/false\n")).unwrap();
+        fs::write(&backup, b"\x7fELFreal-backend").unwrap();
+
+        assert!(unwrap_gemini_bin_in(&base).unwrap());
+        assert!(!backup.exists());
+        assert_eq!(fs::read(&agy).unwrap(), b"\x7fELFreal-backend");
+        assert!(!unwrap_gemini_bin_in(&base).unwrap());
 
         let _ = fs::remove_dir_all(&base);
     }

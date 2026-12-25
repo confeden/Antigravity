@@ -216,14 +216,14 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
         let (executable, backends) = {
             let _prepare_lock = lock_prepare(app)?;
             let rows = crate::ops::collect_install_rows_fast();
-            let install = rows
-                .iter()
-                .find(|row| row.label == app.label())
-                .and_then(|row| row.path.clone())
+            let install = crate::paid_linux_entries::preferred_install_for(app, &rows)
                 .or_else(|| {
                     crate::find_all_installs()
                         .into_iter()
-                        .find(|path| crate::install_label(path) == app.label())
+                        .find(|path| {
+                            crate::install_label(path) == app.label()
+                                && !crate::is_gemini_bin(path)
+                        })
                 })
                 .ok_or_else(|| format!("{}: установка не найдена", app.label()))?;
             let executable = executable(app, Some(&install))
@@ -265,6 +265,13 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
         .ok_or_else(|| format!("{}: установка не найдена", app.label()))?;
     let executable = executable(app, Some(&install))
         .ok_or_else(|| format!("{}: исполняемый файл не найден", app.label()))?;
+    if app == PaidApp::AntigravityIde {
+        if let Ok(true) = crate::paid_linux_entries::unwrap_gemini_bin_if_wrapped() {
+            crate::dns_forwarder::log_proxy(
+                "Восстановлен ~/.gemini/bin/agy из PAID-обёртки CLI для Antigravity IDE",
+            );
+        }
+    }
     let backends = patch_binary::binary_targets(&install);
     if backends.is_empty() {
         return Err(format!(

@@ -576,8 +576,7 @@ impl App {
                 let install = self
                     .status
                     .as_ref()
-                    .and_then(|s| s.installs.iter().find(|row| row.label == app.label()))
-                    .and_then(|row| row.path.clone());
+                    .and_then(|s| crate::paid_linux_entries::preferred_install_for(app, &s.installs));
                 self.worker.send(Cmd::SetLinuxPaidRoute(app, !active, install));
             }
             Row::Advanced => self.advanced = !self.advanced,

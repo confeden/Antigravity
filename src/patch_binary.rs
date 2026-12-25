@@ -2743,6 +2743,32 @@ pub(crate) fn resolve_cli_wrapper(path: &Path) -> PathBuf {
     resolve_cli_wrapper_with_env(path).0
 }
 
+/// Returns the backend binaries Antigravity IDE / VS Code keeps under `<home>/.gemini/bin`,
+/// unwrapping any CLI wrapper so IDE patching always targets the real binary.
+fn ide_gemini_bin_targets(home: &Path) -> Vec<PathBuf> {
+    let bin = home.join(".gemini").join("bin");
+    let mut out = Vec::new();
+    for name in ["agy.exe", "agy"] {
+        let p = bin.join(name);
+        #[cfg(target_os = "linux")]
+        let p = if name == "agy" {
+            crate::paid_linux_entries::native_cli(p)
+        } else {
+            p
+        };
+        #[cfg(windows)]
+        let p = if name == "agy" {
+            crate::paid_wsl::native_cli(p)
+        } else {
+            p
+        };
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// Native binaries that carry the eligibility check, for a given install root.
 ///
 /// The list is cross-platform on purpose: a Windows install never has the Linux
@@ -2810,9 +2836,8 @@ pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
         let home = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from);
-        if let Some(bin) = home.map(|h| h.join(".gemini").join("bin")) {
-            for name in ["agy.exe", "agy"] {
-                let p = bin.join(name);
+        if let Some(home) = home {
+            for p in ide_gemini_bin_targets(&home) {
                 if !targets.contains(&p) {
                     targets.push(p);
                 }
@@ -3917,6 +3942,28 @@ mod tests {
         assert_eq!(repatch_if_needed(&real_canon), RepatchOutcome::Repatched(1));
         assert_eq!(fs::read_to_string(&wrapper).unwrap(), script);
         assert!(inspect_install(&bin_dir).fully_patched());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ide_gemini_bin_targets_unwraps_wrapped_agy() {
+        let root = std::env::temp_dir().join(format!(
+            "ag_ide_gemini_unwrap_{}_{}",
+            std::process::id(),
+            crate::paid::next_conn_id()
+        ));
+        let gemini_bin = root.join(".gemini/bin");
+        fs::create_dir_all(&gemini_bin).unwrap();
+        let wrapper = gemini_bin.join("agy");
+        let backup = gemini_bin.join(".agy-agunlocker-original");
+        fs::write(&wrapper, b"#!/bin/sh\n# AI Unlocker PAID CLI\nexec /bin/false\n").unwrap();
+        fs::write(&backup, b"\x7fELFfake-backend").unwrap();
+
+        let targets = ide_gemini_bin_targets(&root);
+        assert!(targets.contains(&backup), "targets={targets:?}");
+        assert!(!targets.contains(&wrapper), "targets={targets:?}");
 
         let _ = fs::remove_dir_all(&root);
     }

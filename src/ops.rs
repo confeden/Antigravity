@@ -986,15 +986,14 @@ fn run_worker(
                         );
                     }
                     for s in targets {
-                        let install = installs
-                            .iter()
-                            .find(|r| r.label == s.app.label())
-                            .and_then(|r| r.path.as_deref());
-                        match crate::paid_linux_entries::set(s.app, install, true) {
+                        let install =
+                            crate::paid_linux_entries::preferred_install_for(s.app, &installs);
+                        match crate::paid_linux_entries::set(s.app, install.as_deref(), true) {
                             Ok(()) => {
-                                if let Some(warn) =
-                                    crate::paid_linux_entries::path_shadow_warning(s.app, install)
-                                {
+                                if let Some(warn) = crate::paid_linux_entries::path_shadow_warning(
+                                    s.app,
+                                    install.as_deref(),
+                                ) {
                                     ctx.log(Level::Warn, format!("{}: {warn}", s.app.label()));
                                 } else {
                                     ctx.log(
@@ -1011,11 +1010,9 @@ fn run_worker(
                     }
                 } else {
                     for s in statuses.iter().filter(|s| s.active) {
-                        let install = installs
-                            .iter()
-                            .find(|r| r.label == s.app.label())
-                            .and_then(|r| r.path.as_deref());
-                        match crate::paid_linux_entries::set(s.app, install, false) {
+                        let install =
+                            crate::paid_linux_entries::preferred_install_for(s.app, &installs);
+                        match crate::paid_linux_entries::set(s.app, install.as_deref(), false) {
                             Ok(()) => {
                                 let mode = if s.app.supports_free() {
                                     "FREE"
