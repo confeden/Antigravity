@@ -339,7 +339,104 @@ pub(crate) fn find_agent_cli(app: PaidApp) -> Option<PathBuf> {
     find_agent_cli_in(spec, home.as_deref(), path_env.as_deref())
 }
 
+fn cli_wrapper_dir_in(spec: CliSpec, install_dirs: &[&Path], home: Option<&Path>) -> Option<PathBuf> {
+    for dir in install_dirs {
+        if cli_wrapper(&dir.join(spec.name)) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    let home = fs::canonicalize(home?).ok()?;
+    let shadow = shadow_cli_path_for(&home, spec.name);
+    read_shadow_target(&shadow).and_then(|_| shadow.parent().map(Path::to_path_buf))
+}
+
+fn cli_path_shadow_in(
+    spec: CliSpec,
+    wrapper_dir: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let path_env = path_env?;
+    let norm_wrapper_dir =
+        fs::canonicalize(wrapper_dir).unwrap_or_else(|_| wrapper_dir.to_path_buf());
+    for dir in std::env::split_paths(path_env) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let norm_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if norm_dir == norm_wrapper_dir {
+            return None;
+        }
+        let candidate = dir.join(spec.name);
+        if fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+            && !is_managed_wrapper(&candidate)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn format_cli_path_shadow_warning(spec: CliSpec, wrapper_dir: &Path, shadowed_by: &Path) -> String {
+    format!(
+        "В PATH раньше найден {} — команда {} пойдёт мимо PAID (обёртка в {}). Поставьте {} в начало PATH или удалите лишнюю копию.",
+        shadowed_by.display(),
+        spec.name,
+        wrapper_dir.display(),
+        wrapper_dir.display(),
+    )
+}
+
+pub(crate) fn path_shadow_warning(app: PaidApp, install: Option<&Path>) -> Option<String> {
+    let spec = cli_spec(app)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    let discovered = (install.is_none() && is_agent_cli(app))
+        .then(|| find_agent_cli(app).and_then(|entry| entry.parent().map(Path::to_path_buf)))
+        .flatten();
+    let install_dirs: Vec<&Path> = match (install, discovered.as_deref()) {
+        (Some(dir), _) => vec![dir],
+        (None, Some(dir)) => vec![dir],
+        (None, None) => Vec::new(),
+    };
+    let wrapper_dir = cli_wrapper_dir_in(spec, &install_dirs, home.as_deref())?;
+    let shadowed_by = cli_path_shadow_in(spec, &wrapper_dir, path_env.as_deref())?;
+    Some(format_cli_path_shadow_warning(spec, &wrapper_dir, &shadowed_by))
+}
+
+pub(crate) fn path_warnings(rows: &[crate::ops::InstallRow]) -> Vec<(PaidApp, String)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    let mut warnings = Vec::new();
+    for app in APPS {
+        let Some(spec) = cli_spec(app) else {
+            continue;
+        };
+        let discovered = is_agent_cli(app)
+            .then(|| find_agent_cli(app).and_then(|entry| entry.parent().map(Path::to_path_buf)))
+            .flatten();
+        let install_dirs: Vec<&Path> = if is_agent_cli(app) {
+            discovered.as_deref().into_iter().collect()
+        } else {
+            rows.iter()
+                .filter(|row| row.label == app.label())
+                .filter_map(|row| row.path.as_deref())
+                .collect()
+        };
+        if let Some(wrapper_dir) = cli_wrapper_dir_in(spec, &install_dirs, home.as_deref()) {
+            if let Some(shadowed_by) = cli_path_shadow_in(spec, &wrapper_dir, path_env.as_deref()) {
+                warnings.push((
+                    app,
+                    format_cli_path_shadow_warning(spec, &wrapper_dir, &shadowed_by),
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     APPS.into_iter()
         .map(|app| {
             if app == PaidApp::GeminiDesktop {
@@ -348,14 +445,24 @@ pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
             let discovered = is_agent_cli(app)
                 .then(|| find_agent_cli(app).and_then(|entry| entry.parent().map(Path::to_path_buf)))
                 .flatten();
-            let install = if is_agent_cli(app) {
-                discovered.as_deref()
+            let install_dirs: Vec<&Path> = if is_agent_cli(app) {
+                discovered.as_deref().into_iter().collect()
             } else {
                 rows.iter()
-                    .find(|row| row.label == app.label())
-                    .and_then(|row| row.path.as_deref())
+                    .filter(|row| row.label == app.label())
+                    .filter_map(|row| row.path.as_deref())
+                    .collect()
             };
-            let found = crate::paid_linux::executable(app, install).is_some();
+            let install = install_dirs.first().copied();
+            let found = if is_agent_cli(app) {
+                crate::paid_linux::executable(app, install).is_some()
+            } else if !install_dirs.is_empty() {
+                install_dirs
+                    .iter()
+                    .any(|dir| crate::paid_linux::executable(app, Some(dir)).is_some())
+            } else {
+                crate::paid_linux::executable(app, None).is_some()
+            };
             let desktop = desktop_names(app);
             let active = if !desktop.is_empty() {
                 desktop.iter().any(|name| {
@@ -366,10 +473,7 @@ pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
                         })
                 })
             } else if let Some(spec) = cli_spec(app) {
-                install.is_some_and(|dir| cli_wrapper(&dir.join(spec.name)))
-                    || shadow_cli_path(spec.name)
-                        .ok()
-                        .is_some_and(|path| read_shadow_target(&path).is_some())
+                cli_wrapper_dir_in(spec, &install_dirs, home.as_deref()).is_some()
             } else {
                 false
             };
@@ -1192,6 +1296,117 @@ mod tests {
             ),
             Some("antigravity-app.desktop")
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_path_shadow_detects_earlier_system_binary_and_ignores_clean_path() {
+        let base = std::env::temp_dir().join("ag_cli_path_shadow");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let local_bin = home.join(".local/bin");
+        let sys_dir = base.join("usr_bin");
+        let launcher = base.join("ag_unlocker");
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        let sys_agy = sys_dir.join("agy");
+        fs::write(&sys_agy, b"#!/bin/sh\necho sys\n").unwrap();
+        fs::set_permissions(&sys_agy, fs::Permissions::from_mode(0o755)).unwrap();
+        let local_agy = local_bin.join("agy");
+        fs::write(&local_agy, b"#!/bin/sh\necho local\n").unwrap();
+        fs::set_permissions(&local_agy, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&launcher, b"#!/bin/sh\n").unwrap();
+
+        let clean_path = std::env::join_paths([&local_bin, &sys_dir]).unwrap();
+        set_cli_in(AGY, &local_bin, &launcher, true, &home, Some(clean_path.as_os_str())).unwrap();
+        assert!(cli_wrapper(&local_agy));
+
+        let shadowed_path = std::env::join_paths([&sys_dir, &local_bin]).unwrap();
+        assert_eq!(
+            cli_path_shadow_in(AGY, &local_bin, Some(shadowed_path.as_os_str())),
+            Some(sys_agy.clone())
+        );
+
+        let menu_path = std::env::join_paths([&sys_dir]).unwrap();
+        assert_eq!(
+            cli_path_shadow_in(AGY, &local_bin, Some(menu_path.as_os_str())),
+            Some(sys_agy.clone())
+        );
+
+        assert_eq!(
+            cli_path_shadow_in(AGY, &local_bin, Some(clean_path.as_os_str())),
+            None
+        );
+
+        fs::set_permissions(&sys_agy, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            cli_path_shadow_in(AGY, &local_bin, Some(shadowed_path.as_os_str())),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_path_shadow_no_false_positive_when_no_other_binary_in_path() {
+        let base = std::env::temp_dir().join("ag_cli_path_shadow_empty");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let local_bin = home.join(".local/bin");
+        let sys_dir = base.join("usr_bin");
+        let launcher = base.join("ag_unlocker");
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(local_bin.join("agy"), b"#!/bin/sh\necho local\n").unwrap();
+        fs::write(&launcher, b"#!/bin/sh\n").unwrap();
+
+        let menu_path = std::env::join_paths([&sys_dir]).unwrap();
+        set_cli_in(AGY, &local_bin, &launcher, true, &home, Some(menu_path.as_os_str())).unwrap();
+        assert_eq!(
+            cli_path_shadow_in(AGY, &local_bin, Some(menu_path.as_os_str())),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_path_shadow_detects_shadow_wrapper_when_path_reordered() {
+        let base = std::env::temp_dir().join("ag_cli_shadow_reordered");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let local_bin = home.join(".local/bin");
+        let sys_dir = base.join("usr_bin");
+        let launcher = base.join("ag_unlocker");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        let sys_agy = sys_dir.join("agy");
+        fs::write(&sys_agy, b"#!/bin/sh\necho sys\n").unwrap();
+        fs::set_permissions(&sys_agy, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&launcher, b"#!/bin/sh\n").unwrap();
+
+        let clean_path = std::env::join_paths([&local_bin, &sys_dir]).unwrap();
+        set_cli_in(AGY, &sys_dir, &launcher, true, &home, Some(clean_path.as_os_str())).unwrap();
+        assert_eq!(
+            cli_wrapper_dir_in(AGY, &[sys_dir.as_path()], Some(&home)),
+            Some(fs::canonicalize(&local_bin).unwrap())
+        );
+
+        let reversed_path = std::env::join_paths([&sys_dir, &local_bin]).unwrap();
+        let found = cli_path_shadow_in(AGY, &local_bin, Some(reversed_path.as_os_str()));
+        assert_eq!(found, Some(sys_agy.clone()));
+        assert_eq!(
+            cli_path_shadow_in(AGY, &local_bin, Some(clean_path.as_os_str())),
+            None
+        );
+
+        let msg = format_cli_path_shadow_warning(AGY, &local_bin, &sys_agy);
+        assert!(msg.contains(&sys_agy.display().to_string()));
+        assert!(msg.contains(&local_bin.display().to_string()));
+        assert!(msg.contains("agy"));
+        assert!(msg.contains("PAID"));
+        assert!(msg.contains("PATH"));
 
         let _ = fs::remove_dir_all(&base);
     }

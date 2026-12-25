@@ -1034,8 +1034,18 @@ impl App {
                 } else {
                     app.label()
                 };
+                let warning = self.status.as_ref().and_then(|s| {
+                    s.paid_cli_warnings
+                        .iter()
+                        .find(|(a, _)| *a == app)
+                        .map(|(_, w)| w.as_str())
+                });
                 let state = if active {
-                    State::On
+                    if let Some(warn) = warning {
+                        State::Partial(warn.to_string())
+                    } else {
+                        State::On
+                    }
                 } else if app.supports_free() {
                     State::OffNote("маршрут FREE".into())
                 } else {

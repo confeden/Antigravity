@@ -1677,6 +1677,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     };
     let rows = status.installs.clone();
     let paid_apps = status.paid_apps.clone();
+    let paid_cli_warnings = status.paid_cli_warnings.clone();
     let colors = theme::palette(ui);
     #[cfg(windows)]
     let (paid_active, paid_protected) = {
@@ -1784,6 +1785,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         "Antigravity",
         &rows,
         &paid_apps,
+        &paid_cli_warnings,
         paid_eligible,
         paid_busy,
         &mut toggle_app,
@@ -1796,6 +1798,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         "Gemini",
         crate::paid::PaidGroup::Gemini,
         &paid_apps,
+        &paid_cli_warnings,
         idle,
         paid_eligible,
         &mut toggle_app,
@@ -1807,6 +1810,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         "Claude",
         crate::paid::PaidGroup::Claude,
         &paid_apps,
+        &paid_cli_warnings,
         idle,
         paid_eligible,
         &mut toggle_app,
@@ -1818,6 +1822,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         "ChatGPT",
         crate::paid::PaidGroup::Codex,
         &paid_apps,
+        &paid_cli_warnings,
         idle,
         paid_eligible,
         &mut toggle_app,
@@ -1905,6 +1910,7 @@ fn integration_group(
     name: &str,
     rows: &[InstallRow],
     paid_apps: &[crate::paid::PaidAppStatus],
+    paid_cli_warnings: &[(crate::paid::PaidApp, String)],
     paid_eligible: bool,
     paid_busy: bool,
     toggle_app: &mut Option<(crate::paid::PaidApp, bool)>,
@@ -1925,12 +1931,13 @@ fn integration_group(
         });
     });
     ui.separator();
+    let mut shown_warnings: Vec<crate::paid::PaidApp> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if index > 0 {
             ui.separator();
         }
-        let paid_status = paid_app_for_label(row.label)
-            .and_then(|kind| paid_apps.iter().find(|item| item.app == kind));
+        let kind = paid_app_for_label(row.label);
+        let paid_status = kind.and_then(|kind| paid_apps.iter().find(|item| item.app == kind));
         ui.push_id(index, |ui| {
             integration_row(
                 app,
@@ -1940,7 +1947,18 @@ fn integration_group(
                 paid_eligible,
                 paid_busy,
                 toggle_app,
-            )
+            );
+            if let Some(kind) = kind {
+                if !shown_warnings.contains(&kind) {
+                    if let Some((_, warn)) = paid_cli_warnings.iter().find(|(a, _)| *a == kind) {
+                        shown_warnings.push(kind);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(warn).size(12.0).color(colors.warn))
+                                .wrap(),
+                        );
+                    }
+                }
+            }
         });
     }
 }
@@ -2165,6 +2183,7 @@ fn paid_group_section(
     title: &str,
     group: crate::paid::PaidGroup,
     paid_apps: &[crate::paid::PaidAppStatus],
+    paid_cli_warnings: &[(crate::paid::PaidApp, String)],
     idle: bool,
     paid_eligible: bool,
     toggle_app: &mut Option<(crate::paid::PaidApp, bool)>,
@@ -2265,6 +2284,12 @@ fn paid_group_section(
                 if item.found && item.path_hint.is_some() {
                     gemini_tab_options(state, ui, idle);
                 }
+            }
+            if let Some((_, warn)) = paid_cli_warnings.iter().find(|(a, _)| *a == item.app) {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(warn).size(12.0).color(colors.warn))
+                        .wrap(),
+                );
             }
         });
     }
@@ -3532,6 +3557,7 @@ mod panel_tests {
                             path_hint: None,
                             active: false,
                         }],
+                        &[],
                         true, false, &mut None,
                     );
                 });
@@ -3600,6 +3626,7 @@ mod panel_tests {
                     "Claude",
                     PaidGroup::Claude,
                     &items,
+                    &[],
                     true,
                     true,
                     &mut None,
@@ -3610,6 +3637,7 @@ mod panel_tests {
                     "ChatGPT",
                     PaidGroup::Codex,
                     &items,
+                    &[],
                     true,
                     true,
                     &mut None,
@@ -3634,6 +3662,59 @@ mod panel_tests {
         );
         #[cfg(any(windows, target_os = "linux"))]
         assert!(!texts.iter().any(|t| t == "BETA"), "{texts:?}");
+    }
+
+    #[test]
+    fn paid_group_section_shows_cli_path_shadow_warning() {
+        use crate::paid::{PaidApp, PaidAppStatus, PaidGroup};
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut state = ViewState::default();
+        let warning = "В PATH раньше найден /usr/bin/claude — команда claude пойдёт мимо PAID";
+        let items = [PaidAppStatus {
+            app: PaidApp::ClaudeCode,
+            found: true,
+            path_hint: Some("/home/test/.local/bin/claude".into()),
+            active: true,
+        }];
+        let warnings = [(PaidApp::ClaudeCode, warning.to_string())];
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 420.0),
+                )),
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    paid_group_section(
+                        &mut state,
+                        ui,
+                        "Claude",
+                        PaidGroup::Claude,
+                        &items,
+                        &warnings,
+                        true,
+                        true,
+                        &mut None,
+                    );
+                });
+            },
+        );
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(
+            texts.iter().any(|t| t.contains("/usr/bin/claude") && t.contains("PAID")),
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -3913,6 +3994,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
             relay_egress: None,
@@ -4025,6 +4107,7 @@ mod panel_tests {
             rules: false,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
             relay_egress: None,
@@ -4147,6 +4230,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
             relay_egress: None,
@@ -4408,6 +4492,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
             relay_egress: None,
@@ -4682,6 +4767,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
             relay_egress: None,
@@ -5187,6 +5273,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
             relay_egress: None,
@@ -5704,6 +5791,7 @@ mod panel_tests {
             rules: true,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
             relay_egress: None,

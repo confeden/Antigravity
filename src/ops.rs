@@ -221,6 +221,7 @@ pub struct Status {
     pub rules: bool,
     pub providers: Vec<ProviderRow>,
     pub paid_apps: Vec<crate::paid::PaidAppStatus>,
+    pub paid_cli_warnings: Vec<(crate::paid::PaidApp, String)>,
     pub paid_restart_needed: Vec<String>,
     pub desktop_wsl_distro: Option<String>,
     /// Where **our own** service's connections leave. `None` when there was
@@ -929,17 +930,28 @@ fn run_worker(
                 }
                 match crate::paid_linux_entries::set(app, install.as_deref(), paid) {
                     Ok(()) => {
-                        let mode = if paid {
-                            "PAID"
-                        } else if app.supports_free() {
-                            "FREE"
+                        if paid {
+                            if let Some(warn) =
+                                crate::paid_linux_entries::path_shadow_warning(app, install.as_deref())
+                            {
+                                ctx.log(Level::Warn, format!("{}: {warn}", app.label()));
+                            } else {
+                                ctx.log(
+                                    Level::Ok,
+                                    format!("{}: PAID со следующего запуска.", app.label()),
+                                );
+                            }
                         } else {
-                            "PAID отключён"
-                        };
-                        ctx.log(
-                            Level::Ok,
-                            format!("{}: {mode} со следующего запуска.", app.label()),
-                        );
+                            let mode = if app.supports_free() {
+                                "FREE"
+                            } else {
+                                "PAID отключён"
+                            };
+                            ctx.log(
+                                Level::Ok,
+                                format!("{}: {mode} со следующего запуска.", app.label()),
+                            );
+                        }
                     }
                     Err(error) => {
                         let message = format!("{}: {error}", app.label());
@@ -979,10 +991,18 @@ fn run_worker(
                             .find(|r| r.label == s.app.label())
                             .and_then(|r| r.path.as_deref());
                         match crate::paid_linux_entries::set(s.app, install, true) {
-                            Ok(()) => ctx.log(
-                                Level::Ok,
-                                format!("{}: PAID со следующего запуска.", s.app.label()),
-                            ),
+                            Ok(()) => {
+                                if let Some(warn) =
+                                    crate::paid_linux_entries::path_shadow_warning(s.app, install)
+                                {
+                                    ctx.log(Level::Warn, format!("{}: {warn}", s.app.label()));
+                                } else {
+                                    ctx.log(
+                                        Level::Ok,
+                                        format!("{}: PAID со следующего запуска.", s.app.label()),
+                                    );
+                                }
+                            }
                             Err(error) => ctx.log(
                                 Level::Err,
                                 format!("{}: {error}", s.app.label()),
@@ -1631,6 +1651,10 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     let paid_apps = crate::paid_windows::discover_apps_with_msix(&installs, msix);
     #[cfg(target_os = "linux")]
     let paid_apps = crate::paid_linux_entries::statuses(&installs);
+    #[cfg(target_os = "linux")]
+    let paid_cli_warnings = crate::paid_linux_entries::path_warnings(&installs);
+    #[cfg(not(target_os = "linux"))]
+    let paid_cli_warnings = Vec::new();
     #[cfg(not(any(windows, target_os = "linux")))]
     let paid_apps = Vec::new();
     #[cfg(not(windows))]
@@ -1669,6 +1693,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         relay_egress: ctx.relay_egress,
         providers: Vec::new(),
         paid_apps,
+        paid_cli_warnings,
         paid_restart_needed,
         installs,
         desktop_wsl_distro,
@@ -3626,6 +3651,7 @@ mod tests {
             rules: false,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
             relay_egress: None,
