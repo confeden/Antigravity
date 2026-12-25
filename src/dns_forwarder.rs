@@ -1325,6 +1325,7 @@ fn on_answers(count: usize, at: Instant, host: Option<&str>) {
     let carried = routes::attribute_any(at, host);
     match &carried {
         Some(routes::Attributed::Free(kind, tunnel)) => {
+            crate::net::note_reached();
             routes::credit(*kind);
             // The tunnel as well as the route: while *it* is open the answer is
             // still arriving, and nothing is allowed to bench or cut it (D32).
@@ -1342,6 +1343,7 @@ fn on_answers(count: usize, at: Instant, host: Option<&str>) {
             }
         }
         Some(routes::Attributed::Paid(id, _)) => {
+            crate::net::note_reached();
             routes::credit_paid_tunnel(*id);
         }
         None => {}

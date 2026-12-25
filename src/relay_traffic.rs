@@ -112,7 +112,7 @@ fn classify(kind: u32, hardware: bool, names: &str) -> Option<Link> {
     }
     let names = names.to_ascii_lowercase();
     let product = vpn_product(&names);
-    let known = ["wintun", "wireguard", "openvpn", "tap-windows", "tun2proxy", "sing-box"];
+    let known = ["wintun", "wireguard", "openvpn", "tap-windows", "tun2proxy", "sing-box", "sing-tun"];
     if product.is_some()
         || known.iter().any(|tag| names.contains(tag))
         || names.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == "vpn")
